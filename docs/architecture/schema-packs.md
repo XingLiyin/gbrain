@@ -32,6 +32,13 @@ Two bundled packs:
   gbrain schema use gbrain-recommended
   ```
 
+- **`cowork-workspace`** — for cowork workspace mirror-repo sources:
+  `files/` mirrored documents (`workspace-file`), `sessions/` distilled
+  session pages (`session`, extractable — facts fences feed the facts
+  table), `_state` project-state page (`state`). A mirror repo activates
+  it with `schema: cowork-workspace` in its `gbrain.yml` (tier 5) —
+  zero server-side config.
+
 Plus user-installed packs at `~/.gbrain/schema-packs/<name>/pack.yaml`
 that you author with `gbrain schema init` or `gbrain schema fork`.
 
