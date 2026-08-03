@@ -15,6 +15,7 @@ export const BUNDLED_PACK_NAMES = [
   'gbrain-engineer',
   'gbrain-everything',
   'gbrain-base-v2',
+  'cowork-workspace',
 ] as const;
 
 export type BundledPackName = typeof BUNDLED_PACK_NAMES[number];
