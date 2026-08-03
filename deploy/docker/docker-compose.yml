@@ -1,0 +1,37 @@
+# gbrain-server 部署栈:appliance 镜像 + Postgres
+# 用法:本机 build.ps1 构建镜像 → 本机 `docker compose up -d` 冒烟
+#       → 镜像 save/load 到服务器 → 同一份 compose 起服务
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: gbrain
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?设置 POSTGRES_PASSWORD}
+      POSTGRES_DB: gbrain
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    restart: unless-stopped
+
+  brain:
+    image: gbrain-server:latest
+    depends_on: [db]
+    environment:
+      DATABASE_URL: postgres://gbrain:${POSTGRES_PASSWORD}@db:5432/gbrain
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      VOYAGE_API_KEY: ${VOYAGE_API_KEY:-}
+      PULL_SYNC_INTERVAL: "120"
+    ports:
+      - "2222:22"     # git ssh(终端 push:git@<host>:2222)
+      - "3001:3001"   # gbrain serve --http(MCP)
+    volumes:
+      - repos:/home/git/repositories
+      - checkouts:/srv/gbrain-checkouts
+      - gbrain-home:/home/gbrain/.gbrain
+      - ./bootstrap:/bootstrap:ro   # 放 admin.pub
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  repos:
+  checkouts:
+  gbrain-home:

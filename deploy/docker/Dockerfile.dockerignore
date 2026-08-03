@@ -1,0 +1,12 @@
+# 与 Dockerfile 同名的 per-Dockerfile ignore(需 BuildKit,Docker Desktop 默认开启)
+.git
+node_modules
+bin
+dist
+admin/node_modules
+admin/dist
+test
+evals
+docs
+llms-full.txt
+*.log
