@@ -1962,6 +1962,12 @@ async function handleCliOnly(command: string, args: string[]) {
         await runGitoliteSync(engine, args);
         break;
       }
+      case 'provision': {
+        // cowork 集成 G4:新成员一站式开通(公钥 + OAuth client + 终端配置)。
+        const { runProvision } = await import('./commands/provision.ts');
+        await runProvision(engine, args);
+        break;
+      }
       case 'extract': {
         const { runExtract } = await import('./commands/extract.ts');
         await runExtract(engine, args);

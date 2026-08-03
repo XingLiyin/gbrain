@@ -38,8 +38,11 @@ function generateToken(): string {
  * disconnect afterward. Loud-fails when no config is present (matches the
  * prior behavior of getDatabaseUrl(requireDb=true) — auth commands need a
  * brain to write to).
+ *
+ * Exported for `gbrain provision` (commands/provision.ts), which registers
+ * OAuth clients through the same provider surface.
  */
-async function withConfiguredSql<T>(
+export async function withConfiguredSql<T>(
   fn: (sql: SqlQuery, engine: BrainEngine) => Promise<T>,
 ): Promise<T> {
   const config = loadConfig();
