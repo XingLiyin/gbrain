@@ -1,0 +1,277 @@
+/**
+ * gbrain gitolite-sync — gitolite 仓发现与幂等收敛(cowork 集成 G3)。
+ *
+ * 服务端 provisioning 的命令化形态(deploy/docker/assets/pull-sync.sh 的
+ * 正式版):经 `ssh git@<host> info` 走 gitolite ACL 正门发现本服务账号
+ * 可读的 `ws/<user>/<wsid>` 仓,逐仓收敛 checkout / source 注册 / 增量
+ * sync。挂 cron 即完成新用户/新 workspace 的零人工接入。
+ *
+ *   gbrain gitolite-sync [--json] [--dry-run]
+ *
+ * 行为要点:
+ *   - 幂等:重复跑无副作用;HEAD 无变化不触发 sync。
+ *   - fail-open:单仓失败只入报告,不阻塞其余仓;退出码 1 表示部分失败。
+ *   - 消失仓(gitolite 侧不再可见)只报告不删除 —— source 与数据的删除
+ *     留给运维显式执行。
+ *   - 单飞:checkouts 目录下 mkdir 锁,防 cron 重叠;陈旧锁(>30min)自弃。
+ *   - 纯本地可信通道(checkout + `sources add --path` + sync),不进
+ *     operations.ts、不暴露 MCP 面。
+ *
+ * 配置(env,运维逃生口形态,与 spec §5.3 对齐):
+ *   GBRAIN_GITOLITE_HOST       默认 git@localhost
+ *   GBRAIN_GITOLITE_CHECKOUTS  默认 /srv/gbrain-checkouts
+ *   GBRAIN_GITOLITE_SSH_KEY    默认 ~/.ssh/gbrain-svc
+ */
+
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, readdirSync, rmdirSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import type { BrainEngine } from '../core/engine.ts';
+import { cliOptsToProgressOptions, getCliOptions } from '../core/cli-options.ts';
+import { createProgress } from '../core/progress.ts';
+import { addSource, SourceOpError } from '../core/sources-ops.ts';
+
+// ── 纯解析(测试直接钉)─────────────────────────────────────────────────
+
+/**
+ * 从 `ssh <host> info` 输出提取本账号可读的 ws/<user>/<wsid> 仓路径。
+ * 去重排序;wild repos 的模式行(`ws/CREATOR/[a-z0-9-]+`)因 CREATOR
+ * 大写且含 `[`,天然不匹配小写字符集,直接被跳过。
+ */
+export function parseGitoliteInfo(raw: string): string[] {
+  const found = new Set<string>();
+  for (const line of raw.split('\n')) {
+    if (line.includes('[')) continue; // wild repos 模式行
+    const re = /\bws\/([a-z0-9]+)\/([a-z0-9][a-z0-9-]*)\b/g;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(line)) !== null) found.add(`ws/${m[1]}/${m[2]}`);
+  }
+  return [...found].sort();
+}
+
+/**
+ * gitolite 路径 → source id 的确定性互换:`ws/<u>/<w>` ↔ `ws-<u>-<w>`。
+ * user slug 无连字符(cowork 命名预算裁决),切分可逆。超 32 字符预算
+ * 或形状不合法 → null(调用方记 invalid_name,不猜测截断)。
+ */
+export function repoToSourceId(repo: string): string | null {
+  const m = /^ws\/([a-z0-9]+)\/([a-z0-9](?:[a-z0-9-]*[a-z0-9])?)$/.exec(repo);
+  if (!m) return null;
+  const id = `ws-${m[1]}-${m[2]}`;
+  return id.length <= 32 ? id : null;
+}
+
+// ── 收敛核心(deps 注入,测试用本地裸仓)─────────────────────────────────
+
+export interface GitoliteSyncDeps {
+  /** 返回 `ssh <host> info` 的原始输出。 */
+  discover(): Promise<string>;
+  /** 仓路径 → git clone 可用的 URL(生产 `<host>:<repo>`;测试用本地路径)。 */
+  cloneUrl(repo: string): string;
+  /** git 子进程附加环境(生产设 GIT_SSH_COMMAND;测试留空)。 */
+  gitEnv?: Record<string, string>;
+  /** source 注册(幂等):已存在返回 'exists'。 */
+  registerSource(id: string, dir: string): Promise<'added' | 'exists'>;
+  /** 对已注册 source 触发一次增量 sync。 */
+  syncSource(id: string): Promise<void>;
+}
+
+export interface RepoOutcome {
+  repo: string;
+  sourceId: string | null;
+  action: 'cloned' | 'updated' | 'unchanged' | 'invalid_name' | 'failed';
+  synced: boolean;
+  error?: string;
+}
+
+export interface GitoliteSyncReport {
+  repos: RepoOutcome[];
+  /** checkout 在但 gitolite 侧已不可见的 source id(只报告不删除)。 */
+  vanished: string[];
+  ok: boolean;
+}
+
+function git(cwd: string | null, args: string[], extraEnv?: Record<string, string>) {
+  const r = spawnSync('git', args, {
+    cwd: cwd ?? undefined,
+    encoding: 'utf-8',
+    env: extraEnv ? { ...process.env, ...extraEnv } : process.env,
+  });
+  return {
+    code: r.status ?? -1,
+    out: (r.stdout ?? '').trim(),
+    err: (r.stderr ?? '').trim() || (r.error ? String(r.error) : ''),
+  };
+}
+
+export async function runGitoliteSyncCore(
+  opts: { checkoutsDir: string; dryRun?: boolean },
+  deps: GitoliteSyncDeps,
+): Promise<GitoliteSyncReport> {
+  const progress = createProgress(cliOptsToProgressOptions(getCliOptions()));
+
+  progress.start('gitolite_sync.discover');
+  const repos = parseGitoliteInfo(await deps.discover());
+  progress.finish();
+
+  mkdirSync(opts.checkoutsDir, { recursive: true });
+  const outcomes: RepoOutcome[] = [];
+  const liveIds = new Set<string>();
+
+  progress.start('gitolite_sync.converge', repos.length);
+  for (const repo of repos) {
+    const id = repoToSourceId(repo);
+    if (!id) {
+      outcomes.push({ repo, sourceId: null, action: 'invalid_name', synced: false });
+      progress.tick();
+      continue;
+    }
+    liveIds.add(id);
+    const dir = join(opts.checkoutsDir, id);
+    try {
+      let action: RepoOutcome['action'];
+      if (!existsSync(join(dir, '.git'))) {
+        const c = git(null, ['clone', deps.cloneUrl(repo), dir], deps.gitEnv);
+        if (c.code !== 0) throw new Error(`clone failed: ${c.err}`);
+        action = 'cloned';
+      } else {
+        const before = git(dir, ['rev-parse', 'HEAD'], deps.gitEnv);
+        const pull = git(dir, ['pull', '--ff-only'], deps.gitEnv);
+        if (pull.code !== 0) throw new Error(`pull failed: ${pull.err}`);
+        const after = git(dir, ['rev-parse', 'HEAD'], deps.gitEnv);
+        action = before.out !== after.out ? 'updated' : 'unchanged';
+      }
+      // 注册幂等;checkout 在但 source 缺(如手工删过)也在这里收敛回来。
+      const reg = await deps.registerSource(id, dir);
+      let synced = false;
+      if (action !== 'unchanged' || reg === 'added') {
+        if (!opts.dryRun) {
+          await deps.syncSource(id);
+          synced = true;
+        }
+      }
+      outcomes.push({ repo, sourceId: id, action, synced });
+    } catch (e) {
+      outcomes.push({
+        repo, sourceId: id, action: 'failed', synced: false,
+        error: e instanceof Error ? e.message : String(e),
+      });
+    }
+    progress.tick();
+  }
+  progress.finish();
+
+  let vanished: string[] = [];
+  try {
+    vanished = readdirSync(opts.checkoutsDir)
+      .filter(n => n.startsWith('ws-') && !liveIds.has(n)
+        && existsSync(join(opts.checkoutsDir, n, '.git')))
+      .sort();
+  } catch { /* checkouts 目录读取失败不致命 */ }
+
+  return { repos: outcomes, vanished, ok: outcomes.every(o => o.action !== 'failed') };
+}
+
+// ── 单飞锁(mkdir 原子性;陈旧锁 >30min 自弃)────────────────────────────
+
+const LOCK_STALE_MS = 30 * 60 * 1000;
+
+function acquireLock(checkoutsDir: string): string | null {
+  const lockDir = join(checkoutsDir, '.gitolite-sync.lock');
+  mkdirSync(checkoutsDir, { recursive: true });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      mkdirSync(lockDir);
+      return lockDir;
+    } catch {
+      try {
+        const age = Date.now() - statSync(lockDir).mtimeMs;
+        if (age > LOCK_STALE_MS) { rmdirSync(lockDir); continue; }
+      } catch { /* 竞态:对方刚释放,下一轮重试 */ }
+      return null;
+    }
+  }
+  return null;
+}
+
+// ── CLI 入口(真实 deps 接线)────────────────────────────────────────────
+
+export async function runGitoliteSync(engine: BrainEngine, args: string[]): Promise<void> {
+  const json = args.includes('--json');
+  const dryRun = args.includes('--dry-run');
+
+  const host = process.env.GBRAIN_GITOLITE_HOST || 'git@localhost';
+  const checkoutsDir = process.env.GBRAIN_GITOLITE_CHECKOUTS || '/srv/gbrain-checkouts';
+  const sshKey = process.env.GBRAIN_GITOLITE_SSH_KEY || join(homedir(), '.ssh', 'gbrain-svc');
+  // BatchMode:无 TTY 不询问;host key 由部署预置 known_hosts(无 TOFU)。
+  const sshCmd = `ssh -i "${sshKey}" -o BatchMode=yes`;
+
+  const lock = acquireLock(checkoutsDir);
+  if (!lock) {
+    process.stderr.write('[gitolite-sync] another run holds the lock; exiting.\n');
+    process.exitCode = 0; // cron 重叠是正常情形,不算失败
+    return;
+  }
+
+  try {
+    const deps: GitoliteSyncDeps = {
+      discover: async () => {
+        const r = spawnSync('ssh', ['-i', sshKey, '-o', 'BatchMode=yes', host, 'info'],
+          { encoding: 'utf-8' });
+        if ((r.status ?? -1) !== 0) {
+          throw new Error(`ssh ${host} info failed: ${(r.stderr ?? '').trim() || r.error}`);
+        }
+        return r.stdout ?? '';
+      },
+      cloneUrl: repo => `${host}:${repo}`,
+      gitEnv: { GIT_SSH_COMMAND: sshCmd },
+      registerSource: async (id, dir) => {
+        try {
+          await addSource(engine, { id, localPath: dir });
+          return 'added';
+        } catch (e) {
+          if (e instanceof SourceOpError && e.code === 'source_id_taken') return 'exists';
+          throw e;
+        }
+      },
+      syncSource: async (id) => {
+        const rows = await engine.executeRaw<{
+          id: string; name: string; local_path: string | null; config: unknown;
+        }>(`SELECT id, name, local_path, config FROM sources WHERE id = $1`, [id]);
+        const src = rows[0];
+        if (!src?.local_path) throw new Error(`source ${id} missing local_path`);
+        const { syncOneSource } = await import('./sync.ts');
+        const { result, log } = await syncOneSource(engine, {
+          id: src.id, name: src.name, local_path: src.local_path,
+          config: (src.config ?? {}) as Record<string, unknown>,
+        }, {
+          dryRun: false, full: false,
+          noPull: true, // 拉取已由本命令完成,sync 不重复 pull
+          noEmbed: false, skipFailed: false, retryFailed: false, concurrency: undefined,
+        });
+        if (!json) process.stderr.write(log + `status=${result.status}\n`);
+      },
+    };
+
+    const report = await runGitoliteSyncCore({ checkoutsDir, dryRun }, deps);
+
+    if (json) {
+      console.log(JSON.stringify(report, null, 2));
+    } else {
+      for (const o of report.repos) {
+        const tail = o.action === 'failed' ? ` (${o.error})` : o.synced ? ' → synced' : '';
+        console.log(`  ${o.action.padEnd(12)} ${o.repo}${tail}`);
+      }
+      for (const v of report.vanished) {
+        console.log(`  vanished     ${v} (checkout kept; removal is an operator action)`);
+      }
+      console.log(report.ok
+        ? `gitolite-sync: ${report.repos.length} repo(s) converged.`
+        : `gitolite-sync: FAILURES above (${report.repos.filter(o => o.action === 'failed').length}).`);
+    }
+    process.exitCode = report.ok ? 0 : 1;
+  } finally {
+    try { rmdirSync(lock); } catch { /* 已被陈旧回收也无妨 */ }
+  }
+}

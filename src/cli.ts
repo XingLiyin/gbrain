@@ -1956,6 +1956,12 @@ async function handleCliOnly(command: string, args: string[]) {
         await runSync(engine, args);
         break;
       }
+      case 'gitolite-sync': {
+        // cowork 集成 G3:gitolite 仓发现与幂等收敛(服务端 cron 挂载)。
+        const { runGitoliteSync } = await import('./commands/gitolite-sync.ts');
+        await runGitoliteSync(engine, args);
+        break;
+      }
       case 'extract': {
         const { runExtract } = await import('./commands/extract.ts');
         await runExtract(engine, args);
