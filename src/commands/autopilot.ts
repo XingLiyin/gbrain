@@ -837,7 +837,7 @@ export async function runAutopilot(engine: BrainEngine, args: string[]) {
                   for (const src of sources) {
                     if (submittedToday >= maxJobsToday) break; // brain-wide daily cap (fairness)
                     if (!src.local_path) continue;
-                    const backlog = await countExtractAtomsBacklog(engine, src.id);
+                    const backlog = await countExtractAtomsBacklog(engine, src.id, src.local_path);
                     if (backlog === null || backlog <= threshold) continue;
                     // Time-sloted key (CODEX #2): a static key would block the
                     // source FOREVER once the first job completes. A new UTC-day

@@ -111,14 +111,22 @@ export function unionExtractableTypes(packExtractable: Iterable<string>): string
  * extractable — e.g. `note` — actually extracts) while preserving behavior for
  * gbrain-base via the legacy-floor union. Fail-soft: any pack-load error falls
  * back to the legacy floor.
+ *
+ * `sourceRoot` (T4.5): the on-disk root of the source being extracted, when
+ * the caller has it cheaply in scope (`ExtractAtomsOpts.brainDir`). Threads
+ * to `loadActivePack`'s tier-5 `gbrain.yml` resolution — without it, a pack
+ * activated ONLY via a source-local `gbrain.yml` (e.g. cowork's mirror repo
+ * `schema: cowork-workspace`) would resolve to the brain-wide default here
+ * even though sync/import correctly typed the pages against the real pack,
+ * and eligible pages would never match this allowlist.
  */
-async function resolveExtractableTypes(): Promise<string[]> {
+async function resolveExtractableTypes(sourceRoot?: string): Promise<string[]> {
   let packExtractable: Iterable<string> = [];
   try {
     const { loadConfig } = await import('../config.ts');
     const { loadActivePack } = await import('../schema-pack/load-active.ts');
     const { extractableTypesFromPack } = await import('../schema-pack/extractable.ts');
-    const resolved = await loadActivePack({ cfg: loadConfig(), remote: false });
+    const resolved = await loadActivePack({ cfg: loadConfig(), remote: false, sourceRoot });
     packExtractable = extractableTypesFromPack(resolved.manifest);
   } catch {
     // Pack unavailable (test seams, bootstrap) — legacy floor only.
@@ -241,6 +249,7 @@ export async function discoverExtractablePages(
   engine: BrainEngine,
   sourceId: string,
   affectedSlugs?: string[],
+  sourceRoot?: string,
 ): Promise<DiscoveredPage[]> {
   const hasFilter = Array.isArray(affectedSlugs) && affectedSlugs.length > 0;
   const sql = `
@@ -271,7 +280,7 @@ export async function discoverExtractablePages(
   `;
   const params: unknown[] = [
     sourceId,
-    await resolveExtractableTypes(),
+    await resolveExtractableTypes(sourceRoot),
     MIN_PAGE_CHARS_FOR_EXTRACTION,
     PAGE_DISCOVERY_BUDGET,
   ];
@@ -313,6 +322,7 @@ export async function discoverExtractablePages(
 export async function countExtractAtomsBacklog(
   engine: BrainEngine,
   sourceId?: string,
+  sourceRoot?: string,
 ): Promise<number | null> {
   try {
     // Two modes: scoped (the phase's per-source `remaining`) vs brain-wide
@@ -352,7 +362,7 @@ export async function countExtractAtomsBacklog(
                AND atom.frontmatter->>'source_hash' = substring(p.content_hash from 1 for 16)
                AND atom.deleted_at IS NULL
            )`;
-    const extractableTypes = await resolveExtractableTypes();
+    const extractableTypes = await resolveExtractableTypes(sourceRoot);
     const params = scoped
       ? [sourceId, extractableTypes, MIN_PAGE_CHARS_FOR_EXTRACTION]
       : [extractableTypes, MIN_PAGE_CHARS_FOR_EXTRACTION];
@@ -460,7 +470,7 @@ export async function runPhaseExtractAtoms(
   if (opts._pages !== undefined) {
     pages = opts._pages;
   } else {
-    pages = await discoverExtractablePages(engine, sourceId, opts.affectedSlugs);
+    pages = await discoverExtractablePages(engine, sourceId, opts.affectedSlugs, opts.brainDir);
   }
 
   // 2. Apply transcript-side source-hash idempotency in ONE batch query

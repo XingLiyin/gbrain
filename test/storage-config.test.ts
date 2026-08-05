@@ -11,6 +11,7 @@ import {
   normalizeAndValidateStorageConfig,
   StorageConfigError,
   __resetMissingStorageWarning,
+  resolveGbrainYmlSchemaPack,
 } from '../src/core/storage-config.ts';
 import type { StorageConfig } from '../src/core/storage-config.ts';
 
@@ -325,6 +326,125 @@ storage:
           // Read succeeded — skip strict assertion.
         } catch {
           expect(() => loadStorageConfig(tmp)).toThrow();
+        }
+      } finally {
+        fs.chmodSync(yamlPath, 0o644);
+      }
+    } finally {
+      cleanup();
+    }
+  });
+});
+
+// T4.5: tier-5 gbrain.yml `schema:` declaration wiring. Sibling parser to
+// `loadStorageConfig`'s `storage:` section — but fail-OPEN (see the
+// function's docstring: this feeds an optional tier in a 7-tier resolution
+// chain, never a hard error).
+describe('resolveGbrainYmlSchemaPack — tier-5 gbrain.yml schema: parser', () => {
+  let tmp: string;
+
+  beforeEach(() => {
+    tmp = mkdtempSync(join(tmpdir(), 'gbrain-schema-yml-test-'));
+  });
+
+  function cleanup(): void {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+
+  test('returns undefined when repoPath is null/undefined', () => {
+    expect(resolveGbrainYmlSchemaPack(null)).toBeUndefined();
+    expect(resolveGbrainYmlSchemaPack(undefined)).toBeUndefined();
+  });
+
+  test('returns undefined when gbrain.yml does not exist', () => {
+    try {
+      expect(resolveGbrainYmlSchemaPack(tmp)).toBeUndefined();
+    } finally {
+      cleanup();
+    }
+  });
+
+  test('reads a top-level `schema:` scalar — the cowork mirror-repo shape', () => {
+    try {
+      writeFileSync(join(tmp, 'gbrain.yml'), 'schema: cowork-workspace\n');
+      expect(resolveGbrainYmlSchemaPack(tmp)).toBe('cowork-workspace');
+    } finally {
+      cleanup();
+    }
+  });
+
+  test('returns undefined when gbrain.yml has no `schema:` key', () => {
+    try {
+      writeFileSync(join(tmp, 'gbrain.yml'), 'storage:\n  db_tracked:\n    - people/\n');
+      expect(resolveGbrainYmlSchemaPack(tmp)).toBeUndefined();
+    } finally {
+      cleanup();
+    }
+  });
+
+  test('returns undefined for an empty/whitespace-only value', () => {
+    try {
+      writeFileSync(join(tmp, 'gbrain.yml'), 'schema:\n');
+      expect(resolveGbrainYmlSchemaPack(tmp)).toBeUndefined();
+    } finally {
+      cleanup();
+    }
+  });
+
+  test('returns undefined for an empty quoted value', () => {
+    try {
+      writeFileSync(join(tmp, 'gbrain.yml'), 'schema: ""\n');
+      expect(resolveGbrainYmlSchemaPack(tmp)).toBeUndefined();
+    } finally {
+      cleanup();
+    }
+  });
+
+  test('strips surrounding quotes and trailing comments', () => {
+    try {
+      writeFileSync(join(tmp, 'gbrain.yml'), 'schema: "cowork-workspace"  # active pack\n');
+      expect(resolveGbrainYmlSchemaPack(tmp)).toBe('cowork-workspace');
+    } finally {
+      cleanup();
+    }
+  });
+
+  test('ignores a `schema:` key nested under another section', () => {
+    try {
+      writeFileSync(join(tmp, 'gbrain.yml'), 'storage:\n  schema: not-a-pack-name\n  db_tracked:\n    - people/\n');
+      expect(resolveGbrainYmlSchemaPack(tmp)).toBeUndefined();
+    } finally {
+      cleanup();
+    }
+  });
+
+  test('coexists with a storage: section in the same file', () => {
+    try {
+      const yaml = `schema: cowork-workspace\nstorage:\n  db_tracked:\n    - people/\n`;
+      writeFileSync(join(tmp, 'gbrain.yml'), yaml);
+      expect(resolveGbrainYmlSchemaPack(tmp)).toBe('cowork-workspace');
+      const storage = loadStorageConfig(tmp);
+      expect(storage?.db_tracked).toEqual(['people/']);
+    } finally {
+      cleanup();
+    }
+  });
+
+  test('fails open (undefined, no throw) on unreadable gbrain.yml', () => {
+    try {
+      const yamlPath = join(tmp, 'gbrain.yml');
+      writeFileSync(yamlPath, 'schema: cowork-workspace\n');
+      const fs = require('fs');
+      fs.chmodSync(yamlPath, 0o000);
+      try {
+        // Only asserts the fail-open contract when chmod actually denies
+        // read on this platform/CI user (mirrors the loadStorageConfig
+        // permission test above).
+        try {
+          fs.readFileSync(yamlPath, 'utf-8');
+        } catch {
+          expect(() => resolveGbrainYmlSchemaPack(tmp)).not.toThrow();
+          expect(resolveGbrainYmlSchemaPack(tmp)).toBeUndefined();
         }
       } finally {
         fs.chmodSync(yamlPath, 0o644);

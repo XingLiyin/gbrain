@@ -224,7 +224,7 @@ export async function runExtractAtomsDrainForSource(
           providerFailure: failures.length > 0 && itemsSucceeded === 0,
         };
       },
-      countRemaining: () => countExtractAtomsBacklog(engine, extractionSourceId),
+      countRemaining: () => countExtractAtomsBacklog(engine, extractionSourceId, opts.brainDir),
       now: Date.now,
       onBatch: opts.onBatch,
     },

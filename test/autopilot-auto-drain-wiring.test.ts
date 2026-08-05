@@ -26,7 +26,10 @@ describe('autopilot auto-drain wiring', () => {
 
   test('CODEX #3: enumerates sources and counts backlog per source', () => {
     expect(SRC).toContain('loadAllSources(engine)');
-    expect(SRC).toContain('countExtractAtomsBacklog(engine, src.id)');
+    // T4.5: threads src.local_path so tier-5 gbrain.yml resolves per-source
+    // (a source-local `schema:` declaration otherwise wouldn't be seen by
+    // the backlog count used to gate the auto-drain submit).
+    expect(SRC).toContain('countExtractAtomsBacklog(engine, src.id, src.local_path)');
   });
 
   test('gates on pack NOT declaring extract_atoms (the silent-backlog condition)', () => {

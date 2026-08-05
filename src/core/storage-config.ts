@@ -235,6 +235,51 @@ export function loadStorageConfig(repoPath?: string | null): StorageConfig | nul
   return normalizeAndValidateStorageConfig(merged);
 }
 
+/**
+ * Tier-5 `gbrain.yml` schema-pack declaration (D13 resolution chain tier 5 —
+ * see `schema-pack/registry.ts`'s `resolveActivePackName`). Parses ONLY the
+ * top-level `schema:` scalar key — a sibling of the `storage:` section
+ * above, not nested inside it.
+ *
+ * Fail-open by design: this feeds an OPTIONAL tier in a 7-tier resolution
+ * chain (tiers 1-4 and 6 can all override it; tier 7 is the hard default),
+ * so any parse ambiguity or I/O failure should silently yield "tier not
+ * set" and let the chain fall through — never throw, never block pack
+ * resolution. Contrast with `loadStorageConfig` above, which fails loud on
+ * read errors because storage tiering is safety-critical (a wrong answer
+ * there can silently commit `db_only` content into git history).
+ *
+ * Returns `undefined` when:
+ *   - `repoPath` is null/undefined
+ *   - `gbrain.yml` doesn't exist at `repoPath`
+ *   - `gbrain.yml` has no top-level `schema:` key
+ *   - the value is empty/whitespace-only after stripping quotes
+ *   - the file can't be read for any reason (permissions, race, etc.)
+ */
+export function resolveGbrainYmlSchemaPack(repoPath?: string | null): string | undefined {
+  if (!repoPath) return undefined;
+  const yamlPath = join(repoPath, 'gbrain.yml');
+  try {
+    if (!existsSync(yamlPath)) return undefined;
+    const content = readFileSync(yamlPath, 'utf-8');
+    for (const rawLine of content.split('\n')) {
+      const line = rawLine.replace(/\r$/, '');
+      // Only top-level (no leading whitespace) keys are in scope.
+      if (line.startsWith(' ') || line.startsWith('\t')) continue;
+      const noComment = line.replace(/\s+#.*$/, '').replace(/^#.*$/, '');
+      const colon = noComment.indexOf(':');
+      if (colon === -1) continue;
+      const key = noComment.slice(0, colon).trim();
+      if (key !== 'schema') continue;
+      const value = noComment.slice(colon + 1).trim().replace(/^["']|["']$/g, '');
+      return value === '' ? undefined : value;
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export class StorageConfigError extends Error {
   constructor(message: string) {
     super(message);

@@ -522,7 +522,7 @@ async function runDrain(
 
   // Dry-run: preview the backlog without holding the lock or extracting.
   if (opts.dryRun) {
-    const remaining = await countExtractAtomsBacklog(engine, extractionSourceId);
+    const remaining = await countExtractAtomsBacklog(engine, extractionSourceId, brainDir ?? undefined);
     if (opts.json) {
       console.log(JSON.stringify({ phase: 'extract_atoms', status: 'ok', dry_run: true, extracted: 0, skipped: 0, remaining, batches: 0, stopped: 'window' }, null, 2));
     } else {

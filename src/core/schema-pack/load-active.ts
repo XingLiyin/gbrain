@@ -26,6 +26,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { GBrainConfig } from '../config.ts';
 import { gbrainPath } from '../config.ts';
+import { resolveGbrainYmlSchemaPack } from '../storage-config.ts';
 import type { SchemaPackManifest } from './manifest-v1.ts';
 import { loadPackFromFile } from './loader.ts';
 import {
@@ -55,8 +56,29 @@ export interface LoadActivePackInput {
   sourceId?: string;
   /** Tier-3 per-source DB config map (from `gbrain config get` keyspace). */
   perSourceDb?: ReadonlyMap<string, string>;
-  /** Tier-5 gbrain.yml schema.pack field (already parsed by storage-config). */
+  /**
+   * Tier-5 gbrain.yml `schema:` field, pre-resolved. Rarely set directly —
+   * mainly a test seam / explicit override. Production callers should
+   * thread `sourceRoot` instead (see below) and let `buildResolutionInput`
+   * parse it. When both are set, this field wins.
+   */
   gbrainYml?: string;
+  /**
+   * Tier-5 input: the on-disk root of the target source (the directory
+   * that would contain `gbrain.yml`, if any) — e.g. a source's
+   * `local_path` / a sync's resolved `repoPath`. Callers that have ALREADY
+   * resolved this path for their own purposes (sync/import entry points
+   * commonly have) should thread it here at zero extra cost; callers with
+   * no cheap path in scope can omit it, in which case tier-5 simply stays
+   * inactive for that call (falls through to tier 6/7 — no different from
+   * pre-wiring behavior).
+   *
+   * `buildResolutionInput` parses `<sourceRoot>/gbrain.yml`'s top-level
+   * `schema:` scalar synchronously via `storage-config.ts`'s
+   * `resolveGbrainYmlSchemaPack` (fail-open: missing file/key/malformed
+   * value all resolve to `undefined`, never throw).
+   */
+  sourceRoot?: string | null;
   /** Tier-4 brain-wide DB config (overrides tier 6 file-plane). */
   dbConfig?: string;
 }
@@ -269,7 +291,13 @@ function buildResolutionInput(input: LoadActivePackInput): ResolutionInput {
     sourceId: input.sourceId,
     envVar,
     dbConfig: input.dbConfig,
-    gbrainYml: input.gbrainYml,
+    // v0.42.x T4.5: tier-5 was previously unreachable — no caller ever
+    // populated `gbrainYml`, and the stale comment on the field ("already
+    // parsed by storage-config") described a wiring that never existed.
+    // Now: explicit `input.gbrainYml` wins (test seam / override); else
+    // derive it synchronously from `input.sourceRoot` when the caller
+    // supplied one.
+    gbrainYml: input.gbrainYml ?? resolveGbrainYmlSchemaPack(input.sourceRoot),
     homeConfig,
   };
 }

@@ -115,19 +115,13 @@ export async function runImport(
   }
   // v0.39 T1.5: load active pack ONCE at runImport entry; thread to every
   // per-file importFile call below. Codex perf finding #7 — never per-file.
+  // T4.5: moved below `sourceId`/`dir` resolution (was previously computed
+  // BEFORE either was known — used `opts.sourceId` raw, ignoring the
+  // `--source-id` flag override / source-resolver fallback below, and had
+  // no path in scope for tier-5 `gbrain.yml`). Now uses the fully-resolved
+  // `sourceId` and threads `sourceRoot` so tier-5 activates for `gbrain
+  // import <dir>` the same way it does for `gbrain sync`.
   let importActivePack: { page_types: ReadonlyArray<{ name: string; path_prefixes: ReadonlyArray<string> }> } | undefined;
-  try {
-    const { loadActivePack } = await import('../core/schema-pack/load-active.ts');
-    const { loadConfig } = await import('../core/config.ts');
-    const resolved = await loadActivePack({
-      cfg: loadConfig(),
-      remote: false, // CLI import is trusted
-      sourceId: opts.sourceId,
-    });
-    importActivePack = { page_types: resolved.manifest.page_types };
-  } catch {
-    importActivePack = undefined;
-  }
 
   // v0.30.x follow-up to PR #707: programmatic sourceId support so internal
   // callers (performFullSync, future Step 6 paths) can route to a named
@@ -206,6 +200,24 @@ export async function runImport(
     const msg = e instanceof Error ? e.message : String(e);
     console.error(`Import target is not readable: ${dirArg} (${msg})`);
     process.exit(1);
+  }
+
+  try {
+    const { loadActivePack } = await import('../core/schema-pack/load-active.ts');
+    const { loadConfig } = await import('../core/config.ts');
+    const resolved = await loadActivePack({
+      cfg: loadConfig(),
+      remote: false, // CLI import is trusted
+      sourceId,
+      // T4.5: `opts.slugRoot` is the git repo root for monorepo subdir
+      // sources (see the `slugRoot` doc above); fall back to the import
+      // target `dir` itself, which IS the repo root in the common
+      // single-source case (e.g. a gitolite mirror checkout).
+      sourceRoot: opts.slugRoot ?? dir,
+    });
+    importActivePack = { page_types: resolved.manifest.page_types };
+  } catch {
+    importActivePack = undefined;
   }
 
   // v0.31.2: collect under the right strategy. Pre-fix this called

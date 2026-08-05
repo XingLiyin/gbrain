@@ -1853,6 +1853,9 @@ async function performSyncInner(engine: BrainEngine, opts: SyncOpts): Promise<Sy
       cfg: loadConfig(),
       remote: false, // sync is always a trusted CLI / autopilot caller
       sourceId: opts.sourceId,
+      // T4.5: repoPath is already resolved above (readSyncAnchor) — thread
+      // it so tier-5 `gbrain.yml` `schema:` activates at zero extra cost.
+      sourceRoot: repoPath,
     });
     syncActivePack = { page_types: resolved.manifest.page_types };
   } catch {
