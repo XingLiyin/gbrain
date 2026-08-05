@@ -184,6 +184,40 @@ describe('upsertDevice / getDevice / listDevices / retireDevice', () => {
     expect(await registry.getDeviceBySlug('ghost-slug', 'laptop')).toBeNull();
   });
 
+  describe('getActiveDeviceBySlug (cowork M4 final-review C1 fix)', () => {
+    test('returns the row when active (retired_at IS NULL) — same shape as getDeviceBySlug', async () => {
+      await seedUser('nc-1', 'alice1');
+      await registry.upsertDevice('nc-1', 'laptop', { clientId: 'client-a', pubkeyFp: 'fp-a' });
+      expect(await registry.getActiveDeviceBySlug('alice1', 'laptop')).toMatchObject({
+        userId: 'nc-1', deviceId: 'laptop', clientId: 'client-a',
+      });
+    });
+
+    test('returns null for a RETIRED row, even though getDeviceBySlug still finds it', async () => {
+      // This is the actual C1 bug: pre-fix, the production wiring called
+      // getDeviceBySlug (which returns retired rows), so a swept/revoked
+      // device's next provision took the "rerun" branch (rescope/rotate a
+      // client_id whose OAuth client was already deleted) instead of
+      // "register" — and 500'd. getActiveDeviceBySlug is what closes that.
+      await seedUser('nc-1', 'alice1');
+      await registry.upsertDevice('nc-1', 'laptop', { clientId: 'client-a', pubkeyFp: 'fp-a' });
+      await registry.retireDevice('alice1', 'laptop');
+
+      expect(await registry.getDeviceBySlug('alice1', 'laptop')).not.toBeNull(); // still visible here
+      expect(await registry.getActiveDeviceBySlug('alice1', 'laptop')).toBeNull(); // but not here
+
+      // And re-provisioning (upsertDevice) un-retires it, same as before.
+      await registry.upsertDevice('nc-1', 'laptop', { clientId: 'client-b', pubkeyFp: 'fp-b' });
+      expect(await registry.getActiveDeviceBySlug('alice1', 'laptop')).toMatchObject({ clientId: 'client-b' });
+    });
+
+    test('returns null when the (slug, device) pair does not exist at all', async () => {
+      await seedUser('nc-1', 'alice1');
+      expect(await registry.getActiveDeviceBySlug('alice1', 'nope')).toBeNull();
+      expect(await registry.getActiveDeviceBySlug('ghost-slug', 'laptop')).toBeNull();
+    });
+  });
+
   test('two devices for one user coexist independently', async () => {
     await seedUser('nc-1', 'alice1');
     await registry.upsertDevice('nc-1', 'laptop', { clientId: 'client-a', pubkeyFp: 'fp-a' });

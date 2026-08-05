@@ -163,6 +163,60 @@ describe('sweepStaleDevicesCore', () => {
     expect(r.retired).toEqual([{ slug: 'alice1', deviceId: 'laptop' }]);
   });
 
+  // ── durable last_active_at signal (cowork M4 final-fix-wave I1) ───────────
+
+  test('last_active_at newer than the stale token history keeps a device untouched', async () => {
+    const r = recorder();
+    const active: SweepableDevice[] = [
+      // Token history says "stale" (issued 200d ago), but last_active_at was
+      // bumped 5 days ago (e.g. token history got wiped by a serve-http
+      // restart's sweepExpiredTokens() call, but the durable column survived).
+      { slug: 'alice1', deviceId: 'laptop', clientId: 'client-a', lastProvisionedAt: oldDate(300), lastActiveAt: oldDate(5) },
+    ];
+    const report = await sweepStaleDevicesCore(
+      { staleDays: STALE_DAYS },
+      baseDeps(r, active, { 'client-a': oldDate(200) }),
+    );
+    expect(report.swept_devices).toEqual([]);
+    expect(r.deletedClients).toEqual([]);
+  });
+
+  test('a stale last_active_at does not save a device whose token history is fresher', async () => {
+    const r = recorder();
+    const active: SweepableDevice[] = [
+      { slug: 'alice1', deviceId: 'laptop', clientId: 'client-a', lastProvisionedAt: oldDate(300), lastActiveAt: oldDate(200) },
+    ];
+    const report = await sweepStaleDevicesCore(
+      { staleDays: STALE_DAYS },
+      baseDeps(r, active, { 'client-a': oldDate(5) }), // fresh token wins
+    );
+    expect(report.swept_devices).toEqual([]);
+  });
+
+  test('last_active_at older than staleDays, with no token history and an old provision date, is swept', async () => {
+    const r = recorder();
+    const active: SweepableDevice[] = [
+      { slug: 'alice1', deviceId: 'laptop', clientId: 'client-a', lastProvisionedAt: oldDate(300), lastActiveAt: oldDate(150) },
+    ];
+    const report = await sweepStaleDevicesCore(
+      { staleDays: STALE_DAYS },
+      baseDeps(r, active, {}),
+    );
+    expect(report.swept_devices.map(d => d.deviceId)).toEqual(['laptop']);
+  });
+
+  test('a device with no last_active_at at all (undefined) falls back to token/provisioned-at as before', async () => {
+    const r = recorder();
+    const active: SweepableDevice[] = [
+      { slug: 'alice1', deviceId: 'laptop', clientId: 'client-a', lastProvisionedAt: oldDate(5) }, // lastActiveAt omitted
+    ];
+    const report = await sweepStaleDevicesCore(
+      { staleDays: STALE_DAYS },
+      baseDeps(r, active, {}),
+    );
+    expect(report.swept_devices).toEqual([]); // recent lastProvisionedAt keeps it alive
+  });
+
   test('a device exactly at the threshold boundary is NOT swept (>= staleDays only, not ==)', async () => {
     const r = recorder();
     const active: SweepableDevice[] = [

@@ -946,6 +946,19 @@ export class GBrainOAuthProvider implements OAuthServerProvider {
       if (!isUndefinedColumnError(e, 'token_ttl')) throw e;
     }
 
+    // cowork M4 final-fix-wave I1 — bump the durable device-sweep activity
+    // signal on every successful client_credentials exchange. Best-effort:
+    // most `client_id`s aren't cowork-provisioned devices at all (no
+    // matching `provision_devices` row — the UPDATE just affects 0 rows),
+    // and even for provisioned devices this must NEVER block token issuance
+    // (fail-open, spec §2 posture) — a DB hiccup here is not the caller's
+    // problem. See provision-registry.ts's `ProvisionedDevice.lastActiveAt`
+    // doc comment for why this durable column exists (oauth_tokens rows
+    // themselves get swept on expiry, unlike this column).
+    try {
+      await this.sql`UPDATE provision_devices SET last_active_at = now() WHERE client_id = ${clientId}`;
+    } catch { /* fail-open: activity bump is best-effort, never blocks token issuance */ }
+
     // Client credentials: access token only, NO refresh token (RFC 6749 4.4.3)
     return this.issueTokens(clientId, grantedScopes, undefined, false, clientTtl);
   }

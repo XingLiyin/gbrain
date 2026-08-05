@@ -291,13 +291,17 @@ describe('POST /api/provision', () => {
     expect(res.status).toBe(200);
     const body = await res.json() as Record<string, unknown>;
     expect(Object.keys(body).sort()).toEqual(
-      ['client_id', 'client_secret', 'gbrain_url', 'git_host', 'server_host_key', 'slug'].sort(),
+      ['client_id', 'client_secret', 'gbrain_url', 'git_host', 'mcp_url', 'server_host_key', 'slug'].sort(),
     );
     expect(typeof body.slug).toBe('string');
     expect(body.slug).toBe('alicee'); // normalizeBase('Alice Example', 6) — see provision-registry.ts
     expect(body.git_host).toBe('git@team-server');
     expect(body.client_id).toBe('client-1');
     expect(body.client_secret).toBe('secret-initial-1');
+    // No gbrainUrl configured in this fixture -> both URL fields null (cowork
+    // M4 final-fix-wave C2: mcp_url mirrors gbrain_url's "unset" case).
+    expect(body.gbrain_url).toBeNull();
+    expect(body.mcp_url).toBeNull();
     expect(adminLsTree(bare).some(p => p.startsWith(`keydir/${body.slug}@laptop.pub`))).toBe(true);
   });
 

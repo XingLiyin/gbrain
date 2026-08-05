@@ -166,6 +166,15 @@ export interface ProvisionReport {
     client_id: string;
     client_secret: string | null;
     gbrain_url: string | null;
+    /**
+     * cowork M4 final-fix-wave C2 — the actual MCP endpoint (gbrain only
+     * mounts its MCP surface at `POST <origin>/mcp`, serve-http.ts). Distinct
+     * from `gbrain_url`, which stays the bare origin (also the OAuth issuer
+     * URL / discovery metadata base — appending `/mcp` there would break
+     * discovery). `null` when `gbrainUrl` itself is unset (no public URL
+     * configured) — same "leave it to the operator" posture as `gbrain_url`.
+     */
+    mcp_url: string | null;
     server_host_key: string | null;
   };
 }
@@ -286,6 +295,7 @@ export async function runProvisionCore(
       client_id: client.clientId,
       client_secret: client.clientSecret,
       gbrain_url: opts.gbrainUrl ?? null,
+      mcp_url: opts.gbrainUrl ? `${opts.gbrainUrl.replace(/\/+$/, '')}/mcp` : null,
       server_host_key: hostKey,
     },
   };
@@ -409,11 +419,23 @@ export async function runProvision(engine: BrainEngine, args: string[]): Promise
         // NOTE: must be the slug-keyed lookup, not `registry.getDevice`
         // (which filters on the opaque netcowork_user_id) — this callback's
         // `slug` param is a USER SLUG, not a netcowork_user_id.
-        const device = await registry.getDeviceBySlug(slug, deviceId);
+        //
+        // NOTE 2 (cowork M4 final-review C1 fix): must be the ACTIVE-only
+        // variant, not `getDeviceBySlug`. A retired row (swept/revoked — its
+        // OAuth client already deleted) must look like "never provisioned"
+        // here so runProvisionCore takes the register branch (new client)
+        // instead of rerun (rescope/rotate a dead client_id -> 500). See
+        // `getActiveDeviceBySlug`'s doc comment in provision-registry.ts.
+        const device = await registry.getActiveDeviceBySlug(slug, deviceId);
         return device ? { clientId: device.clientId } : null;
       },
       recordDevice: async (slug, deviceId, info) => {
-        await registry.upsertDevice(slug, deviceId, info);
+        // NOTE (adjacent fix found alongside C1's real-fixture regression
+        // test): must be the slug-keyed upsert, not `registry.upsertDevice`
+        // (which requires the opaque netcowork_user_id as `userId` — passing
+        // `slug` there 23503's on the user_id FK on every real provision).
+        // See ProvisionRegistry.upsertDeviceBySlug's doc comment.
+        await registry.upsertDeviceBySlug(slug, deviceId, info);
       },
     };
 

@@ -63,7 +63,7 @@ M3c keeper 特性(host 仓 `KeeperScheduler`)依赖两个 gbrain 技能
 | `GBRAIN_GITOLITE_ADMIN_URL` | gitolite-admin 仓地址(开通要写 keydir) | `${GBRAIN_GITOLITE_HOST}:gitolite-admin` |
 | `GBRAIN_GITOLITE_ADMIN_DIR` | gitolite-admin 工作 clone 路径 | `~/.gbrain/gitolite-admin` |
 | `GBRAIN_GITOLITE_ADMIN_SSH_KEY` | 写 gitolite-admin 用的 SSH key(与只读发现用的 `GBRAIN_GITOLITE_SSH_KEY` 分开) | `~/.ssh/gbrain-admin` |
-| `GBRAIN_PUBLIC_URL` | 响应体 `gbrain_url` 字段(对外访问地址);未设置退回 `serve --http --public-url` 的值 | (无) |
+| `GBRAIN_PUBLIC_URL` | 响应体 `gbrain_url`(裸 origin,同时是 OAuth issuer URL)与 `mcp_url`(`<gbrain_url>/mcp`,实际 MCP 挂载点)两个字段的来源;未设置退回 `serve --http --public-url` 的值 | (无) |
 | `GBRAIN_SERVER_HOST_KEY` | 响应体 `server_host_key` 字段读取的公钥文件路径(终端 known_hosts 用) | `/etc/ssh/ssh_host_ed25519_key.pub` |
 
 `GBRAIN_GITOLITE_ADMIN_*` 三个键与 `gbrain provision`/`gbrain provision
@@ -85,8 +85,14 @@ curl -sS -X POST http://<host>:3001/api/provision \
     "device_name": "Alice'\''s MacBook Pro"
   }'
 # 200 → {"slug":"alice1","git_host":"git@localhost","gbrain_url":"https://gbrain.example.com",
+#        "mcp_url":"https://gbrain.example.com/mcp",
 #        "client_id":"...","client_secret":"...","server_host_key":"ssh-ed25519 AAAA..."}
 ```
+
+`gbrain_url` 是裸 origin(同时是 OAuth issuer URL / discovery metadata 的基址,
+终端**不要**往它上面拼路径);MCP 面只挂在 `POST <origin>/mcp`,终端应该用
+`mcp_url` 作为 MCP 客户端配置的连接地址。`GBRAIN_PUBLIC_URL` 未设置时两个
+字段都是 `null`(部署未声明对外地址)。
 
 假 JWT 场景(预期 401,不是 bug——内省对不可达/超时/非 200/解析失败一律
 统一折叠成 unauthorized,不向未认证探测者泄漏 netcowork 内部状态):

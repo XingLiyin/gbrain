@@ -30,6 +30,18 @@ export interface ProvisionedDevice {
   deviceName: string | null;
   lastProvisionedAt: Date;
   retiredAt: Date | null;
+  /**
+   * cowork M4 final-fix-wave I1 — most recent `client_credentials` token
+   * exchange for this device's client, bumped by
+   * `GBrainOAuthProvider.exchangeClientCredentials` (fail-open: a bump
+   * failure never blocks token issuance). `null` until the device's first
+   * successful token exchange after the v127 migration lands. Device sweep's
+   * activity signal is `MAX(last_active_at, last_provisioned_at, oauth_tokens
+   * MAX(created_at))` — this durable column is what survives a server
+   * restart between exchanges (oauth_tokens rows themselves get swept on
+   * expiry by `sweepExpiredTokens`, see serve-http.ts's startup call).
+   */
+  lastActiveAt: Date | null;
 }
 
 export interface UpsertDeviceInfo {
@@ -86,6 +98,7 @@ function rowToDevice(row: Record<string, unknown>): ProvisionedDevice {
     deviceName: (row.device_name as string | null | undefined) ?? null,
     lastProvisionedAt: new Date(row.last_provisioned_at as string),
     retiredAt: row.retired_at ? new Date(row.retired_at as string) : null,
+    lastActiveAt: row.last_active_at ? new Date(row.last_active_at as string) : null,
   };
 }
 
@@ -169,10 +182,57 @@ export class ProvisionRegistry {
     return { created: Boolean(rows[0]?.created) };
   }
 
+  /**
+   * Same as `upsertDevice`, but resolves the `provision_devices.user_id` FK
+   * target (`provision_users.netcowork_user_id`) from a USER SLUG instead of
+   * requiring the caller to already have the opaque netcowork_user_id on
+   * hand — the shape every real `runProvisionCore` production wiring
+   * (`ProvisionRegistryOps.recordDevice` in provision.ts / serve-http.ts)
+   * actually has, mirroring `getDeviceBySlug`'s rationale.
+   *
+   * Bug this fixes (found while writing the C1 real-fixture regression test,
+   * cowork M4 final-fix-wave): the production `recordDevice` callbacks used
+   * to call `upsertDevice(slug, deviceId, info)` directly — passing the
+   * SLUG as `userId`. `provision_devices.user_id` FK-references
+   * `provision_users.netcowork_user_id`, which is NEVER equal to the slug
+   * (the HTTP endpoint's real netcowork user id is an opaque external id;
+   * even the CLI's self-mapped identity is `cli:<slug>`, not bare `<slug>` —
+   * see `netcowork_user_id` prefix rationale in provision.ts). Every real
+   * (non-test-stub) provision therefore 23503'd on its FINAL step (spec §2:
+   * registry write after all side effects already succeeded — landing keydir
+   * commit+push and a live OAuth client with no registry row to show for it).
+   * No prior test caught this because every registryOps test stubs
+   * recordDevice with an in-memory array (provision.test.ts /
+   * provision-endpoint.test.ts) rather than routing through real
+   * `ProvisionRegistry` + real FK-enforcing PGLite/Postgres.
+   */
+  async upsertDeviceBySlug(
+    slug: string,
+    deviceId: string,
+    info: UpsertDeviceInfo,
+  ): Promise<{ created: boolean }> {
+    const rows = await this.sql`
+      INSERT INTO provision_devices (user_id, device_id, client_id, pubkey_fp, device_name, last_provisioned_at, retired_at)
+      SELECT netcowork_user_id, ${deviceId}, ${info.clientId}, ${info.pubkeyFp}, ${info.deviceName ?? null}, now(), NULL
+      FROM provision_users WHERE slug = ${slug}
+      ON CONFLICT (user_id, device_id) DO UPDATE
+        SET client_id = EXCLUDED.client_id,
+            pubkey_fp = EXCLUDED.pubkey_fp,
+            device_name = EXCLUDED.device_name,
+            last_provisioned_at = now(),
+            retired_at = NULL
+      RETURNING (xmax = 0) AS created
+    `;
+    if (rows.length === 0) {
+      throw new Error(`upsertDeviceBySlug: no provision_users row for slug "${slug}" — resolveSlug/CLI self-seed must run before recordDevice`);
+    }
+    return { created: Boolean(rows[0]?.created) };
+  }
+
   /** Read a single (user, device) row, or null if it has never been provisioned. */
   async getDevice(userId: string, deviceId: string): Promise<ProvisionedDevice | null> {
     const rows = await this.sql`
-      SELECT user_id, device_id, client_id, pubkey_fp, device_name, last_provisioned_at, retired_at
+      SELECT user_id, device_id, client_id, pubkey_fp, device_name, last_provisioned_at, retired_at, last_active_at
       FROM provision_devices
       WHERE user_id = ${userId} AND device_id = ${deviceId}
     `;
@@ -190,7 +250,7 @@ export class ProvisionRegistry {
    */
   async getDeviceBySlug(slug: string, deviceId: string): Promise<ProvisionedDevice | null> {
     const rows = await this.sql`
-      SELECT d.user_id, d.device_id, d.client_id, d.pubkey_fp, d.device_name, d.last_provisioned_at, d.retired_at
+      SELECT d.user_id, d.device_id, d.client_id, d.pubkey_fp, d.device_name, d.last_provisioned_at, d.retired_at, d.last_active_at
       FROM provision_devices d
       JOIN provision_users u ON u.netcowork_user_id = d.user_id
       WHERE u.slug = ${slug} AND d.device_id = ${deviceId}
@@ -198,10 +258,31 @@ export class ProvisionRegistry {
     return rows.length > 0 ? rowToDevice(rows[0]) : null;
   }
 
+  /**
+   * Same lookup as `getDeviceBySlug`, but a retired row is treated as "not
+   * provisioned" (returns null) — the active-only view `runProvisionCore`'s
+   * production wiring needs (cowork M4 final-review C1 fix). A device that
+   * was swept/revoked (retired_at set, its OAuth client already deleted)
+   * must be treated as brand new on the next provision, not as "device
+   * rerun" — the rerun branch would `rescope`/`rotate` a client_id that no
+   * longer exists and 500. Going through the register branch instead lands
+   * a fresh client, and `upsertDevice`'s `ON CONFLICT DO UPDATE` naturally
+   * clears `retired_at` once that branch calls it (spec §2 "删后同通道重开通").
+   *
+   * Callers that must still SEE retired rows (device sweep's anti-race
+   * re-read in `getCurrentDevice`, `provision revoke`'s existence check —
+   * revoking an already-retired device should stay a harmless no-op, not
+   * silently look unprovisioned) keep using `getDeviceBySlug` directly.
+   */
+  async getActiveDeviceBySlug(slug: string, deviceId: string): Promise<ProvisionedDevice | null> {
+    const device = await this.getDeviceBySlug(slug, deviceId);
+    return device && device.retiredAt === null ? device : null;
+  }
+
   /** All devices (active + retired) for a slug, ordered by device_id. */
   async listDevices(slug: string): Promise<ProvisionedDevice[]> {
     const rows = await this.sql`
-      SELECT d.user_id, d.device_id, d.client_id, d.pubkey_fp, d.device_name, d.last_provisioned_at, d.retired_at
+      SELECT d.user_id, d.device_id, d.client_id, d.pubkey_fp, d.device_name, d.last_provisioned_at, d.retired_at, d.last_active_at
       FROM provision_devices d
       JOIN provision_users u ON u.netcowork_user_id = d.user_id
       WHERE u.slug = ${slug}
@@ -240,7 +321,7 @@ export class ProvisionRegistry {
    */
   async listAllActiveDevices(): Promise<Array<ProvisionedDevice & { slug: string }>> {
     const rows = await this.sql`
-      SELECT u.slug, d.user_id, d.device_id, d.client_id, d.pubkey_fp, d.device_name, d.last_provisioned_at, d.retired_at
+      SELECT u.slug, d.user_id, d.device_id, d.client_id, d.pubkey_fp, d.device_name, d.last_provisioned_at, d.retired_at, d.last_active_at
       FROM provision_devices d
       JOIN provision_users u ON u.netcowork_user_id = d.user_id
       WHERE d.retired_at IS NULL

@@ -96,6 +96,18 @@ export interface SweepableDevice {
   clientId: string;
   /** Fallback activity signal when the client has never issued a token. */
   lastProvisionedAt: Date;
+  /**
+   * cowork M4 final-fix-wave I1 — durable activity signal, bumped by
+   * `GBrainOAuthProvider.exchangeClientCredentials` on every successful
+   * token exchange (`provision_devices.last_active_at`, v127 migration).
+   * Survives a server restart, unlike `oauth_tokens` rows (which
+   * `sweepExpiredTokens()` physically deletes on every serve-http startup —
+   * without this durable column, a restart right before a device's token
+   * expired would erase its ONLY activity signal and misclassify a
+   * genuinely-active device as stale). `null`/`undefined` when the device
+   * has never exchanged a token since the column was introduced.
+   */
+  lastActiveAt?: Date | null;
 }
 
 export interface DeviceSweepDeps extends DeviceCleanupDeps {
@@ -157,6 +169,19 @@ export interface DeviceSweepReport {
  *  keydir format. Deliberately does NOT match `<slug>@<device>.pub`. */
 export const LEGACY_KEY_RE = /^([a-z0-9]{1,6})\.pub$/;
 
+/** Latest of the given dates, ignoring null/undefined entries. `dates[0]`
+ *  (`lastProvisionedAt`) is always a real Date in practice, so callers can
+ *  treat the result as non-null. */
+function maxDate(...dates: Array<Date | null | undefined>): Date {
+  let max: Date | null = null;
+  for (const d of dates) {
+    if (d && (!max || d.getTime() > max.getTime())) max = d;
+  }
+  // Non-null assertion is safe here: sweepStaleDevicesCore always passes
+  // device.lastProvisionedAt, a real Date, as one of the arguments.
+  return max as Date;
+}
+
 export async function sweepStaleDevicesCore(
   opts: { staleDays: number },
   deps: DeviceSweepDeps,
@@ -173,7 +198,17 @@ export async function sweepStaleDevicesCore(
     let lastActive: Date;
     try {
       const lastIssued = await deps.lastTokenIssuedAt(device.clientId);
-      lastActive = lastIssued ?? device.lastProvisionedAt;
+      // I1 fix: activity is the MAX of three signals, not "token wins,
+      // provisioned-at as sole fallback" — `oauth_tokens` rows themselves
+      // get physically deleted by `sweepExpiredTokens()` on every serve-http
+      // restart (see that function's doc comment), so a restart shortly
+      // before a long-lived device's token expired would otherwise erase
+      // its only activity signal and misclassify it as stale. The durable
+      // `last_active_at` column (bumped on every token exchange, survives
+      // restarts) is the primary signal now; the token-table read stays as
+      // a supplementary signal (covers exchanges that happened before this
+      // column existed / before a fresh device's first bump lands).
+      lastActive = maxDate(lastIssued, device.lastProvisionedAt, device.lastActiveAt ?? null);
     } catch (e) {
       errors.push({ slug: device.slug, deviceId: device.deviceId, error: e instanceof Error ? e.message : String(e) });
       continue;
@@ -338,7 +373,8 @@ export async function runDeviceSweepReal(
     listActiveDevices: async () => {
       const rows = await registry.listAllActiveDevices();
       return rows.map(r => ({
-        slug: r.slug, deviceId: r.deviceId, clientId: r.clientId, lastProvisionedAt: r.lastProvisionedAt,
+        slug: r.slug, deviceId: r.deviceId, clientId: r.clientId,
+        lastProvisionedAt: r.lastProvisionedAt, lastActiveAt: r.lastActiveAt,
       }));
     },
     lastTokenIssuedAt: async (clientId) => {

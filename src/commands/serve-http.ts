@@ -1077,11 +1077,23 @@ export async function runServeHttp(engine: BrainEngine, options: ServeHttpOption
         // NOTE: slug-keyed lookup, not `provisionRegistry.getDevice` (which
         // filters on the opaque netcowork_user_id) — cowork M4 Task 3 fix,
         // see ProvisionRegistry.getDeviceBySlug's doc comment.
-        const device = await provisionRegistry.getDeviceBySlug(slug, deviceId);
+        //
+        // NOTE 2 (cowork M4 final-review C1 fix): ACTIVE-only variant — a
+        // retired (swept/revoked) row must look unprovisioned here so the
+        // HTTP endpoint takes the register branch instead of rerun (which
+        // would rescope/rotate an already-deleted OAuth client -> 500). See
+        // ProvisionRegistry.getActiveDeviceBySlug's doc comment.
+        const device = await provisionRegistry.getActiveDeviceBySlug(slug, deviceId);
         return device ? { clientId: device.clientId } : null;
       },
       recordDevice: async (slug, deviceId, info) => {
-        await provisionRegistry.upsertDevice(slug, deviceId, info);
+        // NOTE (adjacent fix found alongside C1's real-fixture regression
+        // test): must be the slug-keyed upsert, not `provisionRegistry
+        // .upsertDevice` (which requires the opaque netcowork_user_id as
+        // `userId` — passing `slug` there 23503's on the user_id FK on every
+        // real provision). See ProvisionRegistry.upsertDeviceBySlug's doc
+        // comment.
+        await provisionRegistry.upsertDeviceBySlug(slug, deviceId, info);
       },
     };
 

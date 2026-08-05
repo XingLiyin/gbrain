@@ -724,6 +724,11 @@ CREATE TABLE IF NOT EXISTS provision_devices (
   device_name         TEXT,
   last_provisioned_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   retired_at          TIMESTAMPTZ,
+  -- cowork M4 final-fix-wave I1: durable device-sweep activity signal,
+  -- bumped by GBrainOAuthProvider.exchangeClientCredentials on every
+  -- successful token exchange. Survives a serve-http restart, unlike
+  -- oauth_tokens rows (sweepExpiredTokens() deletes those on every startup).
+  last_active_at      TIMESTAMPTZ,
   PRIMARY KEY (user_id, device_id)
 );
 CREATE INDEX IF NOT EXISTS idx_provision_devices_client ON provision_devices(client_id);

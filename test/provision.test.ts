@@ -155,6 +155,37 @@ describe('runProvisionCore', () => {
     }]);
   });
 
+  // cowork M4 final-fix-wave C2 — mcp_url is the real MCP endpoint
+  // (<origin>/mcp, gbrain only mounts POST /mcp there), distinct from
+  // gbrain_url which stays the bare origin (also the OAuth issuer URL).
+  test('config.mcp_url is gbrainUrl + "/mcp" when gbrainUrl is set, null when it is not', async () => {
+    const root = tempDir('gbrain-prov-');
+    const st = stubs();
+
+    const withUrl = await runProvisionCore({
+      userSlug: 'alice1',
+      pubkeyPath: writePubkey(root, PUBKEY),
+      adminUrl: bareAdminRepo(root),
+      workDir: join(root, 'admin-work-1'),
+      hostLabel: 'git@team-server',
+      gbrainUrl: 'https://gbrain.example.com',
+    }, st.clientOps, st.sourceOps, st.registryOps);
+    expect(withUrl.config.gbrain_url).toBe('https://gbrain.example.com');
+    expect(withUrl.config.mcp_url).toBe('https://gbrain.example.com/mcp');
+
+    const root2 = tempDir('gbrain-prov-');
+    const st2 = stubs();
+    const withoutUrl = await runProvisionCore({
+      userSlug: 'bob2',
+      pubkeyPath: writePubkey(root2, PUBKEY),
+      adminUrl: bareAdminRepo(root2),
+      workDir: join(root2, 'admin-work-2'),
+      hostLabel: 'git@team-server',
+    }, st2.clientOps, st2.sourceOps, st2.registryOps);
+    expect(withoutUrl.config.gbrain_url).toBeNull();
+    expect(withoutUrl.config.mcp_url).toBeNull();
+  });
+
   test('same device rerun is idempotent on pubkey but ROTATES the client secret', async () => {
     const root = tempDir('gbrain-prov-');
     const bare = bareAdminRepo(root);

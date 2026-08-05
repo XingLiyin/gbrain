@@ -173,14 +173,19 @@ export interface ProvisionRouteDeps {
 }
 
 /**
- * Response body: exactly the six fields the terminal config needs (spec §2).
- * `secret 永不入日志` — the handler never console.error()s this object or
- * any string containing `client_secret`.
+ * Response body: the terminal config fields (spec §2 + cowork M4
+ * final-fix-wave C2's `mcp_url` addition). `secret 永不入日志` — the handler
+ * never console.error()s this object or any string containing
+ * `client_secret`.
  */
 export interface ProvisionResponseBody {
   slug: string;
   git_host: string;
   gbrain_url: string | null;
+  /** cowork M4 final-fix-wave C2 — the actual MCP endpoint (`<origin>/mcp`);
+   *  see `ProvisionReport['config']['mcp_url']`'s doc comment in
+   *  provision.ts for why this is a separate field from `gbrain_url`. */
+  mcp_url: string | null;
   client_id: string;
   client_secret: string | null;
   server_host_key: string | null;
@@ -251,6 +256,7 @@ async function handleProvisionRequest(req: Request, res: ExpressResponse, deps: 
       slug: report.config.user_slug,
       git_host: report.config.host,
       gbrain_url: report.config.gbrain_url,
+      mcp_url: report.config.mcp_url,
       client_id: report.config.client_id,
       client_secret: report.config.client_secret,
       server_host_key: report.config.server_host_key,

@@ -5652,6 +5652,28 @@ export const MIGRATIONS: Migration[] = [
       CREATE INDEX IF NOT EXISTS idx_provision_devices_active ON provision_devices(user_id) WHERE retired_at IS NULL;
     `,
   },
+  {
+    version: 127,
+    name: 'provision_devices_last_active_at',
+    // cowork M4 final-fix-wave I1: durable device-sweep activity signal.
+    // `oauth_tokens.created_at` alone isn't durable — serve-http's startup
+    // `sweepExpiredTokens()` physically deletes every expired token row, so
+    // a server restart can erase a long-lived device's ONLY activity
+    // evidence and get it misclassified as stale on the next sweep. This
+    // column is bumped by `GBrainOAuthProvider.exchangeClientCredentials` on
+    // every successful token exchange (fail-open — a bump failure never
+    // blocks token issuance) and survives restarts. Mirrors src/schema.sql /
+    // src/core/pglite-schema.ts verbatim — fresh installs get the column
+    // inline; this migration lands it on upgrade. NULL for every existing
+    // row until that device's next token exchange — device-sweep's activity
+    // computation falls back to the pre-existing signals (oauth_tokens MAX +
+    // last_provisioned_at) in the meantime, so no device is spuriously swept
+    // by the upgrade itself.
+    idempotent: true,
+    sql: `
+      ALTER TABLE provision_devices ADD COLUMN IF NOT EXISTS last_active_at TIMESTAMPTZ;
+    `,
+  },
 ];
 
 export const LATEST_VERSION = MIGRATIONS.length > 0
