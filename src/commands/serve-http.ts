@@ -48,6 +48,12 @@ import {
 } from '../core/ingestion/types.ts';
 import { resolveOwnerHolder } from '../core/owner-holder.ts';
 import { registerCleanup } from '../core/process-cleanup.ts';
+import { homedir } from 'node:os';
+import { join as pathJoin } from 'node:path';
+import { registerProvisionRoute, resolveNetcoworkBaseUrl } from './provision-endpoint.ts';
+import { ProvisionRegistry } from '../core/provision-registry.ts';
+import type { ProvisionClientOps, ProvisionSourceOps, ProvisionRegistryOps } from './provision.ts';
+import { addSource, SourceOpError } from '../core/sources-ops.ts';
 
 /**
  * /health endpoint timeout. 3s rather than 5s: Fly.io's default
@@ -1018,6 +1024,79 @@ export async function runServeHttp(engine: BrainEngine, options: ServeHttpOption
       });
     }
   });
+
+  // ---------------------------------------------------------------------------
+  // POST /api/provision (cowork M4a) — netcowork-JWT-authenticated device
+  // self-service open-provisioning. Gated entirely on GBRAIN_NETCOWORK_BASE_URL:
+  // unset → route not mounted (spec §2: deployment hasn't opted into open
+  // provisioning, so the endpoint doesn't exist — falls through to Express's
+  // ordinary 404). Shares `oauthProvider` + `engine` + the same gitolite-admin
+  // env keys as `gbrain provision` (src/commands/provision.ts) — one operator
+  // config surface for both the CLI fallback and this HTTP path.
+  // ---------------------------------------------------------------------------
+  {
+    const netcoworkBaseUrl = resolveNetcoworkBaseUrl(process.env);
+    const provisionRegistry = new ProvisionRegistry({ sql });
+    const provisionHost = process.env.GBRAIN_GITOLITE_HOST || 'git@localhost';
+    const provisionAdminKey = process.env.GBRAIN_GITOLITE_ADMIN_SSH_KEY
+      || pathJoin(homedir(), '.ssh', 'gbrain-admin');
+
+    const provisionClientOps: ProvisionClientOps = {
+      register: async (name, sourceId, federatedRead) => {
+        const { clientId, clientSecret } = await oauthProvider.registerClientManual(
+          name, ['client_credentials'], 'read,write', [], sourceId, federatedRead,
+        );
+        return { clientId, clientSecret: clientSecret ?? null };
+      },
+      rescope: async (clientId, federatedRead) => {
+        await oauthProvider.rescopeClient(clientId, { federatedRead });
+      },
+      rotate: async (clientId) => {
+        const { clientSecret } = await oauthProvider.rotateClientSecret(clientId);
+        return { clientSecret };
+      },
+    };
+    const provisionSourceOps: ProvisionSourceOps = {
+      listWsSources: async (slug) => {
+        const rows = await engine.executeRaw<{ id: string }>(
+          `SELECT id FROM sources WHERE id LIKE $1`, [`ws-${slug}-%`],
+        );
+        return rows.map(r => r.id);
+      },
+      ensureCapSource: async (id) => {
+        try {
+          await addSource(engine, { id });
+        } catch (e) {
+          if (e instanceof SourceOpError && e.code === 'source_id_taken') return;
+          throw e;
+        }
+      },
+    };
+    const provisionRegistryOps: ProvisionRegistryOps = {
+      getDevice: async (slug, deviceId) => {
+        const device = await provisionRegistry.getDevice(slug, deviceId);
+        return device ? { clientId: device.clientId } : null;
+      },
+      recordDevice: async (slug, deviceId, info) => {
+        await provisionRegistry.upsertDevice(slug, deviceId, info);
+      },
+    };
+
+    registerProvisionRoute(app, {
+      netcoworkBaseUrl,
+      registry: provisionRegistry,
+      clientOps: provisionClientOps,
+      sourceOps: provisionSourceOps,
+      registryOps: provisionRegistryOps,
+      hostLabel: provisionHost,
+      adminUrl: process.env.GBRAIN_GITOLITE_ADMIN_URL || `${provisionHost}:gitolite-admin`,
+      workDir: process.env.GBRAIN_GITOLITE_ADMIN_DIR || pathJoin(homedir(), '.gbrain', 'gitolite-admin'),
+      gbrainUrl: process.env.GBRAIN_PUBLIC_URL || publicUrl || undefined,
+      hostKeyPath: process.env.GBRAIN_SERVER_HOST_KEY || '/etc/ssh/ssh_host_ed25519_key.pub',
+      gitEnv: { GIT_SSH_COMMAND: `ssh -i "${provisionAdminKey}" -o BatchMode=yes` },
+      rateLimit: oauthTokenRateLimit,
+    });
+  }
 
   // ---------------------------------------------------------------------------
   // MCP SDK Auth Router (OAuth endpoints)

@@ -46,16 +46,26 @@ import { dirname, join } from 'node:path';
 import type { BrainEngine } from '../core/engine.ts';
 import { addSource, SourceOpError } from '../core/sources-ops.ts';
 
-/** 与 cowork 命名预算一致:user slug ≤6、无连字符,保证 ws-<u>-<w> 可逆切分。 */
-const USER_SLUG_RE = /^[a-z0-9]{1,6}$/;
+/**
+ * 与 cowork 命名预算一致:user slug ≤6、无连字符,保证 ws-<u>-<w> 可逆切分。
+ * Exported: M4a `POST /api/provision`(src/commands/provision-endpoint.ts)在
+ * 校验 body 前不需要它(slug 来自 registry.resolveSlug,已保证匹配),但两处
+ * 共享同一命名预算的说明留在这一处,避免定义漂移。
+ */
+export const USER_SLUG_RE = /^[a-z0-9]{1,6}$/;
 /**
  * 设备 id:小写字母数字+连字符,首字符字母数字,≤32 字符。既进文件名
  * (`keydir/<slug>@<device>.pub`)又进 client_name(`<slug>@<device>`),
  * 排除 `@`/`/`/空白等会破坏这两处约定的字符。
+ * Exported: M4a HTTP 端点复用同一模式做 body 校验(400 早退,而不是让
+ * runProvisionCore 的内部校验抛成 500)。
  */
-const DEVICE_ID_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
-/** 单行 OpenSSH 公钥(类型 + base64,可带注释)。 */
-const PUBKEY_RE = /^(ssh-(?:ed25519|rsa)|ecdsa-sha2-[a-z0-9-]+) [A-Za-z0-9+/=]+( \S+)?$/;
+export const DEVICE_ID_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
+/**
+ * 单行 OpenSSH 公钥(类型 + base64,可带注释)。
+ * Exported: 同上,M4a HTTP 端点复用。
+ */
+export const PUBKEY_RE = /^(ssh-(?:ed25519|rsa)|ecdsa-sha2-[a-z0-9-]+) [A-Za-z0-9+/=]+( \S+)?$/;
 
 /** 公钥内容的稳定指纹(SHA-256 hex),用于注册表 pubkey_fp 审计列。 */
 function pubkeyFingerprint(pubkey: string): string {
