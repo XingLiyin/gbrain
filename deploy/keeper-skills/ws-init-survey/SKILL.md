@@ -8,6 +8,7 @@ description: |
   终端用户对话。
 triggers:
   - "KeeperScheduler 派发 ws-init-survey(游标 ref 不存在)"
+mutating: true
 ---
 
 # ws-init-survey —— 工作区首版 _state.md 盘点
@@ -100,7 +101,7 @@ triggers:
 需要注明本次覆盖的区间与提交数,格式示例:
 
 ```
-docs: keeper 首版 _state.md(覆盖 <HEAD 短 sha> 共 1 提交起点)
+docs: keeper 首版 _state.md(首版基线快照,截至 <HEAD 短 sha>)
 ```
 
 首派场景严格说没有"区间"(只有 HEAD 一个点),message 里如实说明"首版

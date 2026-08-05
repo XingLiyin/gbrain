@@ -25,11 +25,16 @@ prose 内联的命令描述表达(keeper 侧的执行体本身带 bash 能力,�
 
 ## Frontmatter 约定
 
-两技能的 frontmatter 只声明 `name`/`version`/`description`/`triggers`
-四个字段,对齐仓内 `src/core/skill-frontmatter.ts` 解析的字段集合(该解析器
-额外认得 `writes_pages`/`writes_to`/`mutating`/`tools`/`brain_first`,但那些
-字段描述的是"写 brain 页面"这一类语义,keeper 两技能操作的是镜像仓文件而
-非 brain 页面,不适用,故不声明)。
+两技能的 frontmatter 声明 `name`/`version`/`description`/`triggers`/
+`mutating` 五个字段,对齐仓内 `src/core/skill-frontmatter.ts` 解析的字段
+集合。该解析器额外认得 `writes_pages`/`writes_to`/`tools`/`brain_first`,
+这几个描述的是"写 brain 页面"这一类语义——keeper 两技能操作的是镜像仓
+文件而非 brain 页面,不适用,故不声明。但 `mutating` 不在此列:按
+`ParsedFrontmatter` 的注释("Does this skill have side effects? Distinct
+from writes_pages."),它是一个独立于 brain 页面语义的**通用副作用标志**,
+标注的是"这个技能会不会产生副作用"。keeper 两技能都会写 `_state.md` 并
+提交 git commit,显然有副作用,必须如实声明 `mutating: true`——省略会让
+`get_skill` 返回给客户端的 `client_guidance.mutating` 错误报告为 `false`。
 
 ## 部署步骤
 

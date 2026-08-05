@@ -8,6 +8,7 @@ description: |
   派发,不面向终端用户对话。
 triggers:
   - "KeeperScheduler 派发 ws-refresh-state(游标 ref 已存在)"
+mutating: true
 ---
 
 # ws-refresh-state —— 工作区 _state.md 增量刷新
