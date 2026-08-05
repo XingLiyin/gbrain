@@ -145,8 +145,8 @@ gitolite-sync`)与这个循环重叠调用也是安全的。
   上一节表格),与只读发现用的 `GBRAIN_GITOLITE_SSH_KEY` 是两把不同的
   key。
 - `gbrain gitolite-sync --json` 报告里能看到 `swept_devices`(本轮清扫
-  掉的设备)、`skipped`(并发状态变化导致跳过、非 error)、`legacy_keys`
-  (见下)。
+  掉的设备)、`skipped_devices`(并发状态变化导致跳过、非 error)、
+  `legacy_keys`(见下)。
 
 ### 运维命令
 

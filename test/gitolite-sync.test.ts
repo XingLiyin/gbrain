@@ -192,23 +192,26 @@ describe('runGitoliteSyncCore', () => {
 
   // ── cowork M4 Task 3: device sweep hooked at the tail ─────────────────────
 
-  test('no sweepDevices dep injected -> report carries empty swept_devices/legacy_keys (back-compat default)', async () => {
+  test('no sweepDevices dep injected -> report carries empty swept_devices/legacy_keys/skipped_devices (back-compat default)', async () => {
     const f = fixture();
     const r = await runGitoliteSyncCore({ checkoutsDir: f.checkouts }, f.deps);
     expect(r.swept_devices).toEqual([]);
     expect(r.legacy_keys).toEqual([]);
+    expect(r.skipped_devices).toEqual([]);
   });
 
-  test('sweepDevices dep result folds into the report', async () => {
+  test('sweepDevices dep result folds into the report, including skipped_devices', async () => {
     const f = fixture();
     const sweptDevices = [{ slug: 'alice1', deviceId: 'laptop', clientId: 'client-a', lastActiveAt: '2026-01-01T00:00:00.000Z', ageDays: 200 }];
     const legacyKeys = [{ file: 'bob2.pub', slug: 'bob2' }];
+    const skippedDevices = [{ slug: 'carol3', deviceId: 'phone', reason: 'client_id changed since the snapshot was taken (concurrent re-provision: was "client-old", now "client-new") — skipped this round' }];
     const r = await runGitoliteSyncCore({ checkoutsDir: f.checkouts }, {
       ...f.deps,
-      sweepDevices: async () => ({ swept_devices: sweptDevices, legacy_keys: legacyKeys, errors: [], skipped: [] }),
+      sweepDevices: async () => ({ swept_devices: sweptDevices, legacy_keys: legacyKeys, errors: [], skipped: skippedDevices }),
     });
     expect(r.swept_devices).toEqual(sweptDevices);
     expect(r.legacy_keys).toEqual(legacyKeys);
+    expect(r.skipped_devices).toEqual(skippedDevices);
     expect(r.ok).toBe(true); // sweep succeeding doesn't change repo-convergence ok
   });
 
@@ -225,5 +228,6 @@ describe('runGitoliteSyncCore', () => {
     expect(r.repos[0]?.action).toBe('cloned');
     expect(r.swept_devices).toEqual([]);
     expect(r.legacy_keys).toEqual([]);
+    expect(r.skipped_devices).toEqual([]);
   });
 });
