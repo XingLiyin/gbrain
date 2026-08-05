@@ -71,6 +71,42 @@ describe('resolveSlug', () => {
     expect(slug).toMatch(/^[a-z0-9]{1,6}$/);
   });
 
+  test('a CLI-self-mapped identity (netcowork_user_id = "cli:<slug>", per src/commands/provision.ts) does not collide when a real netcowork user later resolves the same username', async () => {
+    // Simulate the G4 CLI wiring's self-map insert verbatim: it upserts
+    // provision_users directly with netcowork_user_id = `cli:<slug>` and
+    // slug = username = the operator-supplied slug — NOT via resolveSlug.
+    await sql`
+      INSERT INTO provision_users (netcowork_user_id, slug, username)
+      VALUES (${'cli:alice1'}, ${'alice1'}, ${'alice1'})
+    `;
+
+    // A real netcowork user with the SAME username now resolves through the
+    // actual derivation path. It must NOT be silently treated as the CLI
+    // row (different netcowork_user_id → resolveSlug's existence check
+    // misses, falls into the derivation loop) and must NOT collide onto the
+    // already-taken 'alice1' slug — the UNIQUE(slug) constraint forces the
+    // standard 5-char+digit fallback.
+    const realSlug = await registry.resolveSlug('nc-real-1', 'alice1');
+    expect(realSlug).not.toBe('alice1');
+    expect(realSlug).toBe('alice2'); // 6-char base collides -> 5-char "alice" + first free digit "2"
+    expect(realSlug).toMatch(/^[a-z0-9]{1,6}$/);
+
+    // Both rows persist independently, distinct netcowork_user_id keys.
+    const rows = await sql`
+      SELECT netcowork_user_id, slug FROM provision_users
+      WHERE netcowork_user_id IN (${'cli:alice1'}, ${'nc-real-1'})
+      ORDER BY netcowork_user_id
+    `;
+    expect(rows).toEqual([
+      { netcowork_user_id: 'cli:alice1', slug: 'alice1' },
+      { netcowork_user_id: 'nc-real-1', slug: 'alice2' },
+    ]);
+
+    // Re-resolving the CLI row's own identity still returns its own slug —
+    // the two identities never merge.
+    expect(await registry.resolveSlug('cli:alice1', 'alice1')).toBe('alice1');
+  });
+
   test('concurrent resolveSlug for the SAME user races safely to one slug', async () => {
     const [a, b] = await Promise.all([
       registry.resolveSlug('nc-race', 'bob'),

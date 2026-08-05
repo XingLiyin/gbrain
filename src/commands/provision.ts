@@ -311,10 +311,14 @@ export async function runProvision(engine: BrainEngine, args: string[]): Promise
     // G4 CLI 场景没有真实 netcowork 登录身份 —— 直接以运营者传入的 slug
     // 自映射为 provision_users.netcowork_user_id(`resolveSlug` 的派生规则
     // 只服务未来 M4a HTTP 端点的真实 netcowork 身份;这里 slug 已经是终态,
-    // 无需再派生)。幂等 upsert,重跑不产生变化。
+    // 无需再派生)。`netcowork_user_id` 打 `cli:` 前缀 —— 真实 netcowork
+    // user id 来自外部身份系统,格式不受本仓控制,裸用 slug 当 id 有极小
+    // 概率撞上未来某个真实 netcowork_user_id(尤其 slug 空间只有
+    // [a-z0-9]{1,6});前缀把 CLI 自开通身份钉死在独立命名空间,永不与真实
+    // 身份的 `resolveSlug` 路径相撞。幂等 upsert,重跑不产生变化。
     await sql`
       INSERT INTO provision_users (netcowork_user_id, slug, username)
-      VALUES (${opts.userSlug}, ${opts.userSlug}, ${opts.userSlug})
+      VALUES (${`cli:${opts.userSlug}`}, ${opts.userSlug}, ${opts.userSlug})
       ON CONFLICT (netcowork_user_id) DO NOTHING
     `;
 
