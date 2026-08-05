@@ -92,6 +92,12 @@ describe('sweepStaleDevicesCore', () => {
   const NOW = new Date('2026-08-05T00:00:00Z');
   const oldDate = (daysAgo: number) => new Date(NOW.getTime() - daysAgo * 24 * 3600 * 1000);
 
+  /**
+   * Default `getCurrentDevice`: re-reads as "unchanged from the snapshot"
+   * (same client_id, not retired) — matches the no-concurrency-during-sweep
+   * common case for every existing test below. Tests exercising the
+   * anti-race guard override this explicitly.
+   */
   function baseDeps(
     r: Recorder,
     active: SweepableDevice[],
@@ -105,6 +111,10 @@ describe('sweepStaleDevicesCore', () => {
       lastTokenIssuedAt: async (clientId) => tokenIssued[clientId] ?? null,
       listKeydirFiles: async () => keydirFiles,
       listKnownSlugs: async () => knownSlugs,
+      getCurrentDevice: async (slug, deviceId) => {
+        const match = active.find(d => d.slug === slug && d.deviceId === deviceId);
+        return match ? { clientId: match.clientId, retiredAt: null } : null;
+      },
       now: () => NOW,
     };
   }
@@ -201,6 +211,104 @@ describe('sweepStaleDevicesCore', () => {
     const report = await sweepStaleDevicesCore({ staleDays: STALE_DAYS }, deps);
     expect(report.swept_devices.map(d => d.deviceId)).toEqual(['phone']);
     expect(report.errors).toEqual([{ slug: 'alice1', deviceId: 'laptop', error: 'db down' }]);
+  });
+
+  // ── anti-race re-read (code review: Important finding) ────────────────────
+
+  test('a device concurrently re-provisioned (new client_id) since the snapshot was taken is SKIPPED, not cleaned', async () => {
+    const r = recorder();
+    r.pubPresence.add('alice1@laptop'); // the NEW pub, written by the concurrent re-provision
+    const active: SweepableDevice[] = [
+      { slug: 'alice1', deviceId: 'laptop', clientId: 'client-OLD', lastProvisionedAt: oldDate(300) },
+    ];
+    const deps: DeviceSweepDeps = {
+      ...baseDeps(r, active, { 'client-OLD': oldDate(120) }),
+      // Simulates: between listActiveDevices() and this device's cleanup,
+      // someone re-provisioned it — the row now points at a different client.
+      getCurrentDevice: async () => ({ clientId: 'client-NEW', retiredAt: null }),
+    };
+    const report = await sweepStaleDevicesCore({ staleDays: STALE_DAYS }, deps);
+
+    expect(report.swept_devices).toEqual([]);
+    expect(report.skipped).toEqual([{
+      slug: 'alice1', deviceId: 'laptop', reason: expect.stringContaining('client_id changed'),
+    }]);
+    expect(report.errors).toEqual([]);
+    // The new pub must survive — a filename-based rm would otherwise delete
+    // the freshly-written key belonging to the NEW client.
+    expect(r.pubPresence.has('alice1@laptop')).toBe(true);
+    expect(r.deletedClients).toEqual([]);
+    expect(r.removedPubs).toEqual([]);
+    expect(r.retired).toEqual([]);
+  });
+
+  test('a device concurrently retired (e.g. raced with another sweep/revoke run) since the snapshot is SKIPPED', async () => {
+    const r = recorder();
+    const active: SweepableDevice[] = [
+      { slug: 'alice1', deviceId: 'laptop', clientId: 'client-a', lastProvisionedAt: oldDate(300) },
+    ];
+    const deps: DeviceSweepDeps = {
+      ...baseDeps(r, active, { 'client-a': oldDate(120) }),
+      getCurrentDevice: async () => ({ clientId: 'client-a', retiredAt: oldDate(1) }), // already retired
+    };
+    const report = await sweepStaleDevicesCore({ staleDays: STALE_DAYS }, deps);
+
+    expect(report.swept_devices).toEqual([]);
+    expect(report.skipped).toEqual([{
+      slug: 'alice1', deviceId: 'laptop', reason: expect.stringContaining('already retired'),
+    }]);
+    expect(r.retired).toEqual([]); // retireDevice must NOT be called again (would stomp the real retired_at)
+  });
+
+  test('a device whose row vanished entirely since the snapshot is SKIPPED, not treated as an error', async () => {
+    const r = recorder();
+    const active: SweepableDevice[] = [
+      { slug: 'alice1', deviceId: 'laptop', clientId: 'client-a', lastProvisionedAt: oldDate(300) },
+    ];
+    const deps: DeviceSweepDeps = {
+      ...baseDeps(r, active, { 'client-a': oldDate(120) }),
+      getCurrentDevice: async () => null,
+    };
+    const report = await sweepStaleDevicesCore({ staleDays: STALE_DAYS }, deps);
+    expect(report.swept_devices).toEqual([]);
+    expect(report.errors).toEqual([]);
+    expect(report.skipped).toEqual([{
+      slug: 'alice1', deviceId: 'laptop', reason: expect.stringContaining('no longer exists'),
+    }]);
+  });
+
+  test('a device with an UNCHANGED snapshot is still swept normally (guard is not a blanket skip)', async () => {
+    const r = recorder();
+    r.pubPresence.add('alice1@laptop');
+    const active: SweepableDevice[] = [
+      { slug: 'alice1', deviceId: 'laptop', clientId: 'client-a', lastProvisionedAt: oldDate(300) },
+    ];
+    const report = await sweepStaleDevicesCore(
+      { staleDays: STALE_DAYS },
+      baseDeps(r, active, { 'client-a': oldDate(120) }), // default getCurrentDevice == unchanged
+    );
+    expect(report.swept_devices).toHaveLength(1);
+    expect(report.skipped).toEqual([]);
+    expect(r.deletedClients).toEqual(['client-a']);
+  });
+
+  test('getCurrentDevice throwing is fail-open: recorded in errors, not skipped, other devices unaffected', async () => {
+    const r = recorder();
+    const active: SweepableDevice[] = [
+      { slug: 'alice1', deviceId: 'laptop', clientId: 'client-a', lastProvisionedAt: oldDate(300) },
+      { slug: 'bob2', deviceId: 'phone', clientId: 'client-b', lastProvisionedAt: oldDate(300) },
+    ];
+    const deps: DeviceSweepDeps = {
+      ...baseDeps(r, active, {}),
+      getCurrentDevice: async (slug) => {
+        if (slug === 'alice1') throw new Error('registry unreachable');
+        return { clientId: 'client-b', retiredAt: null };
+      },
+    };
+    const report = await sweepStaleDevicesCore({ staleDays: STALE_DAYS }, deps);
+    expect(report.swept_devices.map(d => d.deviceId)).toEqual(['phone']);
+    expect(report.skipped).toEqual([]);
+    expect(report.errors).toEqual([{ slug: 'alice1', deviceId: 'laptop', error: 'registry unreachable' }]);
   });
 
   test('legacy_keys: a keydir file matching a known slug in pre-device `<slug>.pub` form is reported, never auto-removed', async () => {

@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   runProvisionCore,
+  parseRevokeTarget,
   type ProvisionClientOps,
   type ProvisionSourceOps,
   type ProvisionRegistryOps,
@@ -252,5 +253,56 @@ describe('runProvisionCore', () => {
       ...base, userSlug: 'bob2',
       pubkeyPath: writePubkey(root, 'not a key'),
     }, st.clientOps, st.sourceOps, st.registryOps)).rejects.toThrow();
+  });
+});
+
+describe('parseRevokeTarget (cowork M4 Task 3 code-review Minor fix — explicit `gbrain provision revoke <slug>@<device>` parsing)', () => {
+  test('a well-formed target parses cleanly', () => {
+    expect(parseRevokeTarget('alice1@laptop')).toEqual({ ok: true, slug: 'alice1', deviceId: 'laptop' });
+  });
+
+  test('missing argument is rejected', () => {
+    const r = parseRevokeTarget(undefined);
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error).toMatch(/missing/i);
+  });
+
+  test('no "@" at all is rejected, not silently treated as a bare device/slug', () => {
+    const r = parseRevokeTarget('alice1laptop');
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error).toContain('exactly one "@"');
+  });
+
+  test('MULTIPLE "@" (e.g. "x@y@z") is explicitly rejected, not silently split on the first "@"', () => {
+    const r = parseRevokeTarget('alice1@laptop@extra');
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      expect(r.error).toContain('exactly one "@"');
+      // Must not silently accept "laptop@extra" as the device id — that
+      // would be exactly the "silently split on the first @" bug this
+      // fix exists to prevent.
+      expect(r.error).not.toContain('invalid device id');
+    }
+  });
+
+  test('a slug that fails USER_SLUG_RE (uppercase) is rejected with a friendly message naming the bad segment', () => {
+    const r = parseRevokeTarget('Alice1@laptop');
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error).toContain('invalid user slug "Alice1"');
+  });
+
+  test('a slug that fails USER_SLUG_RE (too long / has a hyphen) is rejected', () => {
+    for (const bad of ['toolong7@laptop', 'al-ice@laptop']) {
+      const r = parseRevokeTarget(bad);
+      expect(r.ok).toBe(false);
+    }
+  });
+
+  test('a device id that fails DEVICE_ID_RE (empty, uppercase, too long) is rejected with a friendly message', () => {
+    for (const bad of ['alice1@', 'alice1@UPPER', `alice1@${'x'.repeat(33)}`]) {
+      const r = parseRevokeTarget(bad);
+      expect(r.ok).toBe(false);
+      if (!r.ok) expect(r.error).toMatch(/invalid device id|exactly one/);
+    }
   });
 });

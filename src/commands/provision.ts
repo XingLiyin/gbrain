@@ -72,6 +72,40 @@ function pubkeyFingerprint(pubkey: string): string {
   return createHash('sha256').update(pubkey).digest('hex');
 }
 
+export type ParsedRevokeTarget =
+  | { ok: true; slug: string; deviceId: string }
+  | { ok: false; error: string };
+
+/**
+ * cowork M4(Task 3 code-review Minor fix)—— `gbrain provision revoke
+ * <slug>@<device>` 的目标解析,显式复用 `USER_SLUG_RE`/`DEVICE_ID_RE`(与
+ * pubkey-provision 路径同一份校验,防定义漂移),而不是"切到第一个 @ 就
+ * 收工"。拒绝三类误输入:缺 `@`、多个 `@`(如 `x@y@z`,静默按第一个切会
+ * 把 `y@z` 当 device id 传下去,不是用户的本意)、slug/device 任一段不
+ * 匹配命名预算(大写/连字符 slug、空 device id 等)。纯函数(不碰
+ * DB/git),`runProvisionRevoke` 用它在任何副作用发生前早退。
+ */
+export function parseRevokeTarget(ref: string | undefined): ParsedRevokeTarget {
+  if (!ref) {
+    return { ok: false, error: 'missing <user-slug>@<device-id> argument' };
+  }
+  const parts = ref.split('@');
+  if (parts.length !== 2) {
+    return {
+      ok: false,
+      error: `"${ref}" must contain exactly one "@" separating <user-slug> and <device-id> (got ${parts.length - 1})`,
+    };
+  }
+  const [slug, deviceId] = parts;
+  if (!USER_SLUG_RE.test(slug)) {
+    return { ok: false, error: `invalid user slug "${slug}": must match ${USER_SLUG_RE} (≤6 lowercase alphanumeric chars, no hyphen)` };
+  }
+  if (!DEVICE_ID_RE.test(deviceId)) {
+    return { ok: false, error: `invalid device id "${deviceId}": must match ${DEVICE_ID_RE}` };
+  }
+  return { ok: true, slug, deviceId };
+}
+
 export interface ProvisionClientOps {
   register(name: string, sourceId: string, federatedRead: string[]):
     Promise<{ clientId: string; clientSecret: string | null }>;
@@ -472,14 +506,13 @@ async function runProvisionRevoke(args: string[]): Promise<void> {
 
   const ref = args.find(a => !a.startsWith('--'));
   const json = args.includes('--json');
-  const at = ref ? ref.indexOf('@') : -1;
-  if (!ref || at <= 0 || at === ref.length - 1) {
-    console.error(usage);
+  const parsed = parseRevokeTarget(ref);
+  if (!parsed.ok) {
+    console.error(`${usage}\n\n${parsed.error}`);
     process.exitCode = 1;
     return;
   }
-  const slug = ref.slice(0, at);
-  const deviceId = ref.slice(at + 1);
+  const { slug, deviceId } = parsed;
 
   const host = process.env.GBRAIN_GITOLITE_HOST || 'git@localhost';
   const adminKey = process.env.GBRAIN_GITOLITE_ADMIN_SSH_KEY || join(homedir(), '.ssh', 'gbrain-admin');

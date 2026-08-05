@@ -108,6 +108,12 @@ export interface DeviceSweepDeps extends DeviceCleanupDeps {
   listKeydirFiles(): Promise<string[]>;
   /** Every slug the provision registry knows about (any device state). */
   listKnownSlugs(): Promise<string[]>;
+  /**
+   * Re-read the CURRENT `provision_devices` row for (slug, deviceId), right
+   * before cleanup runs — the anti-race guard (see `sweepStaleDevicesCore`).
+   * `null` when the row no longer exists at all.
+   */
+  getCurrentDevice(slug: string, deviceId: string): Promise<{ clientId: string; retiredAt: Date | null } | null>;
   /** Injectable clock for deterministic tests; defaults to `new Date()`. */
   now?: () => Date;
 }
@@ -126,10 +132,25 @@ export interface LegacyKeyEntry {
   slug: string;
 }
 
+export interface SkippedDevice {
+  slug: string;
+  deviceId: string;
+  /** Human-readable reason the snapshot no longer matched at cleanup time. */
+  reason: string;
+}
+
 export interface DeviceSweepReport {
   swept_devices: SweptDevice[];
   legacy_keys: LegacyKeyEntry[];
   errors: Array<{ slug: string; deviceId: string; error: string }>;
+  /**
+   * Devices whose `listActiveDevices()` snapshot went stale between being
+   * read and being cleaned up (concurrent re-provision changed the
+   * client_id, or a concurrent sweep/revoke already retired the row) — see
+   * `sweepStaleDevicesCore`'s anti-race re-read. Treated as "activity
+   * changed, don't clean this round," not an error.
+   */
+  skipped: SkippedDevice[];
 }
 
 /** Matches `<slug>.pub` with no `@<device>` suffix — the pre-M4 (G4-era)
@@ -146,6 +167,7 @@ export async function sweepStaleDevicesCore(
 
   const swept: SweptDevice[] = [];
   const errors: DeviceSweepReport['errors'] = [];
+  const skipped: SkippedDevice[] = [];
 
   for (const device of active) {
     let lastActive: Date;
@@ -159,6 +181,46 @@ export async function sweepStaleDevicesCore(
 
     const ageMs = now.getTime() - lastActive.getTime();
     if (ageMs <= thresholdMs) continue; // "超" staleDays (spec §2) = strictly over, not >=
+
+    // Anti-race re-read (code review finding, Important): `active` is a
+    // snapshot taken once at the top of this function. Between that read
+    // and this device's cleanup, the SAME device may have been concurrently
+    // re-provisioned (new client_id, new keydir pub content under the SAME
+    // filename) or already retired (a concurrent sweep/revoke run). Acting
+    // on the stale snapshot would delete the NEW client (wrong one),
+    // overwrite the freshly-written pub file (`removeKeydirPub` matches by
+    // filename, not content), and stomp a `retired_at` that was already
+    // correctly set/cleared. Re-reading the CURRENT row right before
+    // cleanup and bailing on any mismatch turns that into a safe no-op:
+    // worst case this device is picked up again next run.
+    let current: { clientId: string; retiredAt: Date | null } | null;
+    try {
+      current = await deps.getCurrentDevice(device.slug, device.deviceId);
+    } catch (e) {
+      errors.push({ slug: device.slug, deviceId: device.deviceId, error: e instanceof Error ? e.message : String(e) });
+      continue;
+    }
+    if (!current) {
+      skipped.push({
+        slug: device.slug, deviceId: device.deviceId,
+        reason: 'device row no longer exists (concurrently removed) — skipped this round',
+      });
+      continue;
+    }
+    if (current.retiredAt !== null) {
+      skipped.push({
+        slug: device.slug, deviceId: device.deviceId,
+        reason: 'device already retired since the snapshot was taken (concurrent sweep/revoke) — skipped this round',
+      });
+      continue;
+    }
+    if (current.clientId !== device.clientId) {
+      skipped.push({
+        slug: device.slug, deviceId: device.deviceId,
+        reason: `client_id changed since the snapshot was taken (concurrent re-provision: was "${device.clientId}", now "${current.clientId}") — skipped this round`,
+      });
+      continue;
+    }
 
     try {
       await cleanupDevice(device, deps);
@@ -182,7 +244,7 @@ export async function sweepStaleDevicesCore(
     if (knownSlugs.has(m[1])) legacyKeys.push({ file, slug: m[1] });
   }
 
-  return { swept_devices: swept, legacy_keys: legacyKeys, errors };
+  return { swept_devices: swept, legacy_keys: legacyKeys, errors, skipped };
 }
 
 // ── real wiring (git + SQL) ─────────────────────────────────────────────────
@@ -286,6 +348,10 @@ export async function runDeviceSweepReal(
     },
     listKeydirFiles: async () => realListKeydirFiles(cfg.workDir),
     listKnownSlugs: async () => registry.listAllSlugs(),
+    getCurrentDevice: async (slug, deviceId) => {
+      const d = await registry.getDeviceBySlug(slug, deviceId);
+      return d ? { clientId: d.clientId, retiredAt: d.retiredAt } : null;
+    },
   };
   return sweepStaleDevicesCore({ staleDays: cfg.staleDays }, deps);
 }

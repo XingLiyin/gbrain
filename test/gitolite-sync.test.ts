@@ -205,7 +205,7 @@ describe('runGitoliteSyncCore', () => {
     const legacyKeys = [{ file: 'bob2.pub', slug: 'bob2' }];
     const r = await runGitoliteSyncCore({ checkoutsDir: f.checkouts }, {
       ...f.deps,
-      sweepDevices: async () => ({ swept_devices: sweptDevices, legacy_keys: legacyKeys, errors: [] }),
+      sweepDevices: async () => ({ swept_devices: sweptDevices, legacy_keys: legacyKeys, errors: [], skipped: [] }),
     });
     expect(r.swept_devices).toEqual(sweptDevices);
     expect(r.legacy_keys).toEqual(legacyKeys);
