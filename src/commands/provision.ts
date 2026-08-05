@@ -67,6 +67,31 @@ export const DEVICE_ID_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
  */
 export const PUBKEY_RE = /^(ssh-(?:ed25519|rsa)|ecdsa-sha2-[a-z0-9-]+) [A-Za-z0-9+/=]+( \S+)?$/;
 
+/**
+ * `registerClientManual`'s `scopes` argument for every provisioned device
+ * client (CLI + HTTP endpoint). MUST be space-separated — `parseScopeString`
+ * (src/core/scope.ts) splits on `' '` only, NOT `,`. Both real production
+ * wiring sites (this file's `runProvision` CLI entry, and serve-http.ts's
+ * `POST /api/provision` route setup) import this constant instead of each
+ * carrying their own literal — a single source of truth so the literal
+ * can't silently drift back to a comma-joined string that
+ * `assertAllowedScopes` (src/core/scope.ts) would reject as an unknown
+ * scope on every real (non-test-stub) client registration.
+ *
+ * cowork M4 final-review-round-2 finding (found while writing C1's
+ * real-fixture regression test in test/device-sweep-integration.test.ts):
+ * both production call sites previously passed the literal `'read,write'`
+ * (comma), which `assertAllowedScopes` throws on unconditionally —
+ * `gbrain provision` CLI and `POST /api/provision` would 500/error on
+ * EVERY real client registration. No test caught it because every
+ * `ProvisionClientOps.register` stub in provision.test.ts /
+ * provision-endpoint.test.ts fakes the client entirely, and no test invokes
+ * `runProvision` (the real CLI entry) or spins up `runServeHttp`'s actual
+ * inline wiring — see those test files' own top comments on why (real DB +
+ * full HTTP server bring-up).
+ */
+export const PROVISION_CLIENT_SCOPES = 'read write';
+
 /** 公钥内容的稳定指纹(SHA-256 hex),用于注册表 pubkey_fp 审计列。 */
 function pubkeyFingerprint(pubkey: string): string {
   return createHash('sha256').update(pubkey).digest('hex');
@@ -401,7 +426,7 @@ export async function runProvision(engine: BrainEngine, args: string[]): Promise
     const clientOps: ProvisionClientOps = {
       register: async (name, sourceId, federatedRead) => {
         const { clientId, clientSecret } = await provider.registerClientManual(
-          name, ['client_credentials'], 'read,write', [], sourceId, federatedRead,
+          name, ['client_credentials'], PROVISION_CLIENT_SCOPES, [], sourceId, federatedRead,
         );
         return { clientId, clientSecret: clientSecret ?? null };
       },

@@ -52,7 +52,7 @@ import { homedir } from 'node:os';
 import { join as pathJoin } from 'node:path';
 import { registerProvisionRoute, resolveNetcoworkBaseUrl } from './provision-endpoint.ts';
 import { ProvisionRegistry } from '../core/provision-registry.ts';
-import type { ProvisionClientOps, ProvisionSourceOps, ProvisionRegistryOps } from './provision.ts';
+import { PROVISION_CLIENT_SCOPES, type ProvisionClientOps, type ProvisionSourceOps, type ProvisionRegistryOps } from './provision.ts';
 import { addSource, SourceOpError } from '../core/sources-ops.ts';
 
 /**
@@ -1044,7 +1044,7 @@ export async function runServeHttp(engine: BrainEngine, options: ServeHttpOption
     const provisionClientOps: ProvisionClientOps = {
       register: async (name, sourceId, federatedRead) => {
         const { clientId, clientSecret } = await oauthProvider.registerClientManual(
-          name, ['client_credentials'], 'read,write', [], sourceId, federatedRead,
+          name, ['client_credentials'], PROVISION_CLIENT_SCOPES, [], sourceId, federatedRead,
         );
         return { clientId, clientSecret: clientSecret ?? null };
       },

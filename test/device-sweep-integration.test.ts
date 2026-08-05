@@ -16,7 +16,7 @@ import { join } from 'node:path';
 import { PGLITE_SCHEMA_SQL } from '../src/core/pglite-schema.ts';
 import { ProvisionRegistry } from '../src/core/provision-registry.ts';
 import { runDeviceSweepReal, revokeDeviceCore, buildRealDeviceCleanupDeps, ensureAdminRepoReady } from '../src/commands/device-sweep.ts';
-import { runProvisionCore, type ProvisionClientOps, type ProvisionSourceOps, type ProvisionRegistryOps } from '../src/commands/provision.ts';
+import { runProvisionCore, PROVISION_CLIENT_SCOPES, type ProvisionClientOps, type ProvisionSourceOps, type ProvisionRegistryOps } from '../src/commands/provision.ts';
 import { GBrainOAuthProvider } from '../src/core/oauth-provider.ts';
 
 let db: PGlite;
@@ -221,6 +221,14 @@ describe('revokeDeviceCore against the real admin-repo cleanup deps (backs `gbra
 // wires runProvisionCore exactly like production (registryOps.getDevice ->
 // `registry.getActiveDeviceBySlug`) and proves the whole real-deps path
 // survives a sweep-then-reprovision cycle.
+//
+// final-review-round-2: `clientOps.register` below MUST pass
+// `PROVISION_CLIENT_SCOPES` (imported from provision.ts, the same constant
+// the real CLI/HTTP wiring uses) rather than a test-local scope string — a
+// hand-typed literal here would have quietly matched the pre-fix
+// `'read,write'` production bug (or drifted from a future production
+// change) without ever failing, exactly the "stub cover" pattern that let
+// that bug ship silently in the first place.
 const PUBKEY_1 = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeFakeFakeFakeFakeFakeFakeFakeFakeFakeFake1 alice@laptop';
 const PUBKEY_2 = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeFakeFakeFakeFakeFakeFakeFakeFakeFakeFake2 alice@laptop';
 
@@ -229,7 +237,7 @@ function realProvisionOps(): { clientOps: ProvisionClientOps; sourceOps: Provisi
     clientOps: {
       register: async (name, sourceId, federatedRead) => {
         const { clientId, clientSecret } = await oauthProvider.registerClientManual(
-          name, ['client_credentials'], 'read write', [], sourceId, federatedRead,
+          name, ['client_credentials'], PROVISION_CLIENT_SCOPES, [], sourceId, federatedRead,
         );
         return { clientId, clientSecret: clientSecret ?? null };
       },
@@ -344,7 +352,7 @@ describe('I1: client_credentials exchange bumps provision_devices.last_active_at
 
     await seedUser('nc-9', 'bob9');
     const { clientId, clientSecret } = await oauthProvider.registerClientManual(
-      'bob9@phone', ['client_credentials'], 'read write',
+      'bob9@phone', ['client_credentials'], PROVISION_CLIENT_SCOPES,
     );
     await registry.upsertDevice('nc-9', 'phone', { clientId, pubkeyFp: 'fp-9' });
 
@@ -361,7 +369,7 @@ describe('I1: client_credentials exchange bumps provision_devices.last_active_at
 
     // The real exchange — exercises GBrainOAuthProvider.exchangeClientCredentials's
     // fail-open UPDATE provision_devices SET last_active_at = now() bump.
-    const tokens = await oauthProvider.exchangeClientCredentials(clientId, clientSecret!, 'read write');
+    const tokens = await oauthProvider.exchangeClientCredentials(clientId, clientSecret!, PROVISION_CLIENT_SCOPES);
     expect(tokens.access_token).toBeTruthy();
 
     const after = await registry.getDevice('nc-9', 'phone');
