@@ -259,8 +259,30 @@ export async function runProvisionCore(
 
 // ── CLI 入口(真实 deps 接线)────────────────────────────────────────────
 
+const PROVISION_USAGE = [
+  'Usage:',
+  '  gbrain provision <user-slug> --pubkey <file> [--device <id>] [--team-sources a,b] [--json]',
+  '  gbrain provision list <user-slug> [--json]',
+  '  gbrain provision revoke <user-slug>@<device-id> [--json]',
+  '',
+  'revoke != ban. Revoke only clears ONE device\'s credentials (OAuth client +',
+  'gitolite key) and marks it retired — the device can silently re-provision',
+  'on its next login/doctor run (401 -> auto re-provision). To ban a person,',
+  'disable their netcowork account: that is the ONLY front door for bans',
+  '(it gates the introspection that gates provisioning itself).',
+].join('\n');
+
 export async function runProvision(engine: BrainEngine, args: string[]): Promise<void> {
-  const usage = 'Usage: gbrain provision <user-slug> --pubkey <file> [--device <id>] [--team-sources a,b] [--json]';
+  if (args[0] === 'list') {
+    await runProvisionList(args.slice(1));
+    return;
+  }
+  if (args[0] === 'revoke') {
+    await runProvisionRevoke(args.slice(1));
+    return;
+  }
+
+  const usage = PROVISION_USAGE;
   const positional = args.find(a => !a.startsWith('--'));
   const pubkeyIdx = args.indexOf('--pubkey');
   const teamIdx = args.indexOf('--team-sources');
@@ -350,7 +372,10 @@ export async function runProvision(engine: BrainEngine, args: string[]): Promise
 
     const registryOps: ProvisionRegistryOps = {
       getDevice: async (slug, deviceId) => {
-        const device = await registry.getDevice(slug, deviceId);
+        // NOTE: must be the slug-keyed lookup, not `registry.getDevice`
+        // (which filters on the opaque netcowork_user_id) — this callback's
+        // `slug` param is a USER SLUG, not a netcowork_user_id.
+        const device = await registry.getDeviceBySlug(slug, deviceId);
         return device ? { clientId: device.clientId } : null;
       },
       recordDevice: async (slug, deviceId, info) => {
@@ -375,4 +400,118 @@ export async function runProvision(engine: BrainEngine, args: string[]): Promise
       }
     }
   });
+}
+
+// ── `gbrain provision list <slug>` (cowork M4 Task 3) ───────────────────────
+
+async function runProvisionList(args: string[]): Promise<void> {
+  const usage = 'Usage: gbrain provision list <user-slug> [--json]';
+  const slug = args.find(a => !a.startsWith('--'));
+  const json = args.includes('--json');
+  if (!slug) {
+    console.error(usage);
+    process.exitCode = 1;
+    return;
+  }
+
+  const { withConfiguredSql } = await import('./auth.ts');
+  await withConfiguredSql(async (sql: any) => {
+    const { ProvisionRegistry } = await import('../core/provision-registry.ts');
+    const registry = new ProvisionRegistry({ sql });
+    const devices = await registry.listDevices(slug);
+
+    // 最近活跃口径与 sweep 一致(spec §2):该 client 最近 token 签发,
+    // 无 token 记录则退回 last_provisioned_at。
+    const rows = await Promise.all(devices.map(async (d) => {
+      const issued = await sql`SELECT MAX(created_at) AS m FROM oauth_tokens WHERE client_id = ${d.clientId}`;
+      const lastIssued = issued[0]?.m ? new Date(issued[0].m as string) : null;
+      const lastActive = lastIssued ?? d.lastProvisionedAt;
+      return {
+        device_id: d.deviceId,
+        client_id: d.clientId,
+        device_name: d.deviceName,
+        last_active: lastActive.toISOString(),
+        retired: d.retiredAt !== null,
+        retired_at: d.retiredAt ? d.retiredAt.toISOString() : null,
+      };
+    }));
+
+    if (json) {
+      console.log(JSON.stringify({ slug, devices: rows }, null, 2));
+      return;
+    }
+    if (rows.length === 0) {
+      console.log(`No devices provisioned for "${slug}".`);
+      return;
+    }
+    console.log(`Devices for "${slug}":\n`);
+    console.log('Device               Client                              Last active           Status');
+    console.log('─'.repeat(100));
+    for (const r of rows) {
+      const status = r.retired ? `RETIRED (${(r.retired_at ?? '').slice(0, 19)})` : 'active';
+      console.log(`${r.device_id.padEnd(20)} ${r.client_id.padEnd(35)} ${r.last_active.slice(0, 19).padEnd(20)}  ${status}`);
+    }
+    console.log('\nrevoke != ban — see `gbrain provision revoke --help` / M4 provisioning docs.');
+    console.log('To ban a person, disable their netcowork account (the only front door for bans).');
+  });
+}
+
+// ── `gbrain provision revoke <slug>@<device>` (cowork M4 Task 3) ───────────
+
+async function runProvisionRevoke(args: string[]): Promise<void> {
+  const usage = [
+    'Usage: gbrain provision revoke <user-slug>@<device-id> [--json]',
+    '',
+    'revoke != ban. This clears ONE device\'s OAuth client + gitolite key and',
+    'marks it retired in the registry — the device can silently re-provision',
+    'on its next login/doctor run (401 -> auto re-provision). This is NOT',
+    'account suspension. To ban a person, disable their netcowork account',
+    '(the only front door for bans — it gates the introspection that gates',
+    'provisioning itself).',
+  ].join('\n');
+
+  const ref = args.find(a => !a.startsWith('--'));
+  const json = args.includes('--json');
+  const at = ref ? ref.indexOf('@') : -1;
+  if (!ref || at <= 0 || at === ref.length - 1) {
+    console.error(usage);
+    process.exitCode = 1;
+    return;
+  }
+  const slug = ref.slice(0, at);
+  const deviceId = ref.slice(at + 1);
+
+  const host = process.env.GBRAIN_GITOLITE_HOST || 'git@localhost';
+  const adminKey = process.env.GBRAIN_GITOLITE_ADMIN_SSH_KEY || join(homedir(), '.ssh', 'gbrain-admin');
+  const adminUrl = process.env.GBRAIN_GITOLITE_ADMIN_URL || `${host}:gitolite-admin`;
+  const workDir = process.env.GBRAIN_GITOLITE_ADMIN_DIR || join(homedir(), '.gbrain', 'gitolite-admin');
+  const gitEnv = { GIT_SSH_COMMAND: `ssh -i "${adminKey}" -o BatchMode=yes` };
+
+  try {
+    const { withConfiguredSql } = await import('./auth.ts');
+    await withConfiguredSql(async (sql: any) => {
+      const { ProvisionRegistry } = await import('../core/provision-registry.ts');
+      const { ensureAdminRepoReady, buildRealDeviceCleanupDeps, revokeDeviceCore } = await import('./device-sweep.ts');
+      const registry = new ProvisionRegistry({ sql });
+      ensureAdminRepoReady(adminUrl, workDir, gitEnv);
+      const cleanupDeps = buildRealDeviceCleanupDeps({ sql, workDir, gitEnv });
+
+      const result = await revokeDeviceCore(
+        { slug, deviceId },
+        { getDevice: (s, d) => registry.getDeviceBySlug(s, d) },
+        cleanupDeps,
+      );
+
+      if (json) {
+        console.log(JSON.stringify({ slug, device_id: deviceId, client_id: result.clientId, revoked: true }, null, 2));
+      } else {
+        console.log(`Revoked ${slug}@${deviceId} (client ${result.clientId}): client+tokens deleted, keydir pub removed, registry marked retired.`);
+        console.log('\nrevoke != ban — this device can silently re-provision on its next login/doctor run.');
+        console.log('To ban a person, disable their netcowork account (the only front door for bans).');
+      }
+    });
+  } catch (e: any) {
+    console.error('Error:', e.message);
+    process.exitCode = 1;
+  }
 }

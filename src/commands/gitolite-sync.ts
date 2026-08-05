@@ -31,6 +31,7 @@ import type { BrainEngine } from '../core/engine.ts';
 import { cliOptsToProgressOptions, getCliOptions } from '../core/cli-options.ts';
 import { createProgress } from '../core/progress.ts';
 import { addSource, SourceOpError } from '../core/sources-ops.ts';
+import type { DeviceSweepReport, LegacyKeyEntry, SweptDevice } from './device-sweep.ts';
 
 // ── 纯解析(测试直接钉)─────────────────────────────────────────────────
 
@@ -75,6 +76,12 @@ export interface GitoliteSyncDeps {
   registerSource(id: string, dir: string): Promise<'added' | 'exists'>;
   /** 对已注册 source 触发一次增量 sync。 */
   syncSource(id: string): Promise<void>;
+  /**
+   * cowork M4(Task 3):轮尾设备清扫钩子(spec §2)。未注入时跳过(测试/
+   * 未接线场景),报告里的 swept_devices/legacy_keys 落空数组。钩子本身
+   * fail-open——抛错不影响仓收敛结果或整体 ok。
+   */
+  sweepDevices?(): Promise<DeviceSweepReport>;
 }
 
 export interface RepoOutcome {
@@ -89,6 +96,11 @@ export interface GitoliteSyncReport {
   repos: RepoOutcome[];
   /** checkout 在但 gitolite 侧已不可见的 source id(只报告不删除)。 */
   vanished: string[];
+  /** cowork M4(Task 3):本轮清扫掉的陈旧设备(client+tokens+keydir pub 删,
+   *  注册表 retired)。`deps.sweepDevices` 未注入或抛错时为空数组。 */
+  swept_devices: SweptDevice[];
+  /** T1 携带义务:存量 G4 时代 `<slug>.pub`(无设备行)——只报告不自动删。 */
+  legacy_keys: LegacyKeyEntry[];
   ok: boolean;
 }
 
@@ -170,7 +182,26 @@ export async function runGitoliteSyncCore(
       .sort();
   } catch { /* checkouts 目录读取失败不致命 */ }
 
-  return { repos: outcomes, vanished, ok: outcomes.every(o => o.action !== 'failed') };
+  // cowork M4(Task 3):轮尾设备清扫。fail-open 在两层——sweepStaleDevicesCore
+  // 内部逐设备 try/catch(见 device-sweep.ts),这里再包一层:整个清扫钩子
+  // 抛错也绝不拖垮已经收敛完的仓同步结果。
+  let sweptDevices: SweptDevice[] = [];
+  let legacyKeys: LegacyKeyEntry[] = [];
+  if (deps.sweepDevices) {
+    try {
+      const sweepReport = await deps.sweepDevices();
+      sweptDevices = sweepReport.swept_devices;
+      legacyKeys = sweepReport.legacy_keys;
+    } catch (e) {
+      process.stderr.write(`[gitolite-sync] device sweep failed (non-fatal): ${e instanceof Error ? e.message : String(e)}\n`);
+    }
+  }
+
+  return {
+    repos: outcomes, vanished,
+    swept_devices: sweptDevices, legacy_keys: legacyKeys,
+    ok: outcomes.every(o => o.action !== 'failed'),
+  };
 }
 
 // ── 单飞锁(mkdir 原子性;陈旧锁 >30min 自弃)────────────────────────────
@@ -206,6 +237,17 @@ export async function runGitoliteSync(engine: BrainEngine, args: string[]): Prom
   const sshKey = process.env.GBRAIN_GITOLITE_SSH_KEY || join(homedir(), '.ssh', 'gbrain-svc');
   // BatchMode:无 TTY 不询问;host key 由部署预置 known_hosts(无 TOFU)。
   const sshCmd = `ssh -i "${sshKey}" -o BatchMode=yes`;
+
+  // cowork M4(Task 3):设备清扫用 admin key(与上面只读发现用的 svc key
+  // 分开——清扫要往 gitolite-admin 仓写 keydir 删除),与 provision.ts 共享
+  // 同一组 env 键约定,workDir 也复用同一份 admin 工作 clone。
+  const staleDaysRaw = process.env.GBRAIN_DEVICE_STALE_DAYS;
+  const staleDays = staleDaysRaw && Number.isFinite(Number(staleDaysRaw)) && Number(staleDaysRaw) > 0
+    ? Number(staleDaysRaw) : 90;
+  const adminKey = process.env.GBRAIN_GITOLITE_ADMIN_SSH_KEY || join(homedir(), '.ssh', 'gbrain-admin');
+  const adminUrl = process.env.GBRAIN_GITOLITE_ADMIN_URL || `${host}:gitolite-admin`;
+  const adminWorkDir = process.env.GBRAIN_GITOLITE_ADMIN_DIR || join(homedir(), '.gbrain', 'gitolite-admin');
+  const adminGitEnv = { GIT_SSH_COMMAND: `ssh -i "${adminKey}" -o BatchMode=yes` };
 
   const lock = acquireLock(checkoutsDir);
   if (!lock) {
@@ -252,6 +294,14 @@ export async function runGitoliteSync(engine: BrainEngine, args: string[]): Prom
         });
         if (!json) process.stderr.write(log + `status=${result.status}\n`);
       },
+      sweepDevices: async () => {
+        const { sqlQueryForEngine } = await import('../core/sql-query.ts');
+        const { runDeviceSweepReal } = await import('./device-sweep.ts');
+        const sql = sqlQueryForEngine(engine);
+        return runDeviceSweepReal({
+          sql, staleDays, adminUrl, workDir: adminWorkDir, gitEnv: adminGitEnv,
+        });
+      },
     };
 
     const report = await runGitoliteSyncCore({ checkoutsDir, dryRun }, deps);
@@ -265,6 +315,12 @@ export async function runGitoliteSync(engine: BrainEngine, args: string[]): Prom
       }
       for (const v of report.vanished) {
         console.log(`  vanished     ${v} (checkout kept; removal is an operator action)`);
+      }
+      for (const d of report.swept_devices) {
+        console.log(`  swept        ${d.slug}@${d.deviceId} (client ${d.clientId}, idle ${d.ageDays}d) — client+tokens+key removed, registry retired`);
+      }
+      for (const k of report.legacy_keys) {
+        console.log(`  legacy_key   keydir/${k.file} (slug "${k.slug}", pre-device G4 format, no registry row) — reported only, not removed`);
       }
       console.log(report.ok
         ? `gitolite-sync: ${report.repos.length} repo(s) converged.`

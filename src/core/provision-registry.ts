@@ -179,6 +179,25 @@ export class ProvisionRegistry {
     return rows.length > 0 ? rowToDevice(rows[0]) : null;
   }
 
+  /**
+   * Read a single (slug, device) row by USER SLUG — the lookup shape every
+   * provision-flow caller actually has on hand (`runProvisionCore`'s
+   * `ProvisionRegistryOps.getDevice`, `POST /api/provision`, `gbrain
+   * provision revoke`). Distinct from `getDevice(userId, deviceId)` above,
+   * which filters on the opaque `netcowork_user_id` — passing a slug there
+   * silently returns null forever (slug !== netcowork_user_id in general).
+   * Joins through `provision_users` the same way `retireDevice` does.
+   */
+  async getDeviceBySlug(slug: string, deviceId: string): Promise<ProvisionedDevice | null> {
+    const rows = await this.sql`
+      SELECT d.user_id, d.device_id, d.client_id, d.pubkey_fp, d.device_name, d.last_provisioned_at, d.retired_at
+      FROM provision_devices d
+      JOIN provision_users u ON u.netcowork_user_id = d.user_id
+      WHERE u.slug = ${slug} AND d.device_id = ${deviceId}
+    `;
+    return rows.length > 0 ? rowToDevice(rows[0]) : null;
+  }
+
   /** All devices (active + retired) for a slug, ordered by device_id. */
   async listDevices(slug: string): Promise<ProvisionedDevice[]> {
     const rows = await this.sql`
@@ -211,5 +230,34 @@ export class ProvisionRegistry {
     if (rows.length === 0) {
       throw new Error(`No device "${deviceId}" found for slug "${slug}"`);
     }
+  }
+
+  /**
+   * cowork M4 (Task 3) — every non-retired device across ALL users, with its
+   * slug attached. Backs `gitolite-sync`'s device sweep (needs the full
+   * fleet, not one slug's devices like `listDevices`) — see
+   * src/commands/device-sweep.ts.
+   */
+  async listAllActiveDevices(): Promise<Array<ProvisionedDevice & { slug: string }>> {
+    const rows = await this.sql`
+      SELECT u.slug, d.user_id, d.device_id, d.client_id, d.pubkey_fp, d.device_name, d.last_provisioned_at, d.retired_at
+      FROM provision_devices d
+      JOIN provision_users u ON u.netcowork_user_id = d.user_id
+      WHERE d.retired_at IS NULL
+      ORDER BY u.slug, d.device_id
+    `;
+    return rows.map(r => ({ slug: r.slug as string, ...rowToDevice(r) }));
+  }
+
+  /**
+   * cowork M4 (Task 3) — every known slug (retired-device users included).
+   * Used by the device sweep's legacy-key scan: a keydir file named
+   * `<slug>.pub` (the pre-device G4 format, no `@<device>` suffix) is only
+   * flagged when its slug is one the registry actually knows about —
+   * otherwise it's noise (a stray file, not a governance gap).
+   */
+  async listAllSlugs(): Promise<string[]> {
+    const rows = await this.sql`SELECT slug FROM provision_users`;
+    return rows.map(r => r.slug as string);
   }
 }

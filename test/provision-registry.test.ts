@@ -162,6 +162,28 @@ describe('upsertDevice / getDevice / listDevices / retireDevice', () => {
     expect(await registry.getDevice('nc-1', 'nope')).toBeNull();
   });
 
+  test('getDeviceBySlug resolves by (slug, device_id) — the lookup shape every provision-flow caller actually has on hand', async () => {
+    // Regression coverage: runProvisionCore's ProvisionRegistryOps.getDevice
+    // contract (src/commands/provision.ts) is documented as taking the USER
+    // SLUG, not the opaque netcowork_user_id — the CLI, the HTTP endpoint,
+    // and `provision revoke` all only ever have the slug in hand. Calling
+    // `registry.getDevice(slug, deviceId)` directly (pre-fix production
+    // wiring) silently returns null forever, because `getDevice` filters on
+    // `user_id`, not a join through `provision_users.slug`. That's what
+    // `getDeviceBySlug` is for.
+    await seedUser('nc-1', 'alice1');
+    await registry.upsertDevice('nc-1', 'laptop', { clientId: 'client-a', pubkeyFp: 'fp-a' });
+
+    expect(await registry.getDeviceBySlug('alice1', 'laptop')).toMatchObject({
+      userId: 'nc-1', deviceId: 'laptop', clientId: 'client-a',
+    });
+    // Confirms the failure mode this method fixes: the raw user_id lookup
+    // with a slug value finds nothing (slug !== netcowork_user_id in general).
+    expect(await registry.getDevice('alice1', 'laptop')).toBeNull();
+    expect(await registry.getDeviceBySlug('alice1', 'nope')).toBeNull();
+    expect(await registry.getDeviceBySlug('ghost-slug', 'laptop')).toBeNull();
+  });
+
   test('two devices for one user coexist independently', async () => {
     await seedUser('nc-1', 'alice1');
     await registry.upsertDevice('nc-1', 'laptop', { clientId: 'client-a', pubkeyFp: 'fp-a' });
@@ -189,5 +211,39 @@ describe('upsertDevice / getDevice / listDevices / retireDevice', () => {
 
     await expect(registry.retireDevice('alice1', 'ghost')).rejects.toThrow();
     await expect(registry.retireDevice('ghost-slug', 'laptop')).rejects.toThrow();
+  });
+});
+
+describe('listAllActiveDevices / listAllSlugs (cowork M4 Task 3 — device sweep support)', () => {
+  async function seedUser(id: string, slug: string) {
+    await sql`INSERT INTO provision_users (netcowork_user_id, slug, username) VALUES (${id}, ${slug}, ${slug})`;
+  }
+
+  test('listAllActiveDevices returns only non-retired devices across ALL users, with slug attached', async () => {
+    await seedUser('nc-1', 'alice1');
+    await seedUser('nc-2', 'bob2');
+    await registry.upsertDevice('nc-1', 'laptop', { clientId: 'client-a', pubkeyFp: 'fp-a' });
+    await registry.upsertDevice('nc-1', 'phone', { clientId: 'client-b', pubkeyFp: 'fp-b' });
+    await registry.upsertDevice('nc-2', 'desktop', { clientId: 'client-c', pubkeyFp: 'fp-c' });
+    await registry.retireDevice('alice1', 'phone');
+
+    const active = await registry.listAllActiveDevices();
+    expect(active.map(d => `${d.slug}@${d.deviceId}`).sort()).toEqual(['alice1@laptop', 'bob2@desktop']);
+    const laptop = active.find(d => d.deviceId === 'laptop');
+    expect(laptop).toMatchObject({ slug: 'alice1', clientId: 'client-a' });
+    expect(laptop?.lastProvisionedAt).toBeInstanceOf(Date);
+  });
+
+  test('listAllActiveDevices returns empty when nothing is provisioned', async () => {
+    expect(await registry.listAllActiveDevices()).toEqual([]);
+  });
+
+  test('listAllSlugs returns every slug in the registry, retired devices included', async () => {
+    await seedUser('nc-1', 'alice1');
+    await seedUser('nc-2', 'bob2');
+    await registry.upsertDevice('nc-1', 'laptop', { clientId: 'client-a', pubkeyFp: 'fp-a' });
+    await registry.retireDevice('alice1', 'laptop');
+
+    expect((await registry.listAllSlugs()).sort()).toEqual(['alice1', 'bob2']);
   });
 });

@@ -1074,7 +1074,10 @@ export async function runServeHttp(engine: BrainEngine, options: ServeHttpOption
     };
     const provisionRegistryOps: ProvisionRegistryOps = {
       getDevice: async (slug, deviceId) => {
-        const device = await provisionRegistry.getDevice(slug, deviceId);
+        // NOTE: slug-keyed lookup, not `provisionRegistry.getDevice` (which
+        // filters on the opaque netcowork_user_id) — cowork M4 Task 3 fix,
+        // see ProvisionRegistry.getDeviceBySlug's doc comment.
+        const device = await provisionRegistry.getDeviceBySlug(slug, deviceId);
         return device ? { clientId: device.clientId } : null;
       },
       recordDevice: async (slug, deviceId, info) => {

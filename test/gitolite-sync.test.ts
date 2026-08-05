@@ -189,4 +189,41 @@ describe('runGitoliteSyncCore', () => {
     expect(r.repos[0]?.synced).toBe(false);
     expect(f.syncCalls).toEqual([]);
   });
+
+  // ── cowork M4 Task 3: device sweep hooked at the tail ─────────────────────
+
+  test('no sweepDevices dep injected -> report carries empty swept_devices/legacy_keys (back-compat default)', async () => {
+    const f = fixture();
+    const r = await runGitoliteSyncCore({ checkoutsDir: f.checkouts }, f.deps);
+    expect(r.swept_devices).toEqual([]);
+    expect(r.legacy_keys).toEqual([]);
+  });
+
+  test('sweepDevices dep result folds into the report', async () => {
+    const f = fixture();
+    const sweptDevices = [{ slug: 'alice1', deviceId: 'laptop', clientId: 'client-a', lastActiveAt: '2026-01-01T00:00:00.000Z', ageDays: 200 }];
+    const legacyKeys = [{ file: 'bob2.pub', slug: 'bob2' }];
+    const r = await runGitoliteSyncCore({ checkoutsDir: f.checkouts }, {
+      ...f.deps,
+      sweepDevices: async () => ({ swept_devices: sweptDevices, legacy_keys: legacyKeys, errors: [] }),
+    });
+    expect(r.swept_devices).toEqual(sweptDevices);
+    expect(r.legacy_keys).toEqual(legacyKeys);
+    expect(r.ok).toBe(true); // sweep succeeding doesn't change repo-convergence ok
+  });
+
+  test('sweepDevices throwing is fail-open: repo sync still succeeds, empty sweep lists', async () => {
+    const f = fixture();
+    const root = tempDir('gbrain-bare-');
+    const a = seedBareRepo(root, 'a');
+    f.setRepos({ 'ws/alice1/proj-a': a.bare });
+    const r = await runGitoliteSyncCore({ checkoutsDir: f.checkouts }, {
+      ...f.deps,
+      sweepDevices: async () => { throw new Error('db unreachable'); },
+    });
+    expect(r.ok).toBe(true);
+    expect(r.repos[0]?.action).toBe('cloned');
+    expect(r.swept_devices).toEqual([]);
+    expect(r.legacy_keys).toEqual([]);
+  });
 });
