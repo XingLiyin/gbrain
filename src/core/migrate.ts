@@ -5618,6 +5618,40 @@ export const MIGRATIONS: Migration[] = [
         ON take_proposals (source_id, page_slug, content_hash, prompt_version, md5(claim_text));
     `,
   },
+  {
+    version: 126,
+    name: 'provision_registry',
+    // cowork M4: device-dimension provisioning registry. netcowork login is
+    // the trust root; provision_users maps a netcowork identity to a stable
+    // gitolite/OAuth slug (derived once via candidate-search, never changes).
+    // provision_devices tracks one row per (user, device) so each device's
+    // OAuth client + gitolite keydir entry can be rotated/revoked
+    // independently. Mirrors src/schema.sql / src/core/pglite-schema.ts
+    // verbatim — fresh installs get both tables inline; this migration lands
+    // them on upgrade.
+    idempotent: true,
+    sql: `
+      CREATE TABLE IF NOT EXISTS provision_users (
+        netcowork_user_id TEXT PRIMARY KEY,
+        slug              TEXT NOT NULL UNIQUE,
+        username          TEXT NOT NULL,
+        created_at        TIMESTAMPTZ NOT NULL DEFAULT now()
+      );
+
+      CREATE TABLE IF NOT EXISTS provision_devices (
+        user_id             TEXT NOT NULL REFERENCES provision_users(netcowork_user_id) ON DELETE CASCADE,
+        device_id           TEXT NOT NULL,
+        client_id           TEXT NOT NULL,
+        pubkey_fp           TEXT NOT NULL,
+        device_name         TEXT,
+        last_provisioned_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        retired_at          TIMESTAMPTZ,
+        PRIMARY KEY (user_id, device_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_provision_devices_client ON provision_devices(client_id);
+      CREATE INDEX IF NOT EXISTS idx_provision_devices_active ON provision_devices(user_id) WHERE retired_at IS NULL;
+    `,
+  },
 ];
 
 export const LATEST_VERSION = MIGRATIONS.length > 0

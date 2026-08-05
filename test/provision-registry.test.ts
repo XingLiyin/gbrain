@@ -1,0 +1,157 @@
+// cowork M4 Task 1: provision registry — netcowork-user-id → slug derivation
+// (spec §1) + per-device rows (spec §1/§2 upsert semantics). In-memory PGLite,
+// same harness shape as test/oauth.test.ts.
+import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
+import { PGlite } from '@electric-sql/pglite';
+import { vector } from '@electric-sql/pglite/vector';
+import { pg_trgm } from '@electric-sql/pglite/contrib/pg_trgm';
+import { ProvisionRegistry } from '../src/core/provision-registry.ts';
+import { PGLITE_SCHEMA_SQL } from '../src/core/pglite-schema.ts';
+
+let db: PGlite;
+let sql: (strings: TemplateStringsArray, ...values: unknown[]) => Promise<any>;
+let registry: ProvisionRegistry;
+
+beforeAll(async () => {
+  db = new PGlite({ extensions: { vector, pg_trgm } });
+  await db.exec(PGLITE_SCHEMA_SQL);
+  sql = async (strings: TemplateStringsArray, ...values: unknown[]) => {
+    const query = strings.reduce((acc, str, i) => acc + str + (i < values.length ? `$${i + 1}` : ''), '');
+    const result = await db.query(query, values as any[]);
+    return result.rows;
+  };
+  registry = new ProvisionRegistry({ sql });
+}, 30_000);
+
+afterAll(async () => {
+  if (db) await db.close();
+}, 15_000);
+
+beforeEach(async () => {
+  await db.exec('DELETE FROM provision_devices; DELETE FROM provision_users;');
+});
+
+describe('resolveSlug', () => {
+  test('first call derives a slug and persists the row', async () => {
+    const slug = await registry.resolveSlug('nc-1', 'Alice Example');
+    expect(slug).toBe('alicee'); // lowercased, non-[a-z0-9] stripped, truncated to 6
+    const rows = await sql`SELECT slug, username FROM provision_users WHERE netcowork_user_id = ${'nc-1'}`;
+    expect(rows).toEqual([{ slug: 'alicee', username: 'Alice Example' }]);
+  });
+
+  test('same netcowork_user_id returns the SAME slug on repeat calls (never re-derives)', async () => {
+    const first = await registry.resolveSlug('nc-1', 'alice');
+    const second = await registry.resolveSlug('nc-1', 'alice');
+    expect(second).toBe(first);
+    // Even if username changes, the row (and slug) is untouched.
+    const third = await registry.resolveSlug('nc-1', 'totally-different-name');
+    expect(third).toBe(first);
+  });
+
+  test('collision on 6-char base falls back to 5-char + digit 2..9', async () => {
+    const first = await registry.resolveSlug('nc-1', 'alice');   // -> "alice"
+    const second = await registry.resolveSlug('nc-2', 'alice');  // collides -> "alice" truncates to 5 "alice" (already 5) + "2"
+    expect(first).toBe('alice');
+    expect(second).toBe('alice2');
+  });
+
+  test('exhausting the 5-char+digit band falls back to 4-char + two-digit', async () => {
+    // Seed the registry so 'alice' (6) and 'alice2'..'alice9' (5+digit) are
+    // all taken; the 9th distinct netcowork user must fall to 4-char+2digit.
+    await registry.resolveSlug('base', 'alice'); // 'alice'
+    for (let n = 2; n <= 9; n++) {
+      await registry.resolveSlug(`u${n}`, 'alice'); // 'alice2'..'alice9'
+    }
+    const overflow = await registry.resolveSlug('overflow', 'alice');
+    expect(overflow).toBe('alic10'); // 4-char base "alic" + first free two-digit "10"
+  });
+
+  test('username with no [a-z0-9] chars falls back to a safe base', async () => {
+    const slug = await registry.resolveSlug('nc-emoji', '!!!###');
+    expect(slug).toMatch(/^[a-z0-9]{1,6}$/);
+  });
+
+  test('concurrent resolveSlug for the SAME user races safely to one slug', async () => {
+    const [a, b] = await Promise.all([
+      registry.resolveSlug('nc-race', 'bob'),
+      registry.resolveSlug('nc-race', 'bob'),
+    ]);
+    expect(a).toBe(b);
+    const rows = await sql`SELECT slug FROM provision_users WHERE netcowork_user_id = ${'nc-race'}`;
+    expect(rows.length).toBe(1);
+  });
+});
+
+describe('upsertDevice / getDevice / listDevices / retireDevice', () => {
+  async function seedUser(id: string, slug: string) {
+    await sql`INSERT INTO provision_users (netcowork_user_id, slug, username) VALUES (${id}, ${slug}, ${slug})`;
+  }
+
+  test('upsertDevice on a new (user, device) pair reports created=true', async () => {
+    await seedUser('nc-1', 'alice1');
+    const result = await registry.upsertDevice('nc-1', 'laptop', {
+      clientId: 'client-a', pubkeyFp: 'fp-a', deviceName: 'Alice Laptop',
+    });
+    expect(result.created).toBe(true);
+    const device = await registry.getDevice('nc-1', 'laptop');
+    expect(device).toMatchObject({
+      userId: 'nc-1', deviceId: 'laptop', clientId: 'client-a', pubkeyFp: 'fp-a', deviceName: 'Alice Laptop',
+    });
+    expect(device?.retiredAt).toBeNull();
+  });
+
+  test('upsertDevice on an existing (user, device) pair reports created=false and overwrites fields', async () => {
+    await seedUser('nc-1', 'alice1');
+    await registry.upsertDevice('nc-1', 'laptop', { clientId: 'client-a', pubkeyFp: 'fp-a' });
+    const result = await registry.upsertDevice('nc-1', 'laptop', {
+      clientId: 'client-b', pubkeyFp: 'fp-b', deviceName: 'renamed',
+    });
+    expect(result.created).toBe(false);
+    const device = await registry.getDevice('nc-1', 'laptop');
+    expect(device).toMatchObject({ clientId: 'client-b', pubkeyFp: 'fp-b', deviceName: 'renamed' });
+  });
+
+  test('upsertDevice on a retired device un-retires it (retired_at reset to NULL)', async () => {
+    await seedUser('nc-1', 'alice1');
+    await registry.upsertDevice('nc-1', 'laptop', { clientId: 'client-a', pubkeyFp: 'fp-a' });
+    await registry.retireDevice('alice1', 'laptop');
+    expect((await registry.getDevice('nc-1', 'laptop'))?.retiredAt).not.toBeNull();
+
+    await registry.upsertDevice('nc-1', 'laptop', { clientId: 'client-c', pubkeyFp: 'fp-c' });
+    expect((await registry.getDevice('nc-1', 'laptop'))?.retiredAt).toBeNull();
+  });
+
+  test('getDevice returns null when the device row does not exist', async () => {
+    await seedUser('nc-1', 'alice1');
+    expect(await registry.getDevice('nc-1', 'nope')).toBeNull();
+  });
+
+  test('two devices for one user coexist independently', async () => {
+    await seedUser('nc-1', 'alice1');
+    await registry.upsertDevice('nc-1', 'laptop', { clientId: 'client-a', pubkeyFp: 'fp-a' });
+    await registry.upsertDevice('nc-1', 'phone', { clientId: 'client-b', pubkeyFp: 'fp-b' });
+    const devices = await registry.listDevices('alice1');
+    expect(devices.map(d => d.deviceId).sort()).toEqual(['laptop', 'phone']);
+  });
+
+  test('listDevices scopes by slug — a different user is not returned', async () => {
+    await seedUser('nc-1', 'alice1');
+    await seedUser('nc-2', 'bob2');
+    await registry.upsertDevice('nc-1', 'laptop', { clientId: 'client-a', pubkeyFp: 'fp-a' });
+    await registry.upsertDevice('nc-2', 'laptop', { clientId: 'client-x', pubkeyFp: 'fp-x' });
+    const devices = await registry.listDevices('alice1');
+    expect(devices.length).toBe(1);
+    expect(devices[0].clientId).toBe('client-a');
+  });
+
+  test('retireDevice marks retired_at and throws for an unknown device', async () => {
+    await seedUser('nc-1', 'alice1');
+    await registry.upsertDevice('nc-1', 'laptop', { clientId: 'client-a', pubkeyFp: 'fp-a' });
+    await registry.retireDevice('alice1', 'laptop');
+    const device = await registry.getDevice('nc-1', 'laptop');
+    expect(device?.retiredAt).toBeInstanceOf(Date);
+
+    await expect(registry.retireDevice('alice1', 'ghost')).rejects.toThrow();
+    await expect(registry.retireDevice('ghost-slug', 'laptop')).rejects.toThrow();
+  });
+});

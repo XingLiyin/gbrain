@@ -1203,6 +1203,56 @@ export class GBrainOAuthProvider implements OAuthServerProvider {
     };
   }
 
+  /**
+   * cowork M4 (Task 1) — rotate an existing confidential client's secret in
+   * place, keeping `client_id` stable. Used by device-dimension provisioning
+   * (`gbrain provision --device`): when a device re-provisions (e.g. a
+   * reinstall), its OAuth client already exists in the registry, so the
+   * client is NOT deleted+recreated — that would churn `client_id`, which
+   * the provision registry's `provision_devices.client_id` column and any
+   * already-distributed terminal config reference. Rotating in place is the
+   * smaller blast radius: only the secret changes, and it mirrors
+   * `rescopeClient`'s "admin-gated, takes effect immediately" posture.
+   *
+   * Old secret stops verifying on the NEXT `client_credentials` exchange
+   * (exchangeClientCredentials compares against the freshly-hashed value);
+   * access tokens already issued under the old secret remain valid until
+   * their own TTL expires (rotating a secret doesn't retroactively revoke
+   * live tokens — same posture as a plain password rotation).
+   *
+   * Throws if the client doesn't exist, or if it's a public client
+   * (`token_endpoint_auth_method: 'none'`) — public clients never have a
+   * secret, so "rotate" is meaningless for them.
+   */
+  async rotateClientSecret(
+    clientId: string,
+  ): Promise<{ clientId: string; clientName: string; clientSecret: string }> {
+    const client = await this._clientsStore.getClient(clientId);
+    if (!client) {
+      throw new Error(`No OAuth client found with id "${clientId}"`);
+    }
+    if (client.client_secret === undefined) {
+      throw new Error(
+        `Client "${clientId}" is a public client (token_endpoint_auth_method=none) — it has no secret to rotate.`,
+      );
+    }
+    const clientSecret = generateToken('gbrain_cs_');
+    const secretHash = hashToken(clientSecret);
+    const rows = await this.sql`
+      UPDATE oauth_clients SET client_secret_hash = ${secretHash}
+      WHERE client_id = ${clientId}
+      RETURNING client_id, client_name
+    `;
+    if (rows.length === 0) {
+      throw new Error(`No OAuth client found with id "${clientId}"`);
+    }
+    return {
+      clientId: rows[0].client_id as string,
+      clientName: (rows[0].client_name as string | null) ?? '',
+      clientSecret,
+    };
+  }
+
   // -------------------------------------------------------------------------
   // Internal: Issue access + optional refresh tokens
   // -------------------------------------------------------------------------

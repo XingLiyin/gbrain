@@ -1,6 +1,7 @@
-// cowork 集成 G4:`gbrain provision <user> --pubkey <file>` —— 一站式开通。
+// cowork 集成 G4 + M4 设备化:`gbrain provision <user> --pubkey <file> [--device <id>]`
+// —— 一站式开通,设备维度(spec §1/§2)。
 // gitolite-admin 用本地裸仓 fixture(git clone 支持纯路径,零 SSH);
-// OAuth client 与 source 操作用内存 stub。
+// OAuth client / source / provision registry 操作用内存 stub。
 import { afterEach, describe, expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -10,6 +11,7 @@ import {
   runProvisionCore,
   type ProvisionClientOps,
   type ProvisionSourceOps,
+  type ProvisionRegistryOps,
 } from '../src/commands/provision.ts';
 
 const tempDirs: string[] = [];
@@ -47,11 +49,22 @@ function adminLsTree(bare: string): string[] {
   return (r.stdout ?? '').trim().split('\n').filter(Boolean);
 }
 
+interface RecordedDevice {
+  slug: string;
+  deviceId: string;
+  clientId: string;
+  pubkeyFp: string;
+  deviceName?: string;
+}
+
 interface Stubs {
   clientOps: ProvisionClientOps;
   sourceOps: ProvisionSourceOps;
+  registryOps: ProvisionRegistryOps;
   registered: Array<{ name: string; sourceId: string; federatedRead: string[] }>;
   rescoped: Array<{ clientId: string; federatedRead: string[] }>;
+  rotated: Array<{ clientId: string }>;
+  devices: RecordedDevice[];
   capSources: string[];
   wsSources: string[];
 }
@@ -59,21 +72,40 @@ interface Stubs {
 function stubs(): Stubs {
   const registered: Stubs['registered'] = [];
   const rescoped: Stubs['rescoped'] = [];
+  const rotated: Stubs['rotated'] = [];
+  const devices: RecordedDevice[] = [];
   const capSources: string[] = [];
+  let nextClientId = 0;
+  let nextSecret = 0;
   const s: Stubs = {
-    registered, rescoped, capSources, wsSources: [],
+    registered, rescoped, rotated, devices, capSources, wsSources: [],
     clientOps: {
-      findClientByName: async (name) =>
-        registered.some(r => r.name === name) ? 'existing-client-id' : null,
       register: async (name, sourceId, federatedRead) => {
         registered.push({ name, sourceId, federatedRead });
-        return { clientId: 'new-client-id', clientSecret: 's3cret' };
+        nextClientId++;
+        return { clientId: `client-${nextClientId}`, clientSecret: `secret-initial-${nextClientId}` };
       },
       rescope: async (clientId, federatedRead) => { rescoped.push({ clientId, federatedRead }); },
+      rotate: async (clientId) => {
+        rotated.push({ clientId });
+        nextSecret++;
+        return { clientSecret: `secret-rotated-${nextSecret}` };
+      },
     },
     sourceOps: {
       listWsSources: async (slug) => s.wsSources.filter(x => x.startsWith(`ws-${slug}-`)),
       ensureCapSource: async (id) => { if (!capSources.includes(id)) capSources.push(id); },
+    },
+    registryOps: {
+      getDevice: async (slug, deviceId) => {
+        const rec = devices.find(d => d.slug === slug && d.deviceId === deviceId);
+        return rec ? { clientId: rec.clientId } : null;
+      },
+      recordDevice: async (slug, deviceId, info) => {
+        const idx = devices.findIndex(d => d.slug === slug && d.deviceId === deviceId);
+        const row: RecordedDevice = { slug, deviceId, ...info };
+        if (idx >= 0) devices[idx] = row; else devices.push(row);
+      },
     },
   };
   return s;
@@ -88,7 +120,7 @@ function writePubkey(dir: string, content: string): string {
 const PUBKEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeFakeFakeFakeFakeFakeFakeFakeFakeFakeFake alice@dev';
 
 describe('runProvisionCore', () => {
-  test('first run: pubkey lands in gitolite-admin, client registered, cap source ensured', async () => {
+  test('first run: pubkey lands in gitolite-admin under <slug>@<device>.pub, client registered, cap source ensured', async () => {
     const root = tempDir('gbrain-prov-');
     const bare = bareAdminRepo(root);
     const st = stubs();
@@ -101,20 +133,28 @@ describe('runProvisionCore', () => {
       workDir: join(root, 'admin-work'),
       hostLabel: 'git@team-server',
       teamSources: ['wiki'],
-    }, st.clientOps, st.sourceOps);
+    }, st.clientOps, st.sourceOps, st.registryOps);
 
-    expect(adminLsTree(bare)).toContain('keydir/alice1.pub');
+    // No --device given: defaults to "cli".
+    expect(adminLsTree(bare)).toContain('keydir/alice1@cli.pub');
+    expect(report.deviceId).toBe('cli');
     expect(report.pubkey).toBe('added');
     expect(report.client.created).toBe(true);
-    expect(report.client.clientSecret).toBe('s3cret');
+    expect(report.client.clientSecret).toBe('secret-initial-1');
     expect(st.capSources).toEqual(['cap-alice1']);
     // 读面 = cap 源 + 本人 ws 源(逐源枚举)+ 授权团队源
     expect(report.federatedRead).toEqual(['cap-alice1', 'ws-alice1-proj-a', 'wiki']);
     expect(report.config.user_slug).toBe('alice1');
+    expect(report.config.device_id).toBe('cli');
     expect(report.config.host).toBe('git@team-server');
+    // registry recorded AFTER the external side effects succeeded (spec §2).
+    expect(st.devices).toEqual([{
+      slug: 'alice1', deviceId: 'cli', clientId: 'client-1',
+      pubkeyFp: expect.any(String), deviceName: undefined,
+    }]);
   });
 
-  test('rerun is idempotent: unchanged pubkey, client rescoped not recreated', async () => {
+  test('same device rerun is idempotent on pubkey but ROTATES the client secret', async () => {
     const root = tempDir('gbrain-prov-');
     const bare = bareAdminRepo(root);
     const st = stubs();
@@ -125,19 +165,50 @@ describe('runProvisionCore', () => {
       workDir: join(root, 'admin-work'),
       hostLabel: 'git@team-server',
     };
-    await runProvisionCore(opts, st.clientOps, st.sourceOps);
+    const r1 = await runProvisionCore(opts, st.clientOps, st.sourceOps, st.registryOps);
 
     st.wsSources.push('ws-alice1-newproj');   // 新 workspace 出现后重跑刷新读面
-    const r2 = await runProvisionCore(opts, st.clientOps, st.sourceOps);
+    const r2 = await runProvisionCore(opts, st.clientOps, st.sourceOps, st.registryOps);
+
     expect(r2.pubkey).toBe('unchanged');
     expect(r2.client.created).toBe(false);
-    expect(r2.client.clientSecret).toBeNull();
-    expect(st.registered.length).toBe(1);
-    expect(st.rescoped.length).toBe(1);
+    expect(r2.client.clientId).toBe(r1.client.clientId); // client_id stable across rotate
+    expect(r2.client.clientSecret).not.toBeNull();
+    expect(r2.client.clientSecret).not.toBe(r1.client.clientSecret); // rotated == changed
+    expect(st.registered.length).toBe(1);   // only the first run registers a new client
+    expect(st.rescoped.length).toBe(1);     // only the rerun rescopes (device-hit branch)
+    expect(st.rotated.length).toBe(1);      // only the rerun rotates
     expect(st.rescoped[0]?.federatedRead).toContain('ws-alice1-newproj');
+    expect(st.rotated[0]?.clientId).toBe(r1.client.clientId);
   });
 
-  test('changed pubkey is an update commit', async () => {
+  test('a DIFFERENT device for the same user gets its own client and keydir entry, independent of the first', async () => {
+    const root = tempDir('gbrain-prov-');
+    const bare = bareAdminRepo(root);
+    const st = stubs();
+    const base = {
+      userSlug: 'alice1',
+      pubkeyPath: writePubkey(root, PUBKEY),
+      adminUrl: bare,
+      workDir: join(root, 'admin-work'),
+      hostLabel: 'git@team-server',
+    };
+    const laptop = await runProvisionCore({ ...base, deviceId: 'laptop' }, st.clientOps, st.sourceOps, st.registryOps);
+    const phone = await runProvisionCore({ ...base, deviceId: 'phone', deviceName: 'Alice Phone' }, st.clientOps, st.sourceOps, st.registryOps);
+
+    expect(laptop.client.created).toBe(true);
+    expect(phone.client.created).toBe(true);
+    expect(laptop.client.clientId).not.toBe(phone.client.clientId);
+    expect(adminLsTree(bare)).toContain('keydir/alice1@laptop.pub');
+    expect(adminLsTree(bare)).toContain('keydir/alice1@phone.pub');
+    // Rerunning "laptop" must not rotate/rescope "phone"'s client.
+    const laptopAgain = await runProvisionCore({ ...base, deviceId: 'laptop' }, st.clientOps, st.sourceOps, st.registryOps);
+    expect(laptopAgain.client.clientId).toBe(laptop.client.clientId);
+    expect(st.rotated.map(r => r.clientId)).toEqual([laptop.client.clientId]);
+    expect(st.devices.find(d => d.deviceId === 'phone')?.deviceName).toBe('Alice Phone');
+  });
+
+  test('changed pubkey for the same device is an update commit', async () => {
     const root = tempDir('gbrain-prov-');
     const bare = bareAdminRepo(root);
     const st = stubs();
@@ -148,15 +219,15 @@ describe('runProvisionCore', () => {
       workDir: join(root, 'admin-work'),
       hostLabel: 'git@team-server',
     };
-    await runProvisionCore(opts, st.clientOps, st.sourceOps);
+    await runProvisionCore(opts, st.clientOps, st.sourceOps, st.registryOps);
     const r2 = await runProvisionCore(
       { ...opts, pubkeyPath: writePubkey(root, PUBKEY.replace('alice@dev', 'alice@new')) },
-      st.clientOps, st.sourceOps,
+      st.clientOps, st.sourceOps, st.registryOps,
     );
     expect(r2.pubkey).toBe('updated');
   });
 
-  test('rejects bad slug and bad pubkey', async () => {
+  test('rejects bad slug, bad device id, and bad pubkey', async () => {
     const root = tempDir('gbrain-prov-');
     const bare = bareAdminRepo(root);
     const st = stubs();
@@ -168,13 +239,18 @@ describe('runProvisionCore', () => {
     };
     // 大写/超长/连字符 slug 全拒(命名预算:^[a-z0-9]{1,6}$)
     for (const slug of ['Alice', 'toolong7', 'a-b']) {
-      await expect(runProvisionCore({ ...base, userSlug: slug }, st.clientOps, st.sourceOps))
+      await expect(runProvisionCore({ ...base, userSlug: slug }, st.clientOps, st.sourceOps, st.registryOps))
+        .rejects.toThrow();
+    }
+    // 非法 device id(空白/@/大写/超长)全拒
+    for (const deviceId of ['', 'My Laptop', 'a@b', 'UPPER', 'x'.repeat(33)]) {
+      await expect(runProvisionCore({ ...base, userSlug: 'bob2', deviceId }, st.clientOps, st.sourceOps, st.registryOps))
         .rejects.toThrow();
     }
     // 非 ssh 公钥内容拒
     await expect(runProvisionCore({
       ...base, userSlug: 'bob2',
       pubkeyPath: writePubkey(root, 'not a key'),
-    }, st.clientOps, st.sourceOps)).rejects.toThrow();
+    }, st.clientOps, st.sourceOps, st.registryOps)).rejects.toThrow();
   });
 });

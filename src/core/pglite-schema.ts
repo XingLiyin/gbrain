@@ -937,6 +937,30 @@ CREATE TABLE IF NOT EXISTS oauth_codes (
 );
 
 -- ============================================================
+-- Provision registry (cowork M4): device-dimension identity. Mirrors
+-- src/schema.sql verbatim — keep both in lockstep (schema-drift E2E gate).
+-- ============================================================
+CREATE TABLE IF NOT EXISTS provision_users (
+  netcowork_user_id TEXT PRIMARY KEY,
+  slug              TEXT NOT NULL UNIQUE,
+  username          TEXT NOT NULL,
+  created_at        TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS provision_devices (
+  user_id             TEXT NOT NULL REFERENCES provision_users(netcowork_user_id) ON DELETE CASCADE,
+  device_id           TEXT NOT NULL,
+  client_id           TEXT NOT NULL,
+  pubkey_fp           TEXT NOT NULL,
+  device_name         TEXT,
+  last_provisioned_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  retired_at          TIMESTAMPTZ,
+  PRIMARY KEY (user_id, device_id)
+);
+CREATE INDEX IF NOT EXISTS idx_provision_devices_client ON provision_devices(client_id);
+CREATE INDEX IF NOT EXISTS idx_provision_devices_active ON provision_devices(user_id) WHERE retired_at IS NULL;
+
+-- ============================================================
 -- op_checkpoints (v0.36+ autonomous-remediation wave, migration v67)
 -- Shared checkpoint table for long-running ops. See migrate.ts:67 for
 -- the design rationale; PGLite engine can also fall back to file-backed

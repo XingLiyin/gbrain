@@ -292,6 +292,60 @@ describe('rescopeClient', () => {
 });
 
 // ---------------------------------------------------------------------------
+// rotateClientSecret (cowork M4 Task 1) — device re-provision path: keep
+// client_id stable, mint a fresh secret, old secret stops verifying.
+// ---------------------------------------------------------------------------
+
+describe('rotateClientSecret', () => {
+  test('mints a new secret, keeps client_id stable, and invalidates the old secret for future exchanges', async () => {
+    const { clientId, clientSecret: oldSecret } = await provider.registerClientManual(
+      'rotate-test', ['client_credentials'], 'read write',
+    );
+    if (!oldSecret) throw new Error('test bug: expected confidential client to have secret');
+
+    const rotated = await provider.rotateClientSecret(clientId);
+    expect(rotated.clientId).toBe(clientId);
+    expect(rotated.clientName).toBe('rotate-test');
+    expect(rotated.clientSecret).toStartWith('gbrain_cs_');
+    expect(rotated.clientSecret).not.toBe(oldSecret);
+
+    // Old secret is dead for new token exchanges...
+    await expect(
+      provider.exchangeClientCredentials(clientId, oldSecret, 'read write'),
+    ).rejects.toThrow('Invalid client secret');
+    // ...new secret works.
+    const tokens = await provider.exchangeClientCredentials(clientId, rotated.clientSecret, 'read write');
+    expect(tokens.access_token).toStartWith('gbrain_at_');
+  });
+
+  test('rotating does not retroactively revoke an access token already issued under the old secret', async () => {
+    const { clientId, clientSecret } = await provider.registerClientManual(
+      'rotate-live-token', ['client_credentials'], 'read write',
+    );
+    if (!clientSecret) throw new Error('test bug: expected confidential client to have secret');
+    const tokens = await provider.exchangeClientCredentials(clientId, clientSecret, 'read write');
+
+    await provider.rotateClientSecret(clientId);
+
+    // The access token minted before rotation is unaffected — rotation only
+    // changes what future client_credentials exchanges accept.
+    const info = await provider.verifyAccessToken(tokens.access_token);
+    expect(info.clientId).toBe(clientId);
+  });
+
+  test('throws for an unknown client_id', async () => {
+    await expect(provider.rotateClientSecret('gbrain_cl_nonexistent')).rejects.toThrow('No OAuth client found');
+  });
+
+  test('throws for a public client (no secret to rotate)', async () => {
+    const { clientId } = await provider.registerClientManual(
+      'rotate-public', ['authorization_code'], 'read', ['https://example.com/cb'], 'default', undefined, 'none',
+    );
+    await expect(provider.rotateClientSecret(clientId)).rejects.toThrow('public client');
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Client Credentials Exchange
 // ---------------------------------------------------------------------------
 

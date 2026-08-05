@@ -1,23 +1,30 @@
 /**
- * gbrain provision — 新成员一站式开通(cowork 集成 G4)。
+ * gbrain provision — 新成员/新设备一站式开通(cowork 集成 G4 + M4 设备化)。
  *
- *   gbrain provision <user-slug> --pubkey <file> [--team-sources a,b] [--json]
+ *   gbrain provision <user-slug> --pubkey <file> [--device <id>] [--team-sources a,b] [--json]
  *
- * 一个成员 = 三个体系里的同名身份(gitolite 用户 / OAuth client /
- * cap-<user> 与 ws-<user>-* source 命名空间)。本命令把三段手工收成一个
- * 幂等动作:
- *   ① 公钥 → gitolite-admin 仓 keydir/<user>.pub(commit + push;
+ * 一个"成员×设备"= 三个体系里的同名身份(gitolite 用户一钥一设备 /
+ * 每设备一个 OAuth client / cap-<user> 与 ws-<user>-* source 命名空间共享于
+ * 该用户全部设备)。本命令把几段手工收成一个幂等动作:
+ *   ① 公钥 → gitolite-admin 仓 keydir/<slug>@<device>.pub(commit + push;
  *      wild repos ACL 已覆盖,无需改 conf;吊销 = 删 pub 再提交)
- *   ② OAuth client(client_credentials,scopes read,write):写面钉死
- *      cap-<user>(唯一 MCP 写面);读面 = cap 源 + 本人 ws-<user>-* 源
- *      逐源枚举 + 授权团队源。顺手确保 cap-<user> source 存在
- *      (CapabilitySync 的 put_page 需要它)。
+ *   ② OAuth client(client_credentials,scopes read,write),client_name=
+ *      `<slug>@<device>`:写面钉死 cap-<user>(唯一 MCP 写面);读面 = cap 源
+ *      + 本人 ws-<user>-* 源逐源枚举 + 授权团队源。顺手确保 cap-<user>
+ *      source 存在(CapabilitySync 的 put_page 需要它)。
  *   ③ stdout 输出终端配置 JSON(host / slug / client 凭据 / 服务器
  *      host key,供 cowork 装机导入,known_hosts 预置无 TOFU 窗口)。
  *
- * 幂等语义:公钥覆盖写(换钥即重跑);client 已存在 → 不重建、不滚动
- * secret,只 rescope 刷新读面 —— 新 workspace 出现后重跑本命令即可把
- * 新源刷进读面(v1 逐源枚举;`ws-<user>-*` 前缀语义是 M5 后置项)。
+ * 幂等语义(设备维度,spec §1/§2):
+ *   - 公钥覆盖写(换钥即重跑,以 keydir 文件内容为准);
+ *   - 该设备首次开通(注册表未命中)→ 新建 client,federatedRead 直接生效;
+ *   - 该设备重复开通(注册表命中,同 device_id 重跑,如重装/换机同名复用)
+ *     → rescope 刷新读面 + **rotate 该 client secret**(client_id 不变,
+ *     旧 secret 立即对新的 client_credentials 交换失效 —— 见
+ *     oauth-provider.ts#rotateClientSecret)。异 device_id 视为独立设备,
+ *     各自独立 client,互不影响。
+ *   - 注册表写入永远排在外部副作用(keydir/client)成功之后 —— 副作用本身
+ *     幂等,重入安全(spec §2)。
  *
  * 服务器本地 CLI 专用(admin key 绝不进终端);不进 operations.ts、
  * 不暴露 MCP 面。
@@ -31,6 +38,7 @@
  *   GBRAIN_PUBLIC_URL              终端配置里的 gbrain HTTP 地址(可选)
  */
 
+import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -40,16 +48,27 @@ import { addSource, SourceOpError } from '../core/sources-ops.ts';
 
 /** 与 cowork 命名预算一致:user slug ≤6、无连字符,保证 ws-<u>-<w> 可逆切分。 */
 const USER_SLUG_RE = /^[a-z0-9]{1,6}$/;
+/**
+ * 设备 id:小写字母数字+连字符,首字符字母数字,≤32 字符。既进文件名
+ * (`keydir/<slug>@<device>.pub`)又进 client_name(`<slug>@<device>`),
+ * 排除 `@`/`/`/空白等会破坏这两处约定的字符。
+ */
+const DEVICE_ID_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
 /** 单行 OpenSSH 公钥(类型 + base64,可带注释)。 */
 const PUBKEY_RE = /^(ssh-(?:ed25519|rsa)|ecdsa-sha2-[a-z0-9-]+) [A-Za-z0-9+/=]+( \S+)?$/;
 
+/** 公钥内容的稳定指纹(SHA-256 hex),用于注册表 pubkey_fp 审计列。 */
+function pubkeyFingerprint(pubkey: string): string {
+  return createHash('sha256').update(pubkey).digest('hex');
+}
+
 export interface ProvisionClientOps {
-  /** client_name 查重;存在返回 client_id。 */
-  findClientByName(name: string): Promise<string | null>;
   register(name: string, sourceId: string, federatedRead: string[]):
     Promise<{ clientId: string; clientSecret: string | null }>;
   /** 幂等重跑时刷新读面(不滚动 secret)。 */
   rescope(clientId: string, federatedRead: string[]): Promise<void>;
+  /** 同设备重跑:滚动该 client 的 secret(旧 secret 立即失效),client_id 不变。 */
+  rotate(clientId: string): Promise<{ clientSecret: string }>;
 }
 
 export interface ProvisionSourceOps {
@@ -59,9 +78,24 @@ export interface ProvisionSourceOps {
   ensureCapSource(id: string): Promise<void>;
 }
 
+export interface ProvisionRegistryOps {
+  /** 只读探测:该 (slug, device) 是否已在注册表命中;命中返回其 client_id。 */
+  getDevice(userSlug: string, deviceId: string): Promise<{ clientId: string } | null>;
+  /** 外部副作用成功后落库(幂等收尾,spec §2 排序)。 */
+  recordDevice(
+    userSlug: string,
+    deviceId: string,
+    info: { clientId: string; pubkeyFp: string; deviceName?: string },
+  ): Promise<void>;
+}
+
 export interface ProvisionOpts {
   userSlug: string;
   pubkeyPath: string;
+  /** 设备 id,缺省 `cli`(管理员/单机场景的默认设备名)。 */
+  deviceId?: string;
+  /** 设备展示名(可选,进注册表 device_name 列)。 */
+  deviceName?: string;
   /** gitolite-admin 的 clone URL(生产 `<host>:gitolite-admin`;测试本地裸仓路径)。 */
   adminUrl: string;
   /** gitolite-admin 的工作 clone 目录。 */
@@ -77,12 +111,14 @@ export interface ProvisionOpts {
 
 export interface ProvisionReport {
   userSlug: string;
+  deviceId: string;
   pubkey: 'added' | 'updated' | 'unchanged';
   client: { clientId: string; clientSecret: string | null; created: boolean };
   federatedRead: string[];
   config: {
     host: string;
     user_slug: string;
+    device_id: string;
     client_id: string;
     client_secret: string | null;
     gbrain_url: string | null;
@@ -111,6 +147,7 @@ export async function runProvisionCore(
   opts: ProvisionOpts,
   clientOps: ProvisionClientOps,
   sourceOps: ProvisionSourceOps,
+  registryOps: ProvisionRegistryOps,
 ): Promise<ProvisionReport> {
   const slug = opts.userSlug;
   if (!USER_SLUG_RE.test(slug)) {
@@ -119,10 +156,19 @@ export async function runProvisionCore(
       `(≤6 chars, no hyphen — the ws-<user>-<wsid> naming budget)`,
     );
   }
+  const deviceId = opts.deviceId ?? 'cli';
+  if (!DEVICE_ID_RE.test(deviceId)) {
+    throw new Error(
+      `invalid device id "${deviceId}": must match ^[a-z0-9][a-z0-9-]{0,31}$`,
+    );
+  }
   const pubkey = readFileSync(opts.pubkeyPath, 'utf-8').trim();
   if (!PUBKEY_RE.test(pubkey) || pubkey.includes('\n')) {
     throw new Error(`"${opts.pubkeyPath}" is not a single-line OpenSSH public key`);
   }
+
+  // 注册表命中探测(只读,先于任何副作用) —— 决定"新设备"还是"设备重跑"。
+  const existingDevice = await registryOps.getDevice(slug, deviceId);
 
   // ① 公钥 → gitolite-admin keydir(clone/pull → 覆盖写 → commit + push)
   if (!existsSync(join(opts.workDir, '.git'))) {
@@ -131,7 +177,7 @@ export async function runProvisionCore(
   } else {
     must(git(opts.workDir, ['pull', '--ff-only'], opts.gitEnv), 'gitolite-admin pull');
   }
-  const keyRel = join('keydir', `${slug}.pub`);
+  const keyRel = join('keydir', `${slug}@${deviceId}.pub`);
   const keyAbs = join(opts.workDir, keyRel);
   const before = existsSync(keyAbs) ? readFileSync(keyAbs, 'utf-8').trim() : null;
   let pubkeyOutcome: ProvisionReport['pubkey'];
@@ -145,41 +191,54 @@ export async function runProvisionCore(
     must(git(opts.workDir, [
       // -c 局部身份:不污染仓配置,容器内无全局 git 身份也能提交
       '-c', 'user.email=gbrain@localhost', '-c', 'user.name=gbrain-provision',
-      'commit', '-m', `provision: ${pubkeyOutcome} key for ${slug}`,
+      'commit', '-m', `provision: ${pubkeyOutcome} key for ${slug}@${deviceId}`,
     ], opts.gitEnv), 'git commit');
     must(git(opts.workDir, ['push', 'origin', 'HEAD'], opts.gitEnv), 'git push');
   }
 
-  // ② cap source + OAuth client(读面 = cap + 本人 ws-* 枚举 + 团队源)
+  // ② cap source(per-user,全设备共享)+ OAuth client(per-device)。
+  // 读面 = cap 源 + 本人 ws-* 枚举 + 团队源 —— 与设备维度无关,每次重跑都
+  // 重新计算,新 workspace 出现后任一设备重跑都能把新源刷进读面。
   const capId = `cap-${slug}`;
   await sourceOps.ensureCapSource(capId);
   const wsSources = (await sourceOps.listWsSources(slug)).sort();
   const federatedRead = [capId, ...wsSources, ...(opts.teamSources ?? [])];
 
-  const clientName = `cowork-${slug}`;
-  const existingId = await clientOps.findClientByName(clientName);
+  const clientName = `${slug}@${deviceId}`;
   let client: ProvisionReport['client'];
-  if (existingId) {
-    await clientOps.rescope(existingId, federatedRead);
-    client = { clientId: existingId, clientSecret: null, created: false };
+  if (existingDevice) {
+    // 设备重跑(注册表命中):刷新读面 + rotate secret。client_id 不变,
+    // 旧 secret 对新的 client_credentials 交换立即失效。
+    await clientOps.rescope(existingDevice.clientId, federatedRead);
+    const { clientSecret } = await clientOps.rotate(existingDevice.clientId);
+    client = { clientId: existingDevice.clientId, clientSecret, created: false };
   } else {
     const { clientId, clientSecret } = await clientOps.register(clientName, capId, federatedRead);
     client = { clientId, clientSecret, created: true };
   }
 
-  // ③ 终端配置包
+  // ③ 副作用全部成功 —— 收尾落注册表(spec §2:注册表写永远排最后)。
+  await registryOps.recordDevice(slug, deviceId, {
+    clientId: client.clientId,
+    pubkeyFp: pubkeyFingerprint(pubkey),
+    deviceName: opts.deviceName,
+  });
+
+  // ④ 终端配置包
   let hostKey: string | null = null;
   if (opts.hostKeyPath && existsSync(opts.hostKeyPath)) {
     try { hostKey = readFileSync(opts.hostKeyPath, 'utf-8').trim(); } catch { /* 可选项 */ }
   }
   return {
     userSlug: slug,
+    deviceId,
     pubkey: pubkeyOutcome,
     client,
     federatedRead,
     config: {
       host: opts.hostLabel,
       user_slug: slug,
+      device_id: deviceId,
       client_id: client.clientId,
       client_secret: client.clientSecret,
       gbrain_url: opts.gbrainUrl ?? null,
@@ -191,10 +250,11 @@ export async function runProvisionCore(
 // ── CLI 入口(真实 deps 接线)────────────────────────────────────────────
 
 export async function runProvision(engine: BrainEngine, args: string[]): Promise<void> {
-  const usage = 'Usage: gbrain provision <user-slug> --pubkey <file> [--team-sources a,b] [--json]';
+  const usage = 'Usage: gbrain provision <user-slug> --pubkey <file> [--device <id>] [--team-sources a,b] [--json]';
   const positional = args.find(a => !a.startsWith('--'));
   const pubkeyIdx = args.indexOf('--pubkey');
   const teamIdx = args.indexOf('--team-sources');
+  const deviceIdx = args.indexOf('--device');
   const json = args.includes('--json');
   if (!positional || pubkeyIdx < 0 || !args[pubkeyIdx + 1]) {
     console.error(usage);
@@ -208,6 +268,10 @@ export async function runProvision(engine: BrainEngine, args: string[]): Promise
   const opts: ProvisionOpts = {
     userSlug: positional,
     pubkeyPath: args[pubkeyIdx + 1],
+    // CLI 缺省设备 id `cli`(管理员/单机场景);runProvisionCore 也会在
+    // opts.deviceId 缺省时自行落到同一默认值,这里显式传递只是为了让
+    // usage/JSON 报告更直观。
+    deviceId: deviceIdx >= 0 && args[deviceIdx + 1] ? args[deviceIdx + 1] : 'cli',
     adminUrl: process.env.GBRAIN_GITOLITE_ADMIN_URL || `${host}:gitolite-admin`,
     workDir: process.env.GBRAIN_GITOLITE_ADMIN_DIR
       || join(homedir(), '.gbrain', 'gitolite-admin'),
@@ -240,13 +304,21 @@ export async function runProvision(engine: BrainEngine, args: string[]): Promise
   const { withConfiguredSql } = await import('./auth.ts');
   await withConfiguredSql(async (sql: any) => {
     const { GBrainOAuthProvider } = await import('../core/oauth-provider.ts');
+    const { ProvisionRegistry } = await import('../core/provision-registry.ts');
     const provider = new GBrainOAuthProvider({ sql });
+    const registry = new ProvisionRegistry({ sql });
+
+    // G4 CLI 场景没有真实 netcowork 登录身份 —— 直接以运营者传入的 slug
+    // 自映射为 provision_users.netcowork_user_id(`resolveSlug` 的派生规则
+    // 只服务未来 M4a HTTP 端点的真实 netcowork 身份;这里 slug 已经是终态,
+    // 无需再派生)。幂等 upsert,重跑不产生变化。
+    await sql`
+      INSERT INTO provision_users (netcowork_user_id, slug, username)
+      VALUES (${opts.userSlug}, ${opts.userSlug}, ${opts.userSlug})
+      ON CONFLICT (netcowork_user_id) DO NOTHING
+    `;
+
     const clientOps: ProvisionClientOps = {
-      findClientByName: async (name) => {
-        const rows = await sql`
-          SELECT client_id FROM oauth_clients WHERE client_name = ${name} LIMIT 1`;
-        return rows.length > 0 ? (rows[0].client_id as string) : null;
-      },
       register: async (name, sourceId, federatedRead) => {
         const { clientId, clientSecret } = await provider.registerClientManual(
           name, ['client_credentials'], 'read,write', [], sourceId, federatedRead,
@@ -256,14 +328,28 @@ export async function runProvision(engine: BrainEngine, args: string[]): Promise
       rescope: async (clientId, federatedRead) => {
         await provider.rescopeClient(clientId, { federatedRead });
       },
+      rotate: async (clientId) => {
+        const { clientSecret } = await provider.rotateClientSecret(clientId);
+        return { clientSecret };
+      },
     };
 
-    const report = await runProvisionCore(opts, clientOps, sourceOps);
+    const registryOps: ProvisionRegistryOps = {
+      getDevice: async (slug, deviceId) => {
+        const device = await registry.getDevice(slug, deviceId);
+        return device ? { clientId: device.clientId } : null;
+      },
+      recordDevice: async (slug, deviceId, info) => {
+        await registry.upsertDevice(slug, deviceId, info);
+      },
+    };
+
+    const report = await runProvisionCore(opts, clientOps, sourceOps, registryOps);
 
     if (json) {
       console.log(JSON.stringify(report, null, 2));
     } else {
-      console.log(`provision ${report.userSlug}: pubkey ${report.pubkey}, client ${report.client.created ? 'created' : 'rescoped (secret unchanged)'}\n`);
+      console.log(`provision ${report.userSlug}@${report.deviceId}: pubkey ${report.pubkey}, client ${report.client.created ? 'created' : 'rescoped + secret rotated'}\n`);
       console.log(`  federated reads: ${report.federatedRead.join(', ')}`);
       console.log('\nTerminal config (hand this to the user):\n');
       console.log(JSON.stringify(report.config, null, 2));

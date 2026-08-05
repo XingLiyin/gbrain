@@ -701,6 +701,35 @@ CREATE INDEX IF NOT EXISTS idx_mcp_log_time_agent ON mcp_request_log(created_at,
 CREATE INDEX IF NOT EXISTS idx_mcp_log_agent_time ON mcp_request_log(agent_name, created_at DESC);
 
 -- ============================================================
+-- Provision registry (cowork M4): device-dimension identity for the
+-- `gbrain provision` CLI / `POST /api/provision` HTTP endpoint.
+-- netcowork login is the trust root; provision_users maps a netcowork
+-- identity to a stable gitolite/OAuth slug (derived once, never changes).
+-- provision_devices tracks one row per (user, device) — each device gets
+-- its own OAuth client + gitolite keydir entry so revocation/rotation is
+-- per-device, not per-user. See docs/superpowers/specs/2026-08-05-m4-provisioning-design.md §1.
+-- ============================================================
+CREATE TABLE IF NOT EXISTS provision_users (
+  netcowork_user_id TEXT PRIMARY KEY,
+  slug              TEXT NOT NULL UNIQUE,
+  username          TEXT NOT NULL,
+  created_at        TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS provision_devices (
+  user_id             TEXT NOT NULL REFERENCES provision_users(netcowork_user_id) ON DELETE CASCADE,
+  device_id           TEXT NOT NULL,
+  client_id           TEXT NOT NULL,
+  pubkey_fp           TEXT NOT NULL,
+  device_name         TEXT,
+  last_provisioned_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  retired_at          TIMESTAMPTZ,
+  PRIMARY KEY (user_id, device_id)
+);
+CREATE INDEX IF NOT EXISTS idx_provision_devices_client ON provision_devices(client_id);
+CREATE INDEX IF NOT EXISTS idx_provision_devices_active ON provision_devices(user_id) WHERE retired_at IS NULL;
+
+-- ============================================================
 -- op_checkpoints: shared checkpoint table for long-running ops
 -- ============================================================
 -- v0.36+ autonomous-remediation wave (migration v67). Pre-fix each op
