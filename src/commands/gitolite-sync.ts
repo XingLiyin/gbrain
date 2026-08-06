@@ -82,6 +82,15 @@ export interface GitoliteSyncDeps {
    * fail-open——抛错不影响仓收敛结果或整体 ok。
    */
   sweepDevices?(): Promise<DeviceSweepReport>;
+  /**
+   * 轮尾派生索引:对本轮同步过内容的 source 抽链接/timeline。
+   *
+   * 没有这一步,收敛只做到「页面入库」——sync 自己都在提示
+   * `run 'gbrain extract --stale'`,但 appliance 的常驻循环里没人跑,于是
+   * links/timeline 表在生产里永远是空的(M0 联调 2026-08-06 实测)。
+   * 未注入时跳过;fail-open——抛错不影响仓收敛结果或整体 ok。
+   */
+  extractStale?(sourceId: string): Promise<{ linksCreated: number; timelineCreated: number }>;
 }
 
 export interface RepoOutcome {
@@ -105,6 +114,8 @@ export interface GitoliteSyncReport {
    *  已被吊销/行消失)导致本轮跳过清理——不算 error,只是"确认过、没清"。
    *  `deps.sweepDevices` 未注入或抛错时为空数组。 */
   skipped_devices: SkippedDevice[];
+  /** 轮尾派生索引结果(按 source)。`deps.extractStale` 未注入时为空数组。 */
+  extracted: Array<{ sourceId: string; links: number; timeline: number; error?: string }>;
   ok: boolean;
 }
 
@@ -211,6 +222,24 @@ export async function runGitoliteSyncCore(
   }
   progress.finish();
 
+  // 轮尾派生索引:只对本轮真同步过的 source 跑,增量水位(links_extracted_at)
+  // 保证重复调用便宜。fail-open:单个 source 抽取失败只记进报告,不影响收敛。
+  const extracted: Array<{ sourceId: string; links: number; timeline: number; error?: string }> = [];
+  if (deps.extractStale && !opts.dryRun) {
+    for (const o of outcomes) {
+      if (!o.synced || !o.sourceId) continue;
+      try {
+        const r = await deps.extractStale(o.sourceId);
+        extracted.push({ sourceId: o.sourceId, links: r.linksCreated, timeline: r.timelineCreated });
+      } catch (e) {
+        extracted.push({
+          sourceId: o.sourceId, links: 0, timeline: 0,
+          error: e instanceof Error ? e.message : String(e),
+        });
+      }
+    }
+  }
+
   let vanished: string[] = [];
   try {
     vanished = readdirSync(opts.checkoutsDir)
@@ -239,6 +268,7 @@ export async function runGitoliteSyncCore(
   return {
     repos: outcomes, vanished,
     swept_devices: sweptDevices, legacy_keys: legacyKeys, skipped_devices: skippedDevices,
+    extracted,
     ok: outcomes.every(o => o.action !== 'failed'),
   };
 }
@@ -339,6 +369,14 @@ export async function runGitoliteSync(engine: BrainEngine, args: string[]): Prom
         });
         if (!json) process.stderr.write(log + `status=${result.status}\n`);
       },
+      extractStale: async (sourceId) => {
+        const { extractStaleFromDB } = await import('./extract.ts');
+        const r = await extractStaleFromDB(engine, {
+          dryRun: false, jsonMode: json, includeFrontmatter: false,
+          sourceIdFilter: sourceId, catchUp: false,
+        });
+        return { linksCreated: r.linksCreated, timelineCreated: r.timelineCreated };
+      },
       sweepDevices: async () => {
         const { sqlQueryForEngine } = await import('../core/sql-query.ts');
         const { runDeviceSweepReal } = await import('./device-sweep.ts');
@@ -369,6 +407,11 @@ export async function runGitoliteSync(engine: BrainEngine, args: string[]): Prom
       }
       for (const s of report.skipped_devices) {
         console.log(`  skipped      ${s.slug}@${s.deviceId} — ${s.reason}`);
+      }
+      for (const e of report.extracted) {
+        console.log(e.error
+          ? `  extract      ${e.sourceId} — FAILED: ${e.error}`
+          : `  extract      ${e.sourceId} — ${e.links} link(s), ${e.timeline} timeline`);
       }
       console.log(report.ok
         ? `gitolite-sync: ${report.repos.length} repo(s) converged.`
