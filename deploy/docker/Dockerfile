@@ -31,6 +31,9 @@ COPY --from=build /out/gbrain /usr/local/bin/gbrain
 COPY deploy/docker/assets/entrypoint.sh /entrypoint.sh
 # 种子 ACL 不能放 /bootstrap:那是 compose 挂 admin.pub 的挂载点,会遮蔽镜像内文件
 COPY deploy/docker/assets/gitolite-seed.conf /usr/local/share/gbrain/gitolite-seed.conf
+# keeper 技能随镜像下发(终端零技能文件,agent 经 get_skill 取):
+# 烤进镜像而非部署时手工拷贝——手工拷贝落在容器层,镜像升级即丢。
+COPY deploy/keeper-skills/ /usr/local/share/gbrain/keeper-skills/
 COPY deploy/docker/assets/pull-sync.sh /usr/local/bin/pull-sync.sh
 RUN chmod +x /entrypoint.sh /usr/local/bin/pull-sync.sh /usr/local/bin/gbrain
 

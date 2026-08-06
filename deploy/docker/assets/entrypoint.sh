@@ -74,12 +74,19 @@ fi
 [ -s /home/git/.ssh/authorized_keys ] || die "/home/git/.ssh/authorized_keys 未生成"
 
 # gbrain 配置(每次启动收敛;由环境变量驱动)
+# mcp.skills_dir 指向镜像内的 keeper 技能目录;publish_skills 必须开,否则
+# get_skill 被 assertPublishEnabled 拒绝,cowork keeper 拿不到技能正文。
+# 该 appliance 的技能目录只有 keeper 两个技能,发布面即预期暴露面。
 su - gbrain -c "cat > $GBRAIN_HOME/config.json" <<EOF
 {
   "engine": "postgres",
   "database_url": "${DATABASE_URL:?需要 DATABASE_URL}",
   "openai_api_key": "${OPENAI_API_KEY:-}",
-  "voyage_api_key": "${VOYAGE_API_KEY:-}"
+  "voyage_api_key": "${VOYAGE_API_KEY:-}",
+  "mcp": {
+    "skills_dir": "${GBRAIN_SKILLS_DIR:-/usr/local/share/gbrain/keeper-skills}",
+    "publish_skills": ${GBRAIN_PUBLISH_SKILLS:-true}
+  }
 }
 EOF
 
