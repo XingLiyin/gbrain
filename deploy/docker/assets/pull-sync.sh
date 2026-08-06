@@ -6,7 +6,7 @@ set -u
 INTERVAL="${PULL_SYNC_INTERVAL:-120}"
 export GBRAIN_GITOLITE_HOST="${GBRAIN_GITOLITE_HOST:-git@localhost}"
 export GBRAIN_GITOLITE_CHECKOUTS="${GBRAIN_GITOLITE_CHECKOUTS:-/srv/gbrain-checkouts}"
-export GBRAIN_GITOLITE_SSH_KEY="${GBRAIN_GITOLITE_SSH_KEY:-$HOME/.ssh/gbrain-svc}"
+export GBRAIN_GITOLITE_SSH_KEY="${GBRAIN_GITOLITE_SSH_KEY:-$HOME/.gbrain/ssh/gbrain-svc}"
 
 while true; do
   gbrain gitolite-sync || echo "[pull-sync] gitolite-sync reported failures (exit $?)" >&2

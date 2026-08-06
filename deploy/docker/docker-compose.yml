@@ -24,7 +24,7 @@ services:
       - "2222:22"     # git ssh(终端 push:git@<host>:2222)
       - "3001:3001"   # gbrain serve --http(MCP)
     volumes:
-      - repos:/home/git/repositories
+      - git-home:/home/git          # gitolite 活状态(conf/keydir/authorized_keys)+ 裸仓
       - checkouts:/srv/gbrain-checkouts
       - gbrain-home:/home/gbrain/.gbrain
       - ./bootstrap:/bootstrap:ro   # 放 admin.pub
@@ -32,6 +32,6 @@ services:
 
 volumes:
   pgdata:
-  repos:
+  git-home:
   checkouts:
   gbrain-home:

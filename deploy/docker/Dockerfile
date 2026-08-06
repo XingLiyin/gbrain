@@ -16,13 +16,21 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
  && mkdir -p /run/sshd
 
 # 两个系统账号:git(gitolite 宿主)、gbrain(服务)
-RUN useradd -m -s /bin/bash git \
+# 三个卷路径必须在镜像里先建好并归对属主:命名卷从镜像继承属主/权限,
+# 镜像里不存在则卷为空且属 root,gitolite setup / gbrain 写入都会 Permission denied。
+# /etc/skel/.bash_logout 里的 clear_console 在无 TTY 下失败,会把每个
+# `su - <user> -c "..."` 的退出码污染成 1(脚本成功也被判失败)——容器里删掉。
+RUN rm -f /etc/skel/.bash_logout /etc/bash.bash_logout \
+ && useradd -m -s /bin/bash git \
  && useradd -m -s /bin/bash gbrain \
- && mkdir -p /srv/gbrain-checkouts && chown gbrain /srv/gbrain-checkouts
+ && mkdir -p /srv/gbrain-checkouts && chown gbrain /srv/gbrain-checkouts \
+ && mkdir -p /home/git/repositories && chown git:git /home/git/repositories \
+ && mkdir -p /home/gbrain/.gbrain && chown gbrain:gbrain /home/gbrain/.gbrain
 
 COPY --from=build /out/gbrain /usr/local/bin/gbrain
 COPY deploy/docker/assets/entrypoint.sh /entrypoint.sh
-COPY deploy/docker/assets/gitolite-seed.conf /bootstrap/gitolite-seed.conf
+# 种子 ACL 不能放 /bootstrap:那是 compose 挂 admin.pub 的挂载点,会遮蔽镜像内文件
+COPY deploy/docker/assets/gitolite-seed.conf /usr/local/share/gbrain/gitolite-seed.conf
 COPY deploy/docker/assets/pull-sync.sh /usr/local/bin/pull-sync.sh
 RUN chmod +x /entrypoint.sh /usr/local/bin/pull-sync.sh /usr/local/bin/gbrain
 
@@ -31,5 +39,8 @@ RUN sed -i 's/^#\?PasswordAuthentication.*/PasswordAuthentication no/' /etc/ssh/
  && printf '\nAllowUsers git\n' >> /etc/ssh/sshd_config
 
 EXPOSE 22 3001
-VOLUME ["/home/git/repositories", "/srv/gbrain-checkouts", "/home/gbrain/.gbrain"]
+# /home/git 整体落卷(不只 repositories):.gitolite/{conf,keydir} 与
+# .ssh/authorized_keys 是 gitolite 的活状态,留在容器层则镜像升级后
+# 已开通用户的公钥全部丢失。/home/gbrain/.gbrain 内含服务端密钥与 admin 工作 clone。
+VOLUME ["/home/git", "/srv/gbrain-checkouts", "/home/gbrain/.gbrain"]
 ENTRYPOINT ["/entrypoint.sh"]

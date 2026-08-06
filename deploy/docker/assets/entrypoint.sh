@@ -1,39 +1,79 @@
 #!/bin/bash
-# gbrain-server 入口:首启初始化(幂等)→ 起 sshd + pull-sync 循环 + gbrain serve
+# gbrain-server 入口:密钥/gitolite 收敛(幂等)→ 起 sshd + pull-sync 循环 + gbrain serve
 set -u
 
 MARKER=/home/git/.gitolite-initialized
 ADMIN_PUB=/bootstrap/admin.pub          # compose 挂载:管理员公钥(必需)
+# 种子 ACL 放镜像自有路径:/bootstrap 是 compose 的挂载点,放那里会被挂载遮蔽
+SEED_CONF=/usr/local/share/gbrain/gitolite-seed.conf
 GBRAIN_HOME=/home/gbrain/.gbrain
+# 服务端两把钥匙落在 .gbrain 卷内:容器重建(升级镜像)不丢。
+#   gbrain-svc   —— 只读发现(gitolite-sync 拉仓)
+#   gbrain-admin —— 写 gitolite-admin(开通写 keydir、清扫删 keydir)
+GBRAIN_KEYS="$GBRAIN_HOME/ssh"
+SVC_KEY="$GBRAIN_KEYS/gbrain-svc"
+ADMIN_KEY="$GBRAIN_KEYS/gbrain-admin"
 
 log() { echo "[entrypoint] $*"; }
+die() { echo "[entrypoint] FATAL: $*" >&2; exit 1; }
 
-# ── 首启初始化(卷为空时执行一次)────────────────────────────────
+# 存量卷里的 .bash_logout(建卷时从镜像继承)同样会污染 `su -` 退出码,
+# 镜像侧已删,这里补收存量(/home/git 是卷,镜像的删除不会回溯)。
+rm -f /home/git/.bash_logout /home/gbrain/.bash_logout
+
+# ── 服务端密钥(每次启动收敛;卷内持久)────────────────────────────
+mkdir -p "$GBRAIN_KEYS"
+chown -R gbrain:gbrain "$GBRAIN_HOME"
+chmod 700 "$GBRAIN_KEYS"
+for k in "$SVC_KEY" "$ADMIN_KEY"; do
+  name=$(basename "$k")
+  if [ ! -f "$k" ]; then
+    log "生成服务端密钥 $name"
+    su - gbrain -c "ssh-keygen -t ed25519 -N '' -q -f '$k' -C '$name@gbrain-server'" \
+      || die "生成 $name 失败"
+  fi
+  # 半状态自愈:私钥在、公钥丢 → 从私钥重导出(不触发 ssh-keygen 覆盖询问)
+  [ -f "$k.pub" ] || su - gbrain -c "ssh-keygen -y -f '$k' > '$k.pub'" || die "导出 $name.pub 失败"
+  chown gbrain:gbrain "$k" "$k.pub"
+  chmod 600 "$k"; chmod 644 "$k.pub"
+done
+
+# ── gitolite 首启初始化 ──────────────────────────────────────────
 if [ ! -f "$MARKER" ]; then
   log "首次启动:初始化 gitolite"
-  [ -f "$ADMIN_PUB" ] || { echo "缺少 /bootstrap/admin.pub(管理员公钥)"; exit 1; }
+  [ -f "$ADMIN_PUB" ] || die "缺少 /bootstrap/admin.pub(管理员公钥)"
+
+  # 命名卷首挂时归属可能是 root(镜像内该路径若不存在,卷即空且 root 属主),
+  # gitolite setup 会在 repositories/ 下建仓,属主不对则 mkdir Permission denied。
+  mkdir -p /home/git/repositories && chown git:git /home/git/repositories
 
   # gitolite 以 git 用户初始化,admin 公钥即引导密钥
   cp "$ADMIN_PUB" /tmp/admin.pub && chown git /tmp/admin.pub
-  su - git -c "gitolite setup -pk /tmp/admin.pub"
+  su - git -c "gitolite setup -pk /tmp/admin.pub" \
+    || die "gitolite setup 失败(不落初始化标记,重启可重试)"
 
-  # gbrain-svc 回环只读钥
-  su - gbrain -c "ssh-keygen -t ed25519 -N '' -q -f ~/.ssh/gbrain-svc"
-  cp /home/gbrain/.ssh/gbrain-svc.pub /home/git/gbrain-svc.pub.tmp
-  chown git /home/git/gbrain-svc.pub.tmp
-
-  # 服务端本地管理路径:直接写 conf + keydir,compile 生效(等价于 admin 提交)
-  su - git -c '
-    cp ~/gbrain-svc.pub.tmp ~/.gitolite/keydir/gbrain-svc.pub
-    cp /bootstrap/gitolite-seed.conf ~/.gitolite/conf/gitolite.conf
-    gitolite compile && gitolite trigger POST_COMPILE
-    rm ~/gbrain-svc.pub.tmp
-  '
   touch "$MARKER"
 fi
 
+# ── 破壳:本地管理态先落种子 ACL + 服务钥(每次启动幂等自愈)──────────
+# 这一步只为让 ssh 面可用(gbrain-admin 拿到 gitolite-admin 的 RW+);
+# 真正的固化在下面「经仓下发」那步——见那里的注释。
+KEYDIR=/home/git/.gitolite/keydir
+[ -d "$KEYDIR" ] || die "$KEYDIR 不存在(gitolite 未初始化?)"
+changed=0
+for k in "$SVC_KEY" "$ADMIN_KEY"; do
+  dst="$KEYDIR/$(basename "$k").pub"
+  cmp -s "$k.pub" "$dst" || { install -o git -g git -m 644 "$k.pub" "$dst" || die "写入 $dst 失败"; changed=1; }
+done
+cmp -s "$SEED_CONF" /home/git/.gitolite/conf/gitolite.conf \
+  || { install -o git -g git -m 644 "$SEED_CONF" /home/git/.gitolite/conf/gitolite.conf || die "写种子 conf 失败"; changed=1; }
+if [ "$changed" = 1 ] || [ ! -s /home/git/.ssh/authorized_keys ]; then
+  log "本地管理态收敛(种子 ACL + 服务钥)"
+  su - git -c "gitolite compile && gitolite trigger POST_COMPILE" || die "gitolite compile 失败"
+fi
+[ -s /home/git/.ssh/authorized_keys ] || die "/home/git/.ssh/authorized_keys 未生成"
+
 # gbrain 配置(每次启动收敛;由环境变量驱动)
-mkdir -p "$GBRAIN_HOME" && chown gbrain "$GBRAIN_HOME"
 su - gbrain -c "cat > $GBRAIN_HOME/config.json" <<EOF
 {
   "engine": "postgres",
@@ -43,21 +83,76 @@ su - gbrain -c "cat > $GBRAIN_HOME/config.json" <<EOF
 }
 EOF
 
+# 两把服务钥的路径经环境变量交给 serve 与 pull-sync(`su -` 会重置环境,
+# 必须逐条显式传;缺省值指向 ~/.ssh/* 那套在本 appliance 里并不存在)。
+export GBRAIN_GITOLITE_SSH_KEY="${GBRAIN_GITOLITE_SSH_KEY:-$SVC_KEY}"
+export GBRAIN_GITOLITE_ADMIN_SSH_KEY="${GBRAIN_GITOLITE_ADMIN_SSH_KEY:-$ADMIN_KEY}"
+
 # ── 起服务 ──────────────────────────────────────────────────────
 /usr/sbin/sshd -D -e &
 SSHD_PID=$!
 
-# gbrain 回环 ssh 的 known_hosts(sshd 起来后)
+# gbrain 回环 ssh 的 known_hosts(sshd 起来后;覆盖写,避免每次启动追加膨胀)
 sleep 1
-su - gbrain -c "ssh-keyscan -H localhost >> ~/.ssh/known_hosts 2>/dev/null" || true
+su - gbrain -c "mkdir -p ~/.ssh && chmod 700 ~/.ssh && ssh-keyscan -H localhost > ~/.ssh/known_hosts 2>/dev/null" || true
+
+# ── 固化:把种子 ACL + 服务钥经 gitolite-admin 仓推一遍(每次启动收敛)──
+#
+# 为什么不能只停在上面的本地管理态:开通(provision 写
+# keydir/<slug>@<device>.pub)是往 gitolite-admin 仓 push,post-update 钩子
+# 会用**仓内容**覆盖 ~/.gitolite —— 只存在于本地态、不在仓里的种子 ACL 会被
+# 第一次开通静默抹掉(wild repo 规则 / @gbrain-ro 只读 / gbrain-admin 写权限
+# 全失,后续开通 DENIED by fallthru)。所以必须让仓成为真源,与开通同源。
+# 必须走 ssh:本地文件路径 push 绕过 gitolite 的 ssh 包装,update 钩子拿不到
+# GL_LIBDIR 会直接崩(hook declined)。
+SEED_KEYS=/tmp/gbrain-seed-keys
+rm -rf "$SEED_KEYS" && mkdir -p "$SEED_KEYS"
+cp "$SVC_KEY.pub" "$SEED_KEYS/gbrain-svc.pub"
+cp "$ADMIN_KEY.pub" "$SEED_KEYS/gbrain-admin.pub"
+cp "$SEED_CONF" "$SEED_KEYS/gitolite.conf"
+chown -R gbrain:gbrain "$SEED_KEYS" && chmod 644 "$SEED_KEYS"/*
+su - gbrain -c "
+  set -e
+  export GIT_SSH_COMMAND=\"ssh -i '$ADMIN_KEY' -o BatchMode=yes\"
+  rm -rf /tmp/gl-seed
+  git clone -q '${GBRAIN_GITOLITE_HOST:-git@localhost}:gitolite-admin' /tmp/gl-seed
+  cd /tmp/gl-seed
+  cp '$SEED_KEYS'/gitolite.conf conf/gitolite.conf
+  cp '$SEED_KEYS'/gbrain-svc.pub keydir/gbrain-svc.pub
+  cp '$SEED_KEYS'/gbrain-admin.pub keydir/gbrain-admin.pub
+  git add -A
+  git diff --cached --quiet && exit 0        # 已收敛,不产生空提交
+  git -c user.email=gbrain@localhost -c user.name=gbrain-server \
+      commit -qm 'gbrain-server: 种子 ACL + 服务钥收敛'
+  git push -q origin HEAD:master
+" || die "种子经 admin 仓固化失败"
+rm -rf "$SEED_KEYS"
+su - gbrain -c "rm -rf /tmp/gl-seed" || true
 
 # migrations + serve(gbrain 用户)
 su - gbrain -c "gbrain apply-migrations --yes" || log "apply-migrations 非零退出(首启库可能尚未就绪,serve 侧会重试)"
-su - gbrain -c "GBRAIN_SERVE=1 gbrain serve --http --port 3001 --bind 0.0.0.0" &
+su - gbrain -c "\
+  GBRAIN_SERVE=1 \
+  GBRAIN_GITOLITE_SSH_KEY='$GBRAIN_GITOLITE_SSH_KEY' \
+  GBRAIN_GITOLITE_ADMIN_SSH_KEY='$GBRAIN_GITOLITE_ADMIN_SSH_KEY' \
+  GBRAIN_GITOLITE_HOST='${GBRAIN_GITOLITE_HOST:-git@localhost}' \
+  GBRAIN_GITOLITE_ADMIN_DIR='${GBRAIN_GITOLITE_ADMIN_DIR:-$GBRAIN_HOME/gitolite-admin}' \
+  GBRAIN_NETCOWORK_BASE_URL='${GBRAIN_NETCOWORK_BASE_URL:-}' \
+  GBRAIN_PUBLIC_URL='${GBRAIN_PUBLIC_URL:-}' \
+  GBRAIN_SERVER_HOST_KEY='${GBRAIN_SERVER_HOST_KEY:-/etc/ssh/ssh_host_ed25519_key.pub}' \
+  GBRAIN_DEVICE_STALE_DAYS='${GBRAIN_DEVICE_STALE_DAYS:-}' \
+  gbrain serve --http --port 3001 --bind 0.0.0.0" &
 SERVE_PID=$!
 
-# pull-sync 循环(M4 gitolite-sync 命令化之前的过渡)
-su - gbrain -c "PULL_SYNC_INTERVAL=${PULL_SYNC_INTERVAL:-120} /usr/local/bin/pull-sync.sh" &
+# pull-sync 循环(gitolite-sync 的 while/sleep 外壳;轮尾含 device sweep)
+su - gbrain -c "\
+  PULL_SYNC_INTERVAL=${PULL_SYNC_INTERVAL:-120} \
+  GBRAIN_GITOLITE_SSH_KEY='$GBRAIN_GITOLITE_SSH_KEY' \
+  GBRAIN_GITOLITE_ADMIN_SSH_KEY='$GBRAIN_GITOLITE_ADMIN_SSH_KEY' \
+  GBRAIN_GITOLITE_HOST='${GBRAIN_GITOLITE_HOST:-git@localhost}' \
+  GBRAIN_GITOLITE_ADMIN_DIR='${GBRAIN_GITOLITE_ADMIN_DIR:-$GBRAIN_HOME/gitolite-admin}' \
+  GBRAIN_DEVICE_STALE_DAYS='${GBRAIN_DEVICE_STALE_DAYS:-}' \
+  /usr/local/bin/pull-sync.sh" &
 
 log "gbrain-server 就绪:sshd(22) + serve(3001) + pull-sync"
 wait -n $SSHD_PID $SERVE_PID

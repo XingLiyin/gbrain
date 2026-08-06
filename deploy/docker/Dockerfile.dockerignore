@@ -4,7 +4,8 @@ node_modules
 bin
 dist
 admin/node_modules
-admin/dist
+# admin/dist 不可排除:入库的自动生成文件 src/admin-embedded.ts 在编译期
+# `import ... with { type: 'file' }` 这三个产物,排掉则 bun build --compile 直接失败。
 test
 evals
 docs
