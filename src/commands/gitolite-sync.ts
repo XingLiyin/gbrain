@@ -121,6 +121,32 @@ function git(cwd: string | null, args: string[], extraEnv?: Record<string, strin
   };
 }
 
+/**
+ * 工作副本收敛到远端实际分支。
+ *
+ * gitolite 建 wild repo 时裸仓 HEAD 取 git 默认值(master),而 cowork 镜像仓
+ * 推的是 main —— `git clone` 跟着远端 HEAD 走,于是得到空工作树 + 跟踪一个
+ * 并不存在的 master,此后每次 `git pull --ff-only` 恒失败:
+ *   "configuration specifies to merge with the ref 'refs/heads/master'
+ *    from the remote, but no such ref was fetched."
+ * 分支名不能写死:不同来源的仓可能是 main 也可能是 master。以远端实际存在的
+ * 分支收敛(优先 main,其次 master,再回落首个远端分支)。
+ * HEAD 已可解析(工作副本正常)则原样返回,不干预既有分支选择。
+ */
+function ensureCheckedOut(dir: string, gitEnv?: Record<string, string>): void {
+  if (git(dir, ['rev-parse', '--verify', '-q', 'HEAD'], gitEnv).code === 0) return;
+  const listed = git(
+    dir, ['for-each-ref', '--format=%(refname:strip=3)', 'refs/remotes/origin'], gitEnv,
+  );
+  if (listed.code !== 0) return;
+  const branches = listed.out.split('\n').map(s => s.trim()).filter(b => b && b !== 'HEAD');
+  const target = branches.find(b => b === 'main')
+    ?? branches.find(b => b === 'master')
+    ?? branches[0];
+  if (!target) return;   // 远端确为空仓 —— 有内容的下一轮再收敛
+  git(dir, ['checkout', '-B', target, `origin/${target}`], gitEnv);
+}
+
 export async function runGitoliteSyncCore(
   opts: { checkoutsDir: string; dryRun?: boolean },
   deps: GitoliteSyncDeps,
@@ -150,8 +176,15 @@ export async function runGitoliteSyncCore(
       if (!existsSync(join(dir, '.git'))) {
         const c = git(null, ['clone', deps.cloneUrl(repo), dir], deps.gitEnv);
         if (c.code !== 0) throw new Error(`clone failed: ${c.err}`);
+        ensureCheckedOut(dir, deps.gitEnv);
         action = 'cloned';
       } else {
+        // 存量工作副本可能停在「克隆时远端 HEAD 指了不存在的分支」的坏状态,
+        // 先 fetch 再收敛,否则 pull 永远修不好自己。
+        if (git(dir, ['rev-parse', '--verify', '-q', 'HEAD'], deps.gitEnv).code !== 0) {
+          git(dir, ['fetch', 'origin'], deps.gitEnv);
+          ensureCheckedOut(dir, deps.gitEnv);
+        }
         const before = git(dir, ['rev-parse', 'HEAD'], deps.gitEnv);
         const pull = git(dir, ['pull', '--ff-only'], deps.gitEnv);
         if (pull.code !== 0) throw new Error(`pull failed: ${pull.err}`);
@@ -289,14 +322,20 @@ export async function runGitoliteSync(engine: BrainEngine, args: string[]): Prom
         }>(`SELECT id, name, local_path, config FROM sources WHERE id = $1`, [id]);
         const src = rows[0];
         if (!src?.local_path) throw new Error(`source ${id} missing local_path`);
-        const { syncOneSource } = await import('./sync.ts');
+        const { syncOneSource, resolveNoEmbed } = await import('./sync.ts');
+        const { loadConfig } = await import('../core/config.ts');
         const { result, log } = await syncOneSource(engine, {
           id: src.id, name: src.name, local_path: src.local_path,
           config: (src.config ?? {}) as Record<string, unknown>,
         }, {
           dryRun: false, full: false,
           noPull: true, // 拉取已由本命令完成,sync 不重复 pull
-          noEmbed: false, skipFailed: false, retryFailed: false, concurrency: undefined,
+          // 认 deferred-setup 哨兵 embedding_disabled(与 CLI `sync` 的
+          // resolveNoEmbed 同源)。写死 false 会让「未配 embedding key 的
+          // 部署」整条服务端同步链恒失败,且官方给的降级开关在这条唯一
+          // 路径上失效 —— 本机 M0 联调实测暴露。
+          noEmbed: resolveNoEmbed([], loadConfig()),
+          skipFailed: false, retryFailed: false, concurrency: undefined,
         });
         if (!json) process.stderr.write(log + `status=${result.status}\n`);
       },

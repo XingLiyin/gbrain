@@ -1098,7 +1098,20 @@ export async function importFromFile(
   // without requiring the user to manually add YAML headers.
   // The inference is applied to the in-memory content only; the file on disk
   // is not modified. Use `gbrain frontmatter generate --fix` to write back.
-  if (opts.inferFrontmatter !== false) {
+  //
+  // 例外(M0 联调 2026-08-06):活动 pack 对该路径已有明确 page_type 映射时
+  // 不做推断。合成的 frontmatter 带 catch-all `type: note`,而 parseMarkdown
+  // 把 frontmatter type 当**显式声明**、优先级高于 pack 的路径推断 —— 净效果
+  // 是「声明了 schema pack 的仓,凡未手写 frontmatter 的文件一律被压成 note」,
+  // pack 的路径映射对它们完全失效(cowork 镜像仓的 files/ 与 _state.md 恒为
+  // note,只有自带 frontmatter 的 sessions/ 页拿到了 pack 类型)。
+  // pack 无映射(回落 'concept')时照旧推断——那正是它要解决的裸 markdown 场景。
+  let packOwnsType = false;
+  if (opts.activePack) {
+    const { inferTypeFromPack } = await import('./markdown.ts');
+    packOwnsType = inferTypeFromPack(relativePath, opts.activePack) !== 'concept';
+  }
+  if (opts.inferFrontmatter !== false && !packOwnsType) {
     const { applyInference } = await import('./frontmatter-inference.ts');
     const { content: inferred, inferred: meta } = applyInference(relativePath, content);
     if (!meta.skipped) {

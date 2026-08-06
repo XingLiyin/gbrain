@@ -47,6 +47,11 @@ if [ ! -f "$MARKER" ]; then
   # gitolite setup 会在 repositories/ 下建仓,属主不对则 mkdir Permission denied。
   mkdir -p /home/git/repositories && chown git:git /home/git/repositories
 
+  # 新建 wild repo 的裸仓 HEAD 取 git 默认分支名。cowork 镜像仓推 main,
+  # 默认 master 会让服务端克隆出空工作树 + 跟踪不存在的分支(sync 侧另有
+  # 收敛兜底,这里让常规路径一开始就对齐)。
+  su - git -c "git config --global init.defaultBranch main"
+
   # gitolite 以 git 用户初始化,admin 公钥即引导密钥
   cp "$ADMIN_PUB" /tmp/admin.pub && chown git /tmp/admin.pub
   su - git -c "gitolite setup -pk /tmp/admin.pub" \
@@ -80,6 +85,7 @@ fi
 su - gbrain -c "cat > $GBRAIN_HOME/config.json" <<EOF
 {
   "engine": "postgres",
+  "embedding_disabled": ${GBRAIN_EMBEDDING_DISABLED:-false},
   "database_url": "${DATABASE_URL:?需要 DATABASE_URL}",
   "openai_api_key": "${OPENAI_API_KEY:-}",
   "voyage_api_key": "${VOYAGE_API_KEY:-}",

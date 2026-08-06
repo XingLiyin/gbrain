@@ -29,6 +29,7 @@ import { gbrainPath } from '../config.ts';
 import { resolveGbrainYmlSchemaPack } from '../storage-config.ts';
 import type { SchemaPackManifest } from './manifest-v1.ts';
 import { loadPackFromFile } from './loader.ts';
+import { BUNDLED_PACK_FILES } from './base-embedded.ts';
 import {
   resolveActivePackName,
   resolvePack,
@@ -116,8 +117,13 @@ export function _resetPackLocatorForTests(): void {
  */
 function defaultPackLocator(name: string): string | null {
   if (isBundledPackName(name)) {
-    // Resolve bundled YAML relative to this source file. Works in both
-    // direct-bun execution and bun --compile binaries.
+    // Embedded asset first — the ONLY tier that survives `bun build --compile`.
+    // Path-relative resolution below works from source but not in a compiled
+    // binary (plain .yaml files aren't part of the import graph), which used to
+    // degrade every bundled pack to legacy prefix typing, silently.
+    const embedded = BUNDLED_PACK_FILES[name];
+    if (embedded && existsSync(embedded)) return embedded;
+    // Resolve bundled YAML relative to this source file (source runs, tests).
     const here = dirname(fileURLToPath(import.meta.url));
     const bundledPath = join(here, 'base', `${name}.yaml`);
     if (existsSync(bundledPath)) return bundledPath;
