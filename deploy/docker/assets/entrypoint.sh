@@ -82,10 +82,25 @@ fi
 # mcp.skills_dir 指向镜像内的 keeper 技能目录;publish_skills 必须开,否则
 # get_skill 被 assertPublishEnabled 拒绝,cowork keeper 拿不到技能正文。
 # 该 appliance 的技能目录只有 keeper 两个技能,发布面即预期暴露面。
+# embedding_model / embedding_dimensions 决定向量列宽度,**建库时定死**:
+# 首次 apply-migrations 之后再改模型维度需要重建库(见部署手册 §2.4)。
+# 缺省留空 = 走 gbrain 自身默认;ollama 形态示例:
+#   GBRAIN_EMBEDDING_MODEL=ollama:bge-m3 GBRAIN_EMBEDDING_DIMENSIONS=1024
+#   OLLAMA_BASE_URL=http://<ollama 地址>:11434/v1
+EMB_JSON=""
+if [ -n "${GBRAIN_EMBEDDING_MODEL:-}" ]; then
+  EMB_JSON="  \"embedding_model\": \"${GBRAIN_EMBEDDING_MODEL}\","
+fi
+if [ -n "${GBRAIN_EMBEDDING_DIMENSIONS:-}" ]; then
+  EMB_JSON="$EMB_JSON
+  \"embedding_dimensions\": ${GBRAIN_EMBEDDING_DIMENSIONS},"
+fi
+
 su - gbrain -c "cat > $GBRAIN_HOME/config.json" <<EOF
 {
   "engine": "postgres",
   "embedding_disabled": ${GBRAIN_EMBEDDING_DISABLED:-false},
+${EMB_JSON}
   "database_url": "${DATABASE_URL:?需要 DATABASE_URL}",
   "openai_api_key": "${OPENAI_API_KEY:-}",
   "voyage_api_key": "${VOYAGE_API_KEY:-}",
@@ -154,6 +169,8 @@ su - gbrain -c "\
   GBRAIN_PUBLIC_URL='${GBRAIN_PUBLIC_URL:-}' \
   GBRAIN_SERVER_HOST_KEY='${GBRAIN_SERVER_HOST_KEY:-/etc/ssh/ssh_host_ed25519_key.pub}' \
   GBRAIN_DEVICE_STALE_DAYS='${GBRAIN_DEVICE_STALE_DAYS:-}' \
+  OLLAMA_BASE_URL='${OLLAMA_BASE_URL:-}' \
+  OLLAMA_API_KEY='${OLLAMA_API_KEY:-ollama}' \
   gbrain serve --http --port 3001 --bind 0.0.0.0" &
 SERVE_PID=$!
 
@@ -165,6 +182,8 @@ su - gbrain -c "\
   GBRAIN_GITOLITE_HOST='${GBRAIN_GITOLITE_HOST:-git@localhost}' \
   GBRAIN_GITOLITE_ADMIN_DIR='${GBRAIN_GITOLITE_ADMIN_DIR:-$GBRAIN_HOME/gitolite-admin}' \
   GBRAIN_DEVICE_STALE_DAYS='${GBRAIN_DEVICE_STALE_DAYS:-}' \
+  OLLAMA_BASE_URL='${OLLAMA_BASE_URL:-}' \
+  OLLAMA_API_KEY='${OLLAMA_API_KEY:-ollama}' \
   /usr/local/bin/pull-sync.sh" &
 
 log "gbrain-server 就绪:sshd(22) + serve(3001) + pull-sync"
