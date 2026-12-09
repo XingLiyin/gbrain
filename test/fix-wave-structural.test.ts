@@ -247,7 +247,41 @@ describe('v0.41.8.0 #1340 — PGLite WASM init classifier', () => {
   test('pglite-engine.ts connect catch block routes through the classifier', () => {
     const src = readFileSync('src/core/pglite-engine.ts', 'utf8');
     expect(src).toMatch(/classifyPgliteInitError\(original\)/);
-    expect(src).toMatch(/buildPgliteInitErrorMessage\(verdict, original\)/);
+    // WAL-repair wave: the call gained platform + repair-context args, so pin
+    // only the (verdict, original, …) prefix — the routing seam, not the arity.
+    expect(src).toMatch(/buildPgliteInitErrorMessage\(verdict, original/);
+  });
+});
+
+describe('WAL-repair wave structural pins (#223/#2575)', () => {
+  test('connect() catch wires the WAL auto-repair seam', () => {
+    const src = readFileSync('src/core/pglite-engine.ts', 'utf8');
+    expect(src).toMatch(/attemptWalRepairAndRetry\(/);
+  });
+
+  test('the repair-retry lambda stays inside the #2084 exitCode guard', () => {
+    // The retry re-runs PGlite.create; unguarded, Emscripten would hijack
+    // process.exitCode on the retry path exactly as it did on the first
+    // attempt (the #2084 class). Pin the wrap at the seam call-site.
+    const src = readFileSync('src/core/pglite-engine.ts', 'utf8');
+    expect(src).toMatch(/attemptWalRepairAndRetry\([\s\S]{0,300}preservingProcessExitCode/);
+  });
+
+  test('no bare PGlite.create outside the wrapped engine sites', () => {
+    // The repair/resetwal modules take the retry as a callback — if either
+    // grew its own PGlite.create call it would bypass BOTH the exitCode
+    // guard and the single-writer lock.
+    const repair = readFileSync('src/core/pglite-repair.ts', 'utf8');
+    const resetwal = readFileSync('src/core/pglite-resetwal.ts', 'utf8');
+    expect(repair).not.toMatch(/PGlite\.create/);
+    expect(resetwal).not.toMatch(/PGlite\.create/);
+  });
+
+  test('pglite-resetwal.ts carries the upstream attribution', () => {
+    // The reset-WAL sequence mirrors upstream electric-sql/pglite PR #994;
+    // the pointer is the audit trail for future divergence.
+    const resetwal = readFileSync('src/core/pglite-resetwal.ts', 'utf8');
+    expect(resetwal).toContain('electric-sql/pglite/pull/994');
   });
 });
 
@@ -265,5 +299,26 @@ describe('v0.42.43.0 #2095 — volunteer-events sink + cycle purge wiring (struc
     const src = readFileSync('src/core/cycle.ts', 'utf8');
     expect(src).toMatch(/purgeStaleVolunteerEvents\(engine\)/);
     expect(src).toMatch(/purged_volunteer_events_count/);
+  });
+});
+
+describe('five-issue fix wave — integrity progress is (source_id, slug)-keyed', () => {
+  // integrity.ts's resume progress used to be keyed by slug alone, so a resume
+  // SKIPPED same-slug pages in every other source (the scan iterates
+  // (slug, source_id) pairs from listAllPageRefs). Behavioral coverage would
+  // need live resolvers; the keying shape is what must not regress.
+  test('integrity.ts keys seen/progress by progressKey(source_id, slug) and persists source_id', () => {
+    const src = readFileSync('src/commands/integrity.ts', 'utf8');
+    expect(src).toMatch(/function progressKey\(/);
+    expect(src).toMatch(/seen\.has\(progressKey\(source_id, slug\)\)/);
+    expect(src).toMatch(/seen\.add\(progressKey\(entry\.source_id, entry\.slug\)\)/);
+    // Every appendProgress site persists the source_id.
+    const appends = src.match(/appendProgress\(\{[^}]*\}\)/g) ?? [];
+    expect(appends.length).toBeGreaterThan(0);
+    for (const call of appends) {
+      expect(call).toContain('source_id');
+    }
+    // One writer PER SOURCE (a single default-scoped writer was the bug).
+    expect(src).toMatch(/new BrainWriter\(engine, \{ strictMode: 'off', sourceId \}\)/);
   });
 });
