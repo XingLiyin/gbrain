@@ -24,7 +24,6 @@ mutating: true
 writes_pages: true
 writes_to:
   - people/
-upstream: draft-in-voice@fc834ee
 ---
 
 # draft-in-voice — Memory-Grounded Ghostwriting
@@ -61,7 +60,8 @@ is worse than asking.
 1. **The validated voice profile** — `gbrain get people/<slug>-voice`. The
    fingerprint, quantitative stats (median length, diction, rhythm), and the
    "how to write as this person" directive block. **This is binding.** If the
-   page is missing, or its `status` is anything other than `validated`, STOP
+   page is missing, or its `status` is anything other than `validated` (a
+   `status: stub` page, such as the empty me/voice form setup writes, is missing), STOP
    drafting and go to the builder appendix.
 2. **First-party context** — the subject's main page (`gbrain get
    people/<slug>`) plus timeline and backlinks (`gbrain timeline <slug>`,
@@ -185,7 +185,7 @@ of the profile page:
 
 File at `people/<slug>-voice` (person-subject page per
 `_brain-filing-rules.md`), via `gbrain put people/<slug>-voice` with the page
-content on stdin. Required top-of-page metadata block:
+content on stdin. If the put is refused with `slug_in_other_source`, the voice page already lives in another source: run the retry the error names (`--source-id <holder>`). Required top-of-page metadata block:
 
 ````markdown
 # Alice Example — Voice Profile
@@ -259,8 +259,7 @@ This skill guarantees:
   approval-gated path.
 - The only brain write this skill performs is the voice-profile page (and
   its back-link) under `people/`, per `writes_to:`.
-- Privacy contract preserved: no real names in examples, no fork-specific
-  filesystem path literals, no upstream-fork references; drafts never
+- Examples use placeholder names and paths; drafts never
   surface private details the subject hasn't made public.
 
 ## Output Format
@@ -280,6 +279,14 @@ Self-check: A pass · B pass (trimmed to band) · C pass
 **Builder mode:** the `people/<slug>-voice` page in the schema above
 (metadata block + six fingerprint sections + directive block), plus a
 one-line report of corpus size, span, and validation status.
+
+## When it fails
+
+Follow the [agent operator protocol](../conventions/agent-operator-protocol.md) for any gbrain error `code`, exit code, `[AGENT]` block or notice block. Specific to this skill:
+
+- No consent recorded on the voice profile, or `status: draft`: the skill refuses to draft by design. Ask the user to confirm who authorized the ghostwriting and for what scope.
+- The profile page returns `page_not_found` or the corpus search is empty with a degraded notice: do not draft from general knowledge; tell the user the voice memory is missing or the search was keyword-only.
+- Saving the profile returns `revision_conflict`: re-read and merge; the profile is binding, so never overwrite it from an old read.
 
 ## Anti-Patterns
 

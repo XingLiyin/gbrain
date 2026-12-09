@@ -31,18 +31,61 @@ describe('takes-quality DEFAULT_MODEL_PANEL ↔ recipe consistency', () => {
     }
   });
 
-  test('every default panel model prices via canonical AND the takes-quality allowlist', () => {
+  test('every default panel model prices via canonical AND takes-quality pricing', () => {
     for (const id of DEFAULT_MODEL_PANEL) {
       expect(canonicalLookup(id), `"${id}" missing from CANONICAL_PRICING`).toBeDefined();
-      // getPricing throws PricingNotFoundError if the model is missing from
-      // SUPPORTED_MODELS — a default that can't be budget-gated aborts every
-      // `--budget-usd` run before the first call.
-      expect(getPricing(id)).toBeDefined();
+      // An unpriced default refuses every `--budget-usd` run with no_pricing
+      // before the first call.
+      expect(getPricing(id), `"${id}" unpriced for takes-quality`).not.toBeNull();
     }
+  });
+
+  test('panel pins the 3-provider frontier defaults (Gemini 4 Neon, Opus 5.5, DeepSeek V4 Pro)', () => {
+    expect([...DEFAULT_MODEL_PANEL]).toEqual([
+      'google:gemini-4-neon',
+      'anthropic:claude-opus-5-5',
+      'deepseek:deepseek-v4-pro',
+    ]);
   });
 
   test('panel spans three distinct providers (uncorrelated blind spots)', () => {
     const providers = new Set(DEFAULT_MODEL_PANEL.map((id) => splitProviderModelId(id).provider));
     expect(providers.size).toBe(3);
+  });
+});
+
+/**
+ * The guard above only bites while recipes list LIVE models, so the recipe
+ * lists need a guard of their own. Every id here answered 404 on a real
+ * `generateContent` call; re-adding one to quiet a failing default would put
+ * the panel guard back to sleep, which is how gemini-2.0-flash came to
+ * replace the retired 1.5-pro and then sit dead in its place.
+ */
+describe('google recipe lists no retired model', () => {
+  const RETIRED = [
+    'gemini-1.5-pro',
+    'gemini-2.0-flash',
+    'gemini-2.0-flash-lite',
+    'gemini-2.0-flash-exp',
+  ];
+
+  test('neither the chat nor the expansion touchpoint offers a dead model', () => {
+    const google = getRecipe('google');
+    expect(google).toBeDefined();
+    const offered = [
+      ...(google!.touchpoints.chat?.models ?? []),
+      ...(google!.touchpoints.expansion?.models ?? []),
+    ];
+    expect(offered.length).toBeGreaterThan(0);
+    for (const dead of RETIRED) {
+      expect(offered, `"${dead}" is retired and answers 404`).not.toContain(dead);
+    }
+  });
+
+  test('every model the google recipe offers is priced', () => {
+    const google = getRecipe('google')!;
+    for (const model of google.touchpoints.chat?.models ?? []) {
+      expect(canonicalLookup(`google:${model}`), `google:${model} unpriced`).toBeDefined();
+    }
   });
 });

@@ -34,7 +34,7 @@ This skill guarantees:
    - About a person → `people/{name-slug}.md`
    - About a company → `companies/{name-slug}.md`
    - A reusable concept/framework → `concepts/{slug}.md`
-   - An original idea → `originals/{slug}.md`
+   - Original thinking → `originals/{slug}.md`; product or business idea → `ideas/{slug}.md`. On `gbrain-base-v2`, write `type: concept` with `subtype: original` or `subtype: idea`, respectively.
    - A meeting → `meetings/{slug}.md`
    - Media content → `media/{type}/{slug}.md`
    - Raw data import → `sources/{slug}.md`
@@ -44,6 +44,13 @@ This skill guarantees:
 ## Output Format
 
 Advisory: "File this at `{type}/{slug}.md` because the primary subject is {reason}."
+
+## When it fails
+
+Follow the [agent operator protocol](../conventions/agent-operator-protocol.md) for any gbrain error `code`, exit code, `[AGENT]` block or notice block. Specific to this skill:
+
+- `list_pages` / `search` cannot find a matching directory or the brain is unreachable: fall back to `skills/_brain-filing-rules.md` and say the placement came from the rules, not the live brain.
+- `get_page` returns `page_not_found` for the page being filed: confirm the slug with the user before choosing a directory.
 
 ## Anti-Patterns
 

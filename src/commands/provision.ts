@@ -45,6 +45,9 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { sqlQueryForEngine } from '../core/sql-query.ts';
+import { ProvisionRegistry } from '../core/provision-registry.ts';
+import { GBrainOAuthProvider } from '../core/oauth-provider.ts';
 import type { BrainEngine } from '../core/engine.ts';
 import { addSource, SourceOpError } from '../core/sources-ops.ts';
 
@@ -356,13 +359,58 @@ const PROVISION_USAGE = [
   '(it gates the introspection that gates provisioning itself).',
 ].join('\n');
 
+export function provisionOperations(engine: BrainEngine, oauthProvider: GBrainOAuthProvider, provisionRegistry: ProvisionRegistry) {
+  const clientOps: ProvisionClientOps = {
+    register: async (name, sourceId, federatedRead) => {
+      const { clientId, clientSecret } = await oauthProvider.registerClientManual(
+        name, ['client_credentials'], PROVISION_CLIENT_SCOPES, [], sourceId, federatedRead,
+      );
+      return { clientId, clientSecret: clientSecret ?? null };
+    },
+    rescope: async (clientId, federatedRead) => {
+      await oauthProvider.rescopeClient(clientId, { federatedRead });
+    },
+    rotate: async (clientId) => {
+      const { clientSecret } = await oauthProvider.rotateClientSecret(clientId);
+      return { clientSecret };
+    },
+  };
+  const sourceOps: ProvisionSourceOps = {
+    listWsSources: async (slug) => {
+      const rows = await engine.executeRaw<{ id: string }>(
+        `SELECT id FROM sources WHERE id LIKE $1`, [`ws-${slug}-%`],
+      );
+      return rows.map(r => r.id);
+    },
+    ensureCapSource: async (id) => {
+      try {
+        await addSource(engine, { id });
+      } catch (e) {
+        if (e instanceof SourceOpError && e.code === 'source_id_taken') return;
+        throw e;
+      }
+    },
+  };
+  const registryOps: ProvisionRegistryOps = {
+    getDevice: async (slug, deviceId) => {
+      const device = await provisionRegistry.getActiveDeviceBySlug(slug, deviceId);
+      return device ? { clientId: device.clientId } : null;
+    },
+    recordDevice: async (slug, deviceId, info) => {
+      await provisionRegistry.upsertDeviceBySlug(slug, deviceId, info);
+    },
+  };
+
+  return { clientOps, sourceOps, registryOps };
+}
+
 export async function runProvision(engine: BrainEngine, args: string[]): Promise<void> {
   if (args[0] === 'list') {
-    await runProvisionList(args.slice(1));
+    await runProvisionList(engine, args.slice(1));
     return;
   }
   if (args[0] === 'revoke') {
-    await runProvisionRevoke(args.slice(1));
+    await runProvisionRevoke(engine, args.slice(1));
     return;
   }
 
@@ -400,107 +448,38 @@ export async function runProvision(engine: BrainEngine, args: string[]): Promise
     gitEnv: { GIT_SSH_COMMAND: `ssh -i "${adminKey}" -o BatchMode=yes` },
   };
 
-  const sourceOps: ProvisionSourceOps = {
-    listWsSources: async (slug) => {
-      const rows = await engine.executeRaw<{ id: string }>(
-        `SELECT id FROM sources WHERE id LIKE $1`, [`ws-${slug}-%`],
-      );
-      return rows.map(r => r.id);
-    },
-    ensureCapSource: async (id) => {
-      try {
-        await addSource(engine, { id });
-      } catch (e) {
-        if (e instanceof SourceOpError && e.code === 'source_id_taken') return;
-        throw e;
-      }
-    },
-  };
+  const sql = sqlQueryForEngine(engine);
+  const provider = new GBrainOAuthProvider({ sql, transaction: fn => engine.transaction(tx => fn(sqlQueryForEngine(tx))) });
+  const registry = new ProvisionRegistry({ sql });
+  // CLI subjects occupy a separate namespace from Netlive's verified identities.
+  await sql`
+    INSERT INTO provision_users (netcowork_user_id, slug, username)
+    VALUES (${`cli:${opts.userSlug}`}, ${opts.userSlug}, ${opts.userSlug})
+    ON CONFLICT (netcowork_user_id) DO NOTHING
+  `;
 
-  const { withConfiguredSql } = await import('./auth.ts');
-  await withConfiguredSql(async (sql: any) => {
-    const { GBrainOAuthProvider } = await import('../core/oauth-provider.ts');
-    const { ProvisionRegistry } = await import('../core/provision-registry.ts');
-    const provider = new GBrainOAuthProvider({ sql });
-    const registry = new ProvisionRegistry({ sql });
+  const { clientOps, sourceOps, registryOps } = provisionOperations(engine, provider, registry);
+  const report = await runProvisionCore(opts, clientOps, sourceOps, registryOps);
 
-    // G4 CLI 场景没有真实 netcowork 登录身份 —— 直接以运营者传入的 slug
-    // 自映射为 provision_users.netcowork_user_id(`resolveSlug` 的派生规则
-    // 只服务未来 M4a HTTP 端点的真实 netcowork 身份;这里 slug 已经是终态,
-    // 无需再派生)。`netcowork_user_id` 打 `cli:` 前缀 —— 真实 netcowork
-    // user id 来自外部身份系统,格式不受本仓控制,裸用 slug 当 id 有极小
-    // 概率撞上未来某个真实 netcowork_user_id(尤其 slug 空间只有
-    // [a-z0-9]{1,6});前缀把 CLI 自开通身份钉死在独立命名空间,永不与真实
-    // 身份的 `resolveSlug` 路径相撞。幂等 upsert,重跑不产生变化。
-    await sql`
-      INSERT INTO provision_users (netcowork_user_id, slug, username)
-      VALUES (${`cli:${opts.userSlug}`}, ${opts.userSlug}, ${opts.userSlug})
-      ON CONFLICT (netcowork_user_id) DO NOTHING
-    `;
-
-    const clientOps: ProvisionClientOps = {
-      register: async (name, sourceId, federatedRead) => {
-        const { clientId, clientSecret } = await provider.registerClientManual(
-          name, ['client_credentials'], PROVISION_CLIENT_SCOPES, [], sourceId, federatedRead,
-        );
-        return { clientId, clientSecret: clientSecret ?? null };
-      },
-      rescope: async (clientId, federatedRead) => {
-        await provider.rescopeClient(clientId, { federatedRead });
-      },
-      rotate: async (clientId) => {
-        const { clientSecret } = await provider.rotateClientSecret(clientId);
-        return { clientSecret };
-      },
-    };
-
-    const registryOps: ProvisionRegistryOps = {
-      getDevice: async (slug, deviceId) => {
-        // NOTE: must be the slug-keyed lookup, not `registry.getDevice`
-        // (which filters on the opaque netcowork_user_id) — this callback's
-        // `slug` param is a USER SLUG, not a netcowork_user_id.
-        //
-        // NOTE 2 (cowork M4 final-review C1 fix): must be the ACTIVE-only
-        // variant, not `getDeviceBySlug`. A retired row (swept/revoked — its
-        // OAuth client already deleted) must look like "never provisioned"
-        // here so runProvisionCore takes the register branch (new client)
-        // instead of rerun (rescope/rotate a dead client_id -> 500). See
-        // `getActiveDeviceBySlug`'s doc comment in provision-registry.ts.
-        const device = await registry.getActiveDeviceBySlug(slug, deviceId);
-        return device ? { clientId: device.clientId } : null;
-      },
-      recordDevice: async (slug, deviceId, info) => {
-        // NOTE (adjacent fix found alongside C1's real-fixture regression
-        // test): must be the slug-keyed upsert, not `registry.upsertDevice`
-        // (which requires the opaque netcowork_user_id as `userId` — passing
-        // `slug` there 23503's on the user_id FK on every real provision).
-        // See ProvisionRegistry.upsertDeviceBySlug's doc comment.
-        await registry.upsertDeviceBySlug(slug, deviceId, info);
-      },
-    };
-
-    const report = await runProvisionCore(opts, clientOps, sourceOps, registryOps);
-
-    if (json) {
-      console.log(JSON.stringify(report, null, 2));
-    } else {
-      console.log(`provision ${report.userSlug}@${report.deviceId}: pubkey ${report.pubkey}, client ${report.client.created ? 'created' : 'rescoped + secret rotated'}\n`);
-      console.log(`  federated reads: ${report.federatedRead.join(', ')}`);
-      console.log('\nTerminal config (hand this to the user):\n');
-      console.log(JSON.stringify(report.config, null, 2));
-      if (report.client.clientSecret) {
-        console.log('\nSave the client secret — it will not be shown again.');
-      }
-      if (!report.config.server_host_key) {
-        console.log('\nWARNING: server host key not found — set GBRAIN_SERVER_HOST_KEY so terminals can pre-pin known_hosts.');
-      }
+  if (json) {
+    console.log(JSON.stringify(report, null, 2));
+  } else {
+    console.log(`provision ${report.userSlug}@${report.deviceId}: pubkey ${report.pubkey}, client ${report.client.created ? 'created' : 'rescoped + secret rotated'}\n`);
+    console.log(`  federated reads: ${report.federatedRead.join(', ')}`);
+    console.log('\nTerminal config (hand this to the user):\n');
+    console.log(JSON.stringify(report.config, null, 2));
+    if (report.client.clientSecret) {
+      console.log('\nSave the client secret — it will not be shown again.');
     }
-  });
+    if (!report.config.server_host_key) {
+      console.log('\nWARNING: server host key not found — set GBRAIN_SERVER_HOST_KEY so terminals can pre-pin known_hosts.');
+    }
+  }
 }
 
 // ── `gbrain provision list <slug>` (cowork M4 Task 3) ───────────────────────
 
-async function runProvisionList(args: string[]): Promise<void> {
+async function runProvisionList(engine: BrainEngine, args: string[]): Promise<void> {
   const usage = 'Usage: gbrain provision list <user-slug> [--json]';
   const slug = args.find(a => !a.startsWith('--'));
   const json = args.includes('--json');
@@ -510,51 +489,48 @@ async function runProvisionList(args: string[]): Promise<void> {
     return;
   }
 
-  const { withConfiguredSql } = await import('./auth.ts');
-  await withConfiguredSql(async (sql: any) => {
-    const { ProvisionRegistry } = await import('../core/provision-registry.ts');
-    const registry = new ProvisionRegistry({ sql });
-    const devices = await registry.listDevices(slug);
+  const sql = sqlQueryForEngine(engine);
+  const registry = new ProvisionRegistry({ sql });
+  const devices = await registry.listDevices(slug);
 
-    // 最近活跃口径与 sweep 一致(spec §2):该 client 最近 token 签发,
-    // 无 token 记录则退回 last_provisioned_at。
-    const rows = await Promise.all(devices.map(async (d) => {
-      const issued = await sql`SELECT MAX(created_at) AS m FROM oauth_tokens WHERE client_id = ${d.clientId}`;
-      const lastIssued = issued[0]?.m ? new Date(issued[0].m as string) : null;
-      const lastActive = lastIssued ?? d.lastProvisionedAt;
-      return {
-        device_id: d.deviceId,
-        client_id: d.clientId,
-        device_name: d.deviceName,
-        last_active: lastActive.toISOString(),
-        retired: d.retiredAt !== null,
-        retired_at: d.retiredAt ? d.retiredAt.toISOString() : null,
-      };
-    }));
+  // 最近活跃口径与 sweep 一致(spec §2):该 client 最近 token 签发,
+  // 无 token 记录则退回 last_provisioned_at。
+  const rows = await Promise.all(devices.map(async (d) => {
+    const issued = await sql`SELECT MAX(created_at) AS m FROM oauth_tokens WHERE client_id = ${d.clientId}`;
+    const lastIssued = issued[0]?.m ? new Date(issued[0].m as string) : null;
+    const lastActive = lastIssued ?? d.lastProvisionedAt;
+    return {
+      device_id: d.deviceId,
+      client_id: d.clientId,
+      device_name: d.deviceName,
+      last_active: lastActive.toISOString(),
+      retired: d.retiredAt !== null,
+      retired_at: d.retiredAt ? d.retiredAt.toISOString() : null,
+    };
+  }));
 
-    if (json) {
-      console.log(JSON.stringify({ slug, devices: rows }, null, 2));
-      return;
-    }
-    if (rows.length === 0) {
-      console.log(`No devices provisioned for "${slug}".`);
-      return;
-    }
-    console.log(`Devices for "${slug}":\n`);
-    console.log('Device               Client                              Last active           Status');
-    console.log('─'.repeat(100));
-    for (const r of rows) {
-      const status = r.retired ? `RETIRED (${(r.retired_at ?? '').slice(0, 19)})` : 'active';
-      console.log(`${r.device_id.padEnd(20)} ${r.client_id.padEnd(35)} ${r.last_active.slice(0, 19).padEnd(20)}  ${status}`);
-    }
-    console.log('\nrevoke != ban — see `gbrain provision revoke --help` / M4 provisioning docs.');
-    console.log('To ban a person, disable their netcowork account (the only front door for bans).');
-  });
+  if (json) {
+    console.log(JSON.stringify({ slug, devices: rows }, null, 2));
+    return;
+  }
+  if (rows.length === 0) {
+    console.log(`No devices provisioned for "${slug}".`);
+    return;
+  }
+  console.log(`Devices for "${slug}":\n`);
+  console.log('Device               Client                              Last active           Status');
+  console.log('─'.repeat(100));
+  for (const r of rows) {
+    const status = r.retired ? `RETIRED (${(r.retired_at ?? '').slice(0, 19)})` : 'active';
+    console.log(`${r.device_id.padEnd(20)} ${r.client_id.padEnd(35)} ${r.last_active.slice(0, 19).padEnd(20)}  ${status}`);
+  }
+  console.log('\nrevoke != ban — see `gbrain provision revoke --help` / M4 provisioning docs.');
+  console.log('To ban a person, disable their netcowork account (the only front door for bans).');
 }
 
 // ── `gbrain provision revoke <slug>@<device>` (cowork M4 Task 3) ───────────
 
-async function runProvisionRevoke(args: string[]): Promise<void> {
+async function runProvisionRevoke(engine: BrainEngine, args: string[]): Promise<void> {
   const usage = [
     'Usage: gbrain provision revoke <user-slug>@<device-id> [--json]',
     '',
@@ -583,28 +559,25 @@ async function runProvisionRevoke(args: string[]): Promise<void> {
   const gitEnv = { GIT_SSH_COMMAND: `ssh -i "${adminKey}" -o BatchMode=yes` };
 
   try {
-    const { withConfiguredSql } = await import('./auth.ts');
-    await withConfiguredSql(async (sql: any) => {
-      const { ProvisionRegistry } = await import('../core/provision-registry.ts');
-      const { ensureAdminRepoReady, buildRealDeviceCleanupDeps, revokeDeviceCore } = await import('./device-sweep.ts');
-      const registry = new ProvisionRegistry({ sql });
-      ensureAdminRepoReady(adminUrl, workDir, gitEnv);
-      const cleanupDeps = buildRealDeviceCleanupDeps({ sql, workDir, gitEnv });
+    const sql = sqlQueryForEngine(engine);
+    const { ensureAdminRepoReady, buildRealDeviceCleanupDeps, revokeDeviceCore } = await import('./device-sweep.ts');
+    const registry = new ProvisionRegistry({ sql });
+    ensureAdminRepoReady(adminUrl, workDir, gitEnv);
+    const cleanupDeps = buildRealDeviceCleanupDeps({ sql, workDir, gitEnv });
 
-      const result = await revokeDeviceCore(
-        { slug, deviceId },
-        { getDevice: (s, d) => registry.getDeviceBySlug(s, d) },
-        cleanupDeps,
-      );
+    const result = await revokeDeviceCore(
+      { slug, deviceId },
+      { getDevice: (s, d) => registry.getDeviceBySlug(s, d) },
+      cleanupDeps,
+    );
 
-      if (json) {
-        console.log(JSON.stringify({ slug, device_id: deviceId, client_id: result.clientId, revoked: true }, null, 2));
-      } else {
-        console.log(`Revoked ${slug}@${deviceId} (client ${result.clientId}): client+tokens deleted, keydir pub removed, registry marked retired.`);
-        console.log('\nrevoke != ban — this device can silently re-provision on its next login/doctor run.');
-        console.log('To ban a person, disable their netcowork account (the only front door for bans).');
-      }
-    });
+    if (json) {
+      console.log(JSON.stringify({ slug, device_id: deviceId, client_id: result.clientId, revoked: true }, null, 2));
+    } else {
+      console.log(`Revoked ${slug}@${deviceId} (client ${result.clientId}): client+tokens deleted, keydir pub removed, registry marked retired.`);
+      console.log('\nrevoke != ban — this device can silently re-provision on its next login/doctor run.');
+      console.log('To ban a person, disable their netcowork account (the only front door for bans).');
+    }
   } catch (e: any) {
     console.error('Error:', e.message);
     process.exitCode = 1;

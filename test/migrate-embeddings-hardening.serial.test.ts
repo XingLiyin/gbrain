@@ -13,7 +13,6 @@
  *      returns false ABORTS with lock_lost (no silent mutual-exclusion loss).
  *   6. 2048d transition: DDL succeeds with NO HNSW index (pgvector caps
  *      `vector` HNSW at 2000 dims); exact-scan search still works.
- *   7. Same-width ze-switch resume does NOT drop stored vectors (width guard).
  *
  * Added hardening pins (second wave):
  *   8. Locked branches refuse pre-mutation: global migration lock ⇒
@@ -24,12 +23,10 @@
  *      a no-file-plane run refuses at apply instead of going env-canonical.
  *  11. Wrong-width dim-pinned companion columns (facts/query_cache) are
  *      repaired independently — pinned_repaired[], no content_chunks rebuild.
- *  12. Same-width resume/undo width guard keeps stored vectors (both the
- *      ze-switch resume path and the snapshot undo path).
  *  13. Corrupt AND wrong-shape markers report corrupt on readMigrationState +
  *      --status without throwing; a fresh run rewrites the marker clean (v2).
  *  14. Retarget history: superseded[] chain + retargeted_at + the
- *      --force-sunset-target resume-command rendering.
+ *      current resume-command rendering.
  *  15. verifySearchRoundTrip miss branch: warn/self_retrieval_miss with
  *      content-free samples (page ids + codes, never query text).
  *  16. Heartbeat transient-error policy: 3 consecutive refresh() throws abort
@@ -44,9 +41,12 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, renameSync
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
+import { installFixtureChunks } from './helpers/page-projection.ts';
+const OUTGOING_RERANKER = 'fixture-provider:reranker-v1';
 import {
   configureGateway,
   resetGateway,
+  requireConfig,
   __setEmbedTransportForTests,
 } from '../src/core/ai/gateway.ts';
 import { runEmbedCore } from '../src/commands/embed.ts';
@@ -73,15 +73,9 @@ import {
 } from '../src/core/embedding-migration.ts';
 import { tryAcquireDbLock, type DbLockHandle } from '../src/core/db-lock.ts';
 import { embedBackfillLockId } from '../src/core/embed-backfill-lock.ts';
-import {
-  resumeRetrievalUpgrade,
-  undoRetrievalUpgrade,
-  KEY_REQUESTED,
-  KEY_PREVIOUS_SNAPSHOT,
-  ZE_TARGET_EMBEDDING_DIM,
-} from '../src/core/retrieval-upgrade-planner.ts';
 
-const FROM_DIMS = 1280;
+
+const FROM_DIMS = 1024;
 const TO_DIMS = 1536;
 
 let engine: PGLiteEngine;
@@ -143,26 +137,26 @@ function writeFileConfig(model: string, dims: number): void {
     engine: 'pglite',
     embedding_model: model,
     embedding_dimensions: dims,
-    zeroentropy_api_key: 'ze-test-fake',
+    voyage_api_key: 'voyage-test-fake',
     openai_api_key: 'sk-test-fake',
   }, null, 2));
 }
 
 beforeAll(async () => {
-  for (const k of ['GBRAIN_HOME', 'GBRAIN_EMBEDDING_MODEL', 'GBRAIN_EMBEDDING_DIMENSIONS', 'GBRAIN_EMBED_LOCK_HEARTBEAT_MS', 'OPENAI_API_KEY', 'ZEROENTROPY_API_KEY', 'VOYAGE_API_KEY', 'DATABASE_URL']) {
+  for (const k of ['GBRAIN_HOME', 'GBRAIN_EMBEDDING_MODEL', 'GBRAIN_EMBEDDING_DIMENSIONS', 'GBRAIN_EMBED_LOCK_HEARTBEAT_MS', 'OPENAI_API_KEY', 'VOYAGE_API_KEY', 'DATABASE_URL']) {
     savedEnv[k] = process.env[k];
     delete process.env[k];
   }
   tmpHome = mkdtempSync(join(tmpdir(), 'gbrain-migrate-hardening-'));
   process.env.GBRAIN_HOME = tmpHome;
   mkdirSync(join(tmpHome, '.gbrain'), { recursive: true });
-  writeFileConfig('zeroentropyai:zembed-1', FROM_DIMS);
+  writeFileConfig('voyage:voyage-4', FROM_DIMS);
 
   resetGateway();
   configureGateway({
-    embedding_model: 'zeroentropyai:zembed-1',
+    embedding_model: 'voyage:voyage-4',
     embedding_dimensions: FROM_DIMS,
-    env: { ZEROENTROPY_API_KEY: 'ze-test-fake', OPENAI_API_KEY: 'sk-test-fake' },
+    env: { VOYAGE_API_KEY: 'voyage-test-fake', OPENAI_API_KEY: 'sk-test-fake' },
   });
   installTransport();
 
@@ -187,7 +181,7 @@ describe('poisonable skip is dead', () => {
     // Seed two pages embedded at the FROM provider.
     for (const slug of ['skip-1', 'skip-2']) {
       await engine.putPage(slug, { type: 'note', title: slug, compiled_truth: `# ${slug}\n\nbody` });
-      await engine.upsertChunks(slug, [
+      await installFixtureChunks(engine, slug, [
         { chunk_index: 0, chunk_text: `chunk of ${slug}`, chunk_source: 'compiled_truth', token_count: 4 },
       ]);
     }
@@ -211,7 +205,7 @@ describe('poisonable skip is dead', () => {
     await engine.setConfig('embedding_dimensions', String(TO_DIMS));
 
     embeddedTexts = [];
-    const code = await runMigrate(['--to', 'openai:text-embedding-3-small', '--dim', String(TO_DIMS), '--yes']);
+    const code = await runMigrate(['--to', 'openai:text-embedding-3-small', '--dim', String(TO_DIMS), '--yes', '--max-cost-usd', '1']);
     expect(code).toBe(0); // completed — by DOING the work, not by skipping it
     // 2 drain re-embeds + 2 completion smoke-check query embeds (the smoke
     // check is part of the completed path). Vectors restored either way:
@@ -223,7 +217,7 @@ describe('poisonable skip is dead', () => {
 
     // And now that the brain is GENUINELY converged, the verified skip fires.
     embeddedTexts = [];
-    const again = await runMigrate(['--to', 'openai:text-embedding-3-small', '--dim', String(TO_DIMS), '--yes']);
+    const again = await runMigrate(['--to', 'openai:text-embedding-3-small', '--dim', String(TO_DIMS), '--yes', '--max-cost-usd', '1']);
     expect(again).toBe(0);
     expect(embeddedTexts.length).toBe(0); // no work, no spend
   }, 60000);
@@ -237,9 +231,9 @@ describe('poisonable skip is dead', () => {
       expect(dryCode).toBe(0); // dry-run renders the plan — not refused
 
       // env != target: the #1421 refusal, unchanged.
-      process.env.GBRAIN_EMBEDDING_MODEL = 'zeroentropyai:zembed-1';
+      process.env.GBRAIN_EMBEDDING_MODEL = 'voyage:voyage-4';
       process.env.GBRAIN_EMBEDDING_DIMENSIONS = String(FROM_DIMS);
-      const code = await runMigrate(['--to', 'openai:text-embedding-3-small', '--dim', String(TO_DIMS), '--yes']);
+      const code = await runMigrate(['--to', 'openai:text-embedding-3-small', '--dim', String(TO_DIMS), '--yes', '--max-cost-usd', '1']);
       expect(code).toBe(1); // refused_env
     } finally {
       delete process.env.GBRAIN_EMBEDDING_MODEL;
@@ -253,18 +247,18 @@ describe('poisonable skip is dead', () => {
       version: 2,
       to_model: 'voyage:voyage-4',
       to_dims: 1024,
-      from_model: 'zeroentropyai:zembed-1',
+      from_model: 'voyage:voyage-4',
       from_dims: FROM_DIMS,
       started_at: '2026-08-01T00:00:00.000Z',
     } satisfies MigrationState));
     try {
-      const refused = await runMigrate(['--to', 'openai:text-embedding-3-small', '--dim', String(TO_DIMS), '--yes']);
+      const refused = await runMigrate(['--to', 'openai:text-embedding-3-small', '--dim', String(TO_DIMS), '--yes', '--max-cost-usd', '1']);
       expect(refused).toBe(1);
       // Marker untouched by the refusal.
       const marker = await readMigrationState(engine);
       expect(marker.state?.to_model).toBe('voyage:voyage-4');
 
-      const code = await runMigrate(['--to', 'openai:text-embedding-3-small', '--dim', String(TO_DIMS), '--yes', '--retarget']);
+      const code = await runMigrate(['--to', 'openai:text-embedding-3-small', '--dim', String(TO_DIMS), '--yes', '--max-cost-usd', '1', '--retarget']);
       expect(code).toBe(0);
       // Completed: marker cleared; the abandoned target is in the completion
       // path's history via the superseded chain (marker was rewritten then
@@ -285,6 +279,7 @@ describe('locks + schema honesty', () => {
     const fakeLock: DbLockHandle = {
       id: 'fake-held-lock',
       acquiredAt: '0',
+      acquisitionToken: '00000000-0000-4000-8000-000000000001',
       release: async () => {},
       refresh: async () => false,
     };
@@ -384,39 +379,53 @@ describe('locks + schema honesty', () => {
 });
 
 describe('reranker companion (D8)', () => {
-  test('bundle-default ZE reranker is exposed; auto switches to the target provider reranker', async () => {
-    // No explicit search.reranker.model row — the exposure must resolve
-    // THROUGH the mode-bundle default (zeroentropyai:zerank-2), the common
-    // ZE case the old explicit-key-only warning missed.
-    const plan = await resolveRerankerPlan(engine, 'zeroentropyai:zembed-1', 'voyage:voyage-4', undefined);
-    expect(plan.exposed).not.toBeNull();
-    expect(plan.exposed!.model).toBe('zeroentropyai:zerank-2');
-    expect(plan.exposed!.sunset_date).toBeTruthy();
-    expect(plan.action).toEqual({ kind: 'switch', to: 'voyage:rerank-2.5' });
+  test('explicitly configured outgoing reranker is exposed; auto switches to the target provider reranker', async () => {
+    // v0.48.2: the mode-bundle default is live voyage, so exposure now comes
+    // from an EXPLICIT `search.reranker.model` fixture-provider:* row — the
+    // exposure must still resolve THROUGH the mode plane (config override).
+    await engine.setConfig('search.reranker.model', OUTGOING_RERANKER);
+    try {
+      const plan = await resolveRerankerPlan(engine, 'fixture-provider:embedding-v1', 'voyage:voyage-4', undefined);
+      expect(plan.exposed).not.toBeNull();
+      expect(plan.exposed!.model).toBe(OUTGOING_RERANKER);
+      expect(plan.action).toEqual({ kind: 'switch', to: 'voyage:rerank-3-lite' });
+    } finally {
+      await engine.unsetConfig('search.reranker.model');
+    }
+  });
+
+  test('bundle default (no reranker row) is live voyage → nothing exposed', async () => {
+    const plan = await resolveRerankerPlan(engine, 'fixture-provider:embedding-v1', 'voyage:voyage-4', undefined);
+    expect(plan.exposed).toBeNull();
   });
 
   test('auto with a reranker-less target suggests, never silently enables a third provider', async () => {
-    const plan = await resolveRerankerPlan(engine, 'zeroentropyai:zembed-1', 'openai:text-embedding-3-small', undefined);
-    expect(plan.exposed).not.toBeNull();
-    expect(plan.action.kind).toBe('none');
-    expect((plan.action as { suggestion: string | null }).suggestion).toBe('voyage:rerank-2.5');
+    await engine.setConfig('search.reranker.model', OUTGOING_RERANKER);
+    try {
+      const plan = await resolveRerankerPlan(engine, 'fixture-provider:embedding-v1', 'openai:text-embedding-3-small', undefined);
+      expect(plan.exposed).not.toBeNull();
+      expect(plan.action.kind).toBe('none');
+      expect((plan.action as { suggestion: string | null }).suggestion).toBe('voyage:rerank-3-lite');
+    } finally {
+      await engine.unsetConfig('search.reranker.model');
+    }
   });
 
   test('off disables, keep leaves alone, invalid explicit values refuse with paste-ready messages', async () => {
-    const off = await resolveRerankerPlan(engine, 'zeroentropyai:zembed-1', 'voyage:voyage-4', 'off');
+    const off = await resolveRerankerPlan(engine, 'fixture-provider:embedding-v1', 'voyage:voyage-4', 'off');
     expect(off.action).toEqual({ kind: 'disable' });
 
-    const keep = await resolveRerankerPlan(engine, 'zeroentropyai:zembed-1', 'voyage:voyage-4', 'keep');
+    const keep = await resolveRerankerPlan(engine, 'fixture-provider:embedding-v1', 'voyage:voyage-4', 'keep');
     expect(keep.action).toEqual({ kind: 'none', suggestion: null });
 
     // Provider exists but declares no reranker touchpoint.
     await expect(
-      resolveRerankerPlan(engine, 'zeroentropyai:zembed-1', 'voyage:voyage-4', 'openai:text-embedding-3-small'),
+      resolveRerankerPlan(engine, 'fixture-provider:embedding-v1', 'voyage:voyage-4', 'openai:text-embedding-3-small'),
     ).rejects.toThrow(/declares no reranker/);
 
     // Not provider:model shaped at all.
     await expect(
-      resolveRerankerPlan(engine, 'zeroentropyai:zembed-1', 'voyage:voyage-4', 'garbage'),
+      resolveRerankerPlan(engine, 'fixture-provider:embedding-v1', 'voyage:voyage-4', 'garbage'),
     ).rejects.toThrow(/--reranker must be/);
   });
 
@@ -428,7 +437,7 @@ describe('reranker companion (D8)', () => {
       `INSERT INTO query_cache (id, query_text, source_id) VALUES ('qc-rr', 'stale rank order', 'default')
        ON CONFLICT (id) DO NOTHING`,
     );
-    const code = await runMigrate(['--to', 'openai:text-embedding-3-small', '--dim', String(TO_DIMS), '--yes', '--reranker', 'off']);
+    const code = await runMigrate(['--to', 'openai:text-embedding-3-small', '--dim', String(TO_DIMS), '--yes', '--max-cost-usd', '1', '--reranker', 'off']);
     expect(code).toBe(0);
     expect(await engine.getConfig('search.reranker.enabled')).toBe('false');
     // Rank order changed ⇒ cache purged in the same transaction.
@@ -464,7 +473,7 @@ describe('reranker companion (D8)', () => {
       return origFetch(url as never, init);
     }) as typeof fetch;
     try {
-      const code = await runMigrate(['--to', 'openai:text-embedding-3-small', '--dim', String(TO_DIMS), '--yes', '--reranker', 'voyage:rerank-2.5']);
+      const code = await runMigrate(['--to', 'openai:text-embedding-3-small', '--dim', String(TO_DIMS), '--yes', '--max-cost-usd', '1', '--reranker', 'voyage:rerank-2.5']);
       expect(code).toBe(0);
       expect(await engine.getConfig('search.reranker.model')).toBe('voyage:rerank-2.5');
       expect(await engine.getConfig('search.reranker.enabled')).toBe('true');
@@ -485,7 +494,7 @@ describe('reranker companion (D8)', () => {
       return origFetch(url as never);
     }) as typeof fetch;
     try {
-      const code = await runMigrate(['--to', 'openai:text-embedding-3-small', '--dim', String(TO_DIMS), '--yes', '--reranker', 'voyage:rerank-2.5-lite']);
+      const code = await runMigrate(['--to', 'openai:text-embedding-3-small', '--dim', String(TO_DIMS), '--yes', '--max-cost-usd', '1', '--reranker', 'voyage:rerank-2.5-lite']);
       expect(code).toBe(0); // embeddings converged; reranker failure is reported, not fatal
       // Old config kept — NOT flipped to the unreachable model.
       expect(await engine.getConfig('search.reranker.model')).toBe('voyage:rerank-2.5');
@@ -622,7 +631,7 @@ describe('locked branches refuse before any mutation', () => {
       const cap1 = captureStdout();
       let code1: number;
       try {
-        code1 = await runMigrate(['--to', 'openai:text-embedding-3-small', '--dim', String(TO_DIMS), '--yes', '--json']);
+        code1 = await runMigrate(['--to', 'openai:text-embedding-3-small', '--dim', String(TO_DIMS), '--yes', '--max-cost-usd', '1', '--json']);
       } finally {
         cap1.restore();
       }
@@ -646,7 +655,7 @@ describe('locked branches refuse before any mutation', () => {
       const cap2 = captureStdout();
       let code2: number;
       try {
-        code2 = await runMigrate(['--to', 'openai:text-embedding-3-small', '--dim', String(TO_DIMS), '--yes', '--json']);
+        code2 = await runMigrate(['--to', 'openai:text-embedding-3-small', '--dim', String(TO_DIMS), '--yes', '--max-cost-usd', '1', '--json']);
       } finally {
         cap2.restore();
       }
@@ -672,10 +681,10 @@ describe('locked branches refuse before any mutation', () => {
 describe('config-plane hygiene (env leak + env-canonical gates)', () => {
   test('persistEmbeddingFileConfig writes the target to the file plane, never env-sourced secrets', async () => {
     const cfgPath = join(tmpHome, '.gbrain', 'config.json');
-    const prevVoyage = process.env.VOYAGE_API_KEY;
-    process.env.GBRAIN_EMBEDDING_MODEL = 'zeroentropyai:zembed-1';
-    process.env.GBRAIN_EMBEDDING_DIMENSIONS = String(FROM_DIMS);
-    process.env.VOYAGE_API_KEY = 'pa-env-secret-canary';
+    const prevOpenRouter = process.env.OPENROUTER_API_KEY;
+    process.env.GBRAIN_EMBEDDING_MODEL = 'openai:text-embedding-3-large';
+    process.env.GBRAIN_EMBEDDING_DIMENSIONS = String(TO_DIMS);
+    process.env.OPENROUTER_API_KEY = 'pa-env-secret-canary';
     // Password-less on purpose: the assertion is that the database_url KEY
     // never lands in the file at all, and a userinfo-bearing URL literal
     // would (rightly) trip the pre-push credential scanner.
@@ -691,19 +700,39 @@ describe('config-plane hygiene (env leak + env-canonical gates)', () => {
       // env-sourced secret material as a side effect of a migration.
       expect(raw).not.toContain('pa-env-secret-canary');
       expect(raw).not.toContain('env-host-canary');
-      expect(parsed.voyage_api_key).toBeUndefined();
+      expect(parsed.openrouter_api_key).toBeUndefined();
       expect(parsed.database_url).toBeUndefined();
       // File-sourced keys stay exactly as the file had them.
       expect(parsed.openai_api_key).toBe('sk-test-fake');
-      expect(parsed.zeroentropy_api_key).toBe('ze-test-fake');
+      expect(parsed.voyage_api_key).toBe('voyage-test-fake');
     } finally {
       delete process.env.GBRAIN_EMBEDDING_MODEL;
       delete process.env.GBRAIN_EMBEDDING_DIMENSIONS;
       delete process.env.DATABASE_URL;
-      if (prevVoyage === undefined) delete process.env.VOYAGE_API_KEY;
-      else process.env.VOYAGE_API_KEY = prevVoyage;
+      if (prevOpenRouter === undefined) delete process.env.OPENROUTER_API_KEY;
+      else process.env.OPENROUTER_API_KEY = prevOpenRouter;
       // persistEmbeddingFileConfig reconfigured the in-process gateway from
       // the env-merged view — restore the baseline file plane + gateway.
+      writeFileConfig('openai:text-embedding-3-small', TO_DIMS);
+      configureGateway({
+        embedding_model: 'openai:text-embedding-3-small',
+        embedding_dimensions: TO_DIMS,
+        env: { OPENAI_API_KEY: 'sk-test-fake', VOYAGE_API_KEY: 'pa-test-fake' },
+      });
+      installTransport();
+    }
+  }, 30000);
+
+  test('#7666: the post-apply gateway keeps a DB-plane provider_base_urls override, and the file plane never gains it', async () => {
+    const cfgPath = join(tmpHome, '.gbrain', 'config.json');
+    const url = 'http://127.0.0.1:11435/v1';
+    await engine.setConfig('provider_base_urls.ollama', url);
+    try {
+      await persistEmbeddingFileConfig('openai:text-embedding-3-small', TO_DIMS, engine);
+      expect(requireConfig().base_urls?.ollama).toBe(url);
+      expect(readFileSync(cfgPath, 'utf-8')).not.toContain(url);
+    } finally {
+      await engine.executeRaw(`DELETE FROM config WHERE key = 'provider_base_urls.ollama'`);
       writeFileConfig('openai:text-embedding-3-small', TO_DIMS);
       configureGateway({
         embedding_model: 'openai:text-embedding-3-small',
@@ -738,7 +767,7 @@ describe('config-plane hygiene (env leak + env-canonical gates)', () => {
       const cap = captureStdout();
       let code: number;
       try {
-        code = await runMigrate(['--to', 'openai:text-embedding-3-small', '--dim', String(TO_DIMS), '--yes', '--json']);
+        code = await runMigrate(['--to', 'openai:text-embedding-3-small', '--dim', String(TO_DIMS), '--yes', '--max-cost-usd', '1', '--json']);
       } finally {
         cap.restore();
       }
@@ -789,58 +818,7 @@ describe('independent dim-pinned repair + same-width guards', () => {
     }
   }, 60000);
 
-  test('same-width resume + undo keep stored vectors (width guard, no silent drop+re-add)', async () => {
-    // resume path: throwaway brain already AT the ZE target width with one
-    // live vector — resume must not run the DROP+ADD transition.
-    const e3 = new PGLiteEngine();
-    await e3.connect({ embedding_dimensions: ZE_TARGET_EMBEDDING_DIM } as never);
-    await e3.initSchema();
-    try {
-      // initSchema resolves the column width from the gateway/file plane (both
-      // at 1536 here) — pin the throwaway brain AT the ZE resume target width
-      // explicitly so the same-width guard is what's under test.
-      await runSchemaTransition(e3, ZE_TARGET_EMBEDDING_DIM);
-      await e3.putPage('rw-1', { type: 'note', title: 'rw-1', compiled_truth: '# rw\n\nbody' });
-      await e3.upsertChunks('rw-1', [
-        { chunk_index: 0, chunk_text: 'resume width guard chunk', chunk_source: 'compiled_truth', token_count: 4 },
-      ]);
-      const vec = '[' + new Array(ZE_TARGET_EMBEDDING_DIM).fill(0.002).join(',') + ']';
-      await e3.executeRaw(`UPDATE content_chunks SET embedding = $1::vector`, [vec]);
-      await e3.setConfig(KEY_REQUESTED, 'true');
-      const resumed = await resumeRetrievalUpgrade(e3);
-      expect(resumed.status).toBe('applied');
-      const n = await e3.executeRaw<{ n: number }>(
-        `SELECT count(*)::int AS n FROM content_chunks WHERE embedding IS NOT NULL`,
-      );
-      expect(Number(n[0]?.n)).toBe(1); // vector survived: column was not rebuilt
-    } finally {
-      await e3.disconnect();
-    }
 
-    // undo path: snapshot at the CURRENT width on the main brain — the guard
-    // must skip the transition and keep every stored vector.
-    const before = await engine.executeRaw<{ n: number }>(
-      `SELECT count(*)::int AS n FROM content_chunks WHERE embedding IS NOT NULL`,
-    );
-    expect(Number(before[0]?.n)).toBeGreaterThan(0);
-    const snapshot = {
-      embedding_model: 'openai:text-embedding-3-small',
-      embedding_dimensions: TO_DIMS,
-      search_reranker_enabled: (await engine.getConfig('search.reranker.enabled')) === 'true',
-      search_reranker_model: await engine.getConfig('search.reranker.model'),
-    };
-    await engine.setConfig(KEY_PREVIOUS_SNAPSHOT, JSON.stringify(snapshot));
-    try {
-      const undone = await undoRetrievalUpgrade(engine);
-      expect(undone.status).toBe('undone');
-      const after = await engine.executeRaw<{ n: number }>(
-        `SELECT count(*)::int AS n FROM content_chunks WHERE embedding IS NOT NULL`,
-      );
-      expect(Number(after[0]?.n)).toBe(Number(before[0]?.n));
-    } finally {
-      await engine.unsetConfig(KEY_PREVIOUS_SNAPSHOT);
-    }
-  }, 120000);
 });
 
 describe('marker integrity across surfaces', () => {
@@ -875,7 +853,7 @@ describe('marker integrity across surfaces', () => {
     expect(wrongShape.state).toBeNull();
 
     // A fresh migration rewrites the marker clean (v2) instead of crashing.
-    const applied = await runMigrate(['--to', 'openai:text-embedding-3-small', '--dim', String(TO_DIMS), '--yes', '--no-embed']);
+    const applied = await runMigrate(['--to', 'openai:text-embedding-3-small', '--dim', String(TO_DIMS), '--yes', '--max-cost-usd', '1', '--no-embed']);
     expect(applied).toBe(0);
     const clean = await readMigrationState(engine);
     expect(clean.corrupt).toBe(false);
@@ -883,7 +861,7 @@ describe('marker integrity across surfaces', () => {
     expect(clean.state?.to_model).toBe('openai:text-embedding-3-small');
 
     // Complete the run: marker cleared, brain left converged for later suites.
-    const completed = await runMigrate(['--to', 'openai:text-embedding-3-small', '--dim', String(TO_DIMS), '--yes']);
+    const completed = await runMigrate(['--to', 'openai:text-embedding-3-small', '--dim', String(TO_DIMS), '--yes', '--max-cost-usd', '1']);
     expect(completed).toBe(0);
     const after = await readMigrationState(engine);
     expect(after.state).toBeNull();
@@ -893,10 +871,10 @@ describe('marker integrity across surfaces', () => {
   test('retarget history: superseded chain + retargeted_at + resume-command flag rendering', async () => {
     // Target A at the SAME width (no schema churn), applied but not drained —
     // leaves a live marker for A.
-    const a = await runMigrate(['--to', 'openai:text-embedding-3-large', '--dim', String(TO_DIMS), '--yes', '--no-embed']);
+    const a = await runMigrate(['--to', 'openai:text-embedding-3-large', '--dim', String(TO_DIMS), '--yes', '--max-cost-usd', '1', '--no-embed']);
     expect(a).toBe(0);
     // Retarget to B: the marker must record A in the superseded history.
-    const b = await runMigrate(['--to', 'openai:text-embedding-3-small', '--dim', String(TO_DIMS), '--yes', '--no-embed', '--retarget']);
+    const b = await runMigrate(['--to', 'openai:text-embedding-3-small', '--dim', String(TO_DIMS), '--yes', '--max-cost-usd', '1', '--no-embed', '--retarget']);
     expect(b).toBe(0);
     const marker = await readMigrationState(engine);
     expect(marker.corrupt).toBe(false);
@@ -906,22 +884,62 @@ describe('marker integrity across surfaces', () => {
     expect(marker.state?.superseded?.length).toBe(1);
     expect(marker.state?.superseded?.[0]?.to_model).toBe('openai:text-embedding-3-large');
 
-    // ONE resume-command template: the force flag renders iff the state has it.
     const state = marker.state as MigrationState;
-    expect(renderResumeCommand({ ...state, force_sunset_target: true })).toContain('--force-sunset-target');
-    expect(renderResumeCommand(state)).not.toContain('--force-sunset-target');
+    expect(renderResumeCommand(state)).toBe('gbrain migrate embeddings --to openai:text-embedding-3-small --dim 1536 --yes');
 
     // Converge again: resume B for real (drains the invalidated chunks).
     embeddedTexts = [];
-    const done = await runMigrate(['--to', 'openai:text-embedding-3-small', '--dim', String(TO_DIMS), '--yes']);
+    const done = await runMigrate(['--to', 'openai:text-embedding-3-small', '--dim', String(TO_DIMS), '--yes', '--max-cost-usd', '1']);
     expect(done).toBe(0);
     expect((await readMigrationState(engine)).state).toBeNull();
   }, 60000);
 });
 
 describe('smoke-check miss + heartbeat resilience', () => {
+  test('verifySearchRoundTrip samples one representative chunk per distinct eligible page (#5334)', async () => {
+    const targetModel = 'openai:text-embedding-3-small';
+    const sig = `${targetModel}:${TO_DIMS}`;
+    const titles = ['Distinct canary 0', `Distinct canary 1${' long title'.repeat(100)}`, 'Distinct canary 2'];
+    const vector = '[' + new Array(TO_DIMS).fill(0).map((_, i) => Math.sin(i) * 0.01 + 0.001).join(',') + ']';
+    const seed = async (slug: string, title: string, chunks: string[], signature: string) => {
+      await engine.putPage(slug, { type: 'note', title, compiled_truth: `# ${title}\n\nbody` });
+      await installFixtureChunks(engine, slug, chunks.map((chunk_text, chunk_index) => ({ chunk_index, chunk_text, chunk_source: 'compiled_truth', token_count: 30 })));
+      await engine.setPageEmbeddingSignature(slug, { signature });
+      await engine.executeRaw(`UPDATE content_chunks SET embedding = $1::vector, model = $2, embedded_at = now(), embedded_text_hash = md5(chunk_text)
+        WHERE page_id = (SELECT id FROM pages WHERE slug = $3)`, [vector, targetModel, slug]);
+    };
+    const body = (page: number, chunk: number) =>
+      `${'Recommendation: review this imported evidence. '.repeat(4)}distinct page ${page} chunk ${chunk} ${'More useful context. '.repeat((chunk + 1) * 20)}`;
+    try {
+      await seed('srm-diverse-a', titles[0], [0, 1, 2].map(c => body(0, c)), sig);
+      await seed('srm-diverse-b', titles[1], [0, 1, 2].map(c => body(1, c)), sig);
+      // The newest chunks all belong to one page: the old ORDER BY chunk id
+      // sampled it three times.
+      await seed('srm-diverse-c', titles[2], [2, 1, 0, 0, 0, 0].map(c => body(2, c)), sig);
+      // A newer page in another embedding space is never a sample.
+      await seed('srm-diverse-stale', 'Stale space', [body(9, 2)], 'old:model:1536');
+
+      embeddedTexts = [];
+      const outcome = await verifySearchRoundTrip(engine, { samples: 3 });
+      const ids = Object.fromEntries((await engine.executeRaw<{ slug: string; id: number }>(
+        "SELECT slug, id FROM pages WHERE slug LIKE 'srm-diverse-%'")).map(r => [r.slug, Number(r.id)]));
+      expect(outcome.samples.map(sample => sample.page_id)).toEqual([ids['srm-diverse-c'], ids['srm-diverse-b'], ids['srm-diverse-a']]);
+      expect(embeddedTexts).toHaveLength(3);
+      for (const page of [0, 1, 2]) {
+        expect(embeddedTexts.some(text => text.startsWith(`${titles[page].slice(0, 160)}\n`) && text.includes(`distinct page ${page} chunk 2`))).toBe(true);
+      }
+      expect(embeddedTexts.every(text => text.length <= 160 + 1 + 512)).toBe(true);
+      expect(JSON.stringify(outcome)).not.toContain('distinct page');
+    } finally {
+      await engine.executeRaw(`DELETE FROM content_chunks WHERE page_id IN (SELECT id FROM pages WHERE slug LIKE 'srm-diverse-%')`);
+      await engine.executeRaw(`DELETE FROM pages WHERE slug LIKE 'srm-diverse-%'`);
+      embeddedTexts = [];
+    }
+  }, 60000);
+
   test('verifySearchRoundTrip reports warn/self_retrieval_miss with content-free samples', async () => {
     const canary = 'sealed-privacy-canary-text';
+    const targetModel = 'openai:text-embedding-3-small';
     try {
       // 11 decoy pages whose stored vectors EQUAL the fake transport's query
       // vector, then the victim LAST (highest chunk id ⇒ it is the sampled
@@ -930,28 +948,32 @@ describe('smoke-check miss + heartbeat resilience', () => {
       for (let i = 0; i < 11; i++) {
         const slug = `srm-decoy-${String(i).padStart(2, '0')}`;
         await engine.putPage(slug, { type: 'note', title: slug, compiled_truth: `# ${slug}\n\ndecoy body` });
-        await engine.upsertChunks(slug, [
+        await installFixtureChunks(engine, slug, [
           { chunk_index: 0, chunk_text: `decoy chunk ${i}`, chunk_source: 'compiled_truth', token_count: 4 },
         ]);
+        await engine.setPageEmbeddingSignature(slug, { signature: `${targetModel}:${TO_DIMS}` });
       }
       await engine.putPage('srm-victim', { type: 'note', title: 'srm-victim', compiled_truth: '# victim\n\nbody' });
-      await engine.upsertChunks('srm-victim', [
+      await installFixtureChunks(engine, 'srm-victim', [
         { chunk_index: 0, chunk_text: canary, chunk_source: 'compiled_truth', token_count: 4 },
       ]);
+      await engine.setPageEmbeddingSignature('srm-victim', { signature: `${targetModel}:${TO_DIMS}` });
 
       // The fake transport's vector for ANY input (installTransport pattern).
       const q = new Array(TO_DIMS).fill(0).map((_, i) => Math.sin(i) * 0.01 + 0.001);
       const far = new Array(TO_DIMS).fill(0);
       far[0] = 1; // near-orthogonal to q (q[0] = 0.001)
       await engine.executeRaw(
-        `UPDATE content_chunks SET embedding = $1::vector
+        `UPDATE content_chunks SET embedding = $1::vector, model = $2,
+          embedded_at = now(), embedded_text_hash = md5(chunk_text)
           WHERE page_id IN (SELECT id FROM pages WHERE slug LIKE 'srm-decoy-%')`,
-        ['[' + q.join(',') + ']'],
+        ['[' + q.join(',') + ']', targetModel],
       );
       await engine.executeRaw(
-        `UPDATE content_chunks SET embedding = $1::vector
+        `UPDATE content_chunks SET embedding = $1::vector, model = $2,
+          embedded_at = now(), embedded_text_hash = md5(chunk_text)
           WHERE page_id IN (SELECT id FROM pages WHERE slug = 'srm-victim')`,
-        ['[' + far.join(',') + ']'],
+        ['[' + far.join(',') + ']', targetModel],
       );
 
       const outcome = await verifySearchRoundTrip(engine, { samples: 1 });
@@ -981,6 +1003,7 @@ describe('smoke-check miss + heartbeat resilience', () => {
       const alwaysThrows: DbLockHandle = {
         id: 'fake-throwing-lock',
         acquiredAt: '0',
+      acquisitionToken: '00000000-0000-4000-8000-000000000001',
         release: async () => {},
         refresh: async () => {
           throwCalls += 1;
@@ -1006,6 +1029,7 @@ describe('smoke-check miss + heartbeat resilience', () => {
       const flaky: DbLockHandle = {
         id: 'fake-flaky-lock',
         acquiredAt: '0',
+      acquisitionToken: '00000000-0000-4000-8000-000000000001',
         release: async () => {},
         refresh: async () => {
           flakyCalls += 1;
@@ -1046,12 +1070,12 @@ describe('empty-brain migration (plan pin 15)', () => {
       // File plane points elsewhere so the FIRST run has real work (config
       // convergence) instead of instantly skipping. Same width as the fresh
       // column ⇒ the plan must NOT show the destructive-deletion warning.
-      writeFileConfig('zeroentropyai:zembed-1', FROM_DIMS);
+      writeFileConfig('voyage:voyage-4', FROM_DIMS);
 
       const cap1 = captureStdout();
       let code1: number;
       try {
-        code1 = await runMigrateOn(e2, ['--to', 'openai:text-embedding-3-small', '--dim', String(TO_DIMS), '--yes']);
+        code1 = await runMigrateOn(e2, ['--to', 'openai:text-embedding-3-small', '--dim', String(TO_DIMS), '--yes', '--max-cost-usd', '1']);
       } finally {
         cap1.restore();
       }
@@ -1080,7 +1104,7 @@ describe('empty-brain migration (plan pin 15)', () => {
       const cap2 = captureStdout();
       let code2: number;
       try {
-        code2 = await runMigrateOn(e2, ['--to', 'openai:text-embedding-3-small', '--dim', String(TO_DIMS), '--yes', '--json']);
+        code2 = await runMigrateOn(e2, ['--to', 'openai:text-embedding-3-small', '--dim', String(TO_DIMS), '--yes', '--max-cost-usd', '1', '--json']);
       } finally {
         cap2.restore();
       }
@@ -1091,6 +1115,25 @@ describe('empty-brain migration (plan pin 15)', () => {
     } finally {
       await e2.disconnect();
       writeFileConfig('openai:text-embedding-3-small', TO_DIMS);
+    }
+  }, 120000);
+});
+
+describe('concurrent-writer census', () => {
+  test('an unreadable worker registry does not also drop the embed-job count', async () => {
+    const registry = join(tmpHome, '.gbrain', 'workers');
+    rmSync(registry, { recursive: true, force: true });
+    writeFileSync(registry, 'not a directory');
+    await engine.executeRaw(
+      `INSERT INTO minion_jobs (submission_authority, name, queue, status, created_at, updated_at)
+       VALUES ('{"version":1,"kind":"application"}'::jsonb, 'embed-backfill', 'default', 'waiting', now(), now())`,
+    );
+    try {
+      const ctx = await planMigrationFlow(engine, { to: 'openai:text-embedding-3-small', dim: TO_DIMS });
+      expect(ctx.concurrentWriters).toEqual({ workers: null, embedJobs: 1 });
+    } finally {
+      await engine.executeRaw(`DELETE FROM minion_jobs WHERE name = 'embed-backfill'`);
+      rmSync(registry, { force: true });
     }
   }, 120000);
 });

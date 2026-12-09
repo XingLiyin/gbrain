@@ -390,7 +390,8 @@ export async function runGitoliteSync(engine: BrainEngine, args: string[]): Prom
       sweepDevices: async () => {
         const { runDeviceSweepReal } = await import('./device-sweep.ts');
         return runDeviceSweepReal({
-          sql, staleDays, adminUrl, workDir: adminWorkDir, gitEnv: adminGitEnv,
+          // The HTTP provisioner updates its own clone concurrently.
+          sql, staleDays, adminUrl, workDir: adminWorkDir + "-sweep", gitEnv: adminGitEnv,
         });
       },
     };

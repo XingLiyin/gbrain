@@ -1,3 +1,4 @@
+import { readPolicyOpts } from './context.ts';
 /**
  * Image-as-query operation cluster — pure move from operations.ts (v0.46.x
  * tranche 3): the v0.36 Phase 2 search_by_image op plus its cluster-local
@@ -9,18 +10,22 @@
  */
 
 import type { BrainEngine } from '../engine.ts';
-import type { Operation } from './contract.ts';
+import { opError, type Operation } from './contract.ts';
+import { paramUse } from './op-fix.ts';
 import { resolveRequestedScope } from './context.ts';
 
 // --- v0.36 Phase 2: search_by_image (image-as-query) ---
 
 const search_by_image: Operation = {
   name: 'search_by_image',
+  mutating: false,
+  idempotent: true,
+  outputRedaction: 'retrieval',
   description:
-    'v0.36 cross-modal Phase 2: image-as-query retrieval. Accepts a local path (CLI), data: URI, or http(s):// URL ' +
+    'Image-as-query retrieval. Accepts a local path (CLI), data: URI, or http(s):// URL ' +
     '(SSRF-defended). Returns visually-similar image chunks plus any OCR text they carry. Optional `query` text ' +
-    'refinement merges via weighted RRF (D13 hybrid intersect). True image→full-text-knowledge requires Phase 3 ' +
-    '(`gbrain reindex --multimodal` + `search.unified_multimodal: true`).',
+    'refinement merges via weighted RRF. Matching images to full-text knowledge needs multimodal ' +
+    'indexing (`gbrain reindex --multimodal` + `search.unified_multimodal: true`).',
   params: {
     image_path: { type: 'string', description: 'Absolute path to image (local CLI callers only — rejected for remote MCP per D18).' },
     image_url: { type: 'string', description: 'http(s):// URL to image. SSRF-defended; max 3 redirect hops; 10MB cap.' },
@@ -45,34 +50,43 @@ const search_by_image: Operation = {
     // D18 P0 — remote callers cannot pass image_path. Rejecting at handler
     // entry, before any file I/O fires. validateParams catches it too at the
     // dispatch layer; this is defense-in-depth.
-    if (ctx.remote === true && imagePath) {
-      throw new Error(
-        'permission_denied: image_path is not permitted for remote callers (D18). ' +
-        'Use image_url or image_data instead.',
-      );
+    if (ctx.remote !== false && imagePath) {
+      throw opError('permission_denied',
+        'permission_denied: image_path is not permitted for remote callers (D18). Use image_url or image_data instead.',
+        'Pass the image as `image_data` (base64 PNG/JPEG/WebP) or `image_url` (http(s)) instead of `image_path`.');
+    }
+
+    if (ctx.remote !== false && imageUrl && !/^https?:\/\//.test(imageUrl)) {
+      throw opError('permission_denied',
+        'permission_denied: image_url must be an http(s):// URL for remote callers; local files are never read for them.',
+        'Pass the image as `image_data` (base64 PNG/JPEG/WebP) or an http(s) `image_url`.');
     }
 
     if (!imagePath && !imageUrl && !imageData) {
-      throw new Error('search_by_image requires one of: image_path, image_url, image_data');
+      throw opError('invalid_params', 'search_by_image requires one of: image_path, image_url, image_data',
+        ctx.remote === false
+          ? `Pass one image input: ${paramUse(ctx, 'image_path', 'photo.png')}, ${paramUse(ctx, 'image_url', 'https://example.com/photo.png')} or ${paramUse(ctx, 'image_data')} with base64 bytes.`
+          : 'Pass one image input: `image_data` (base64 PNG/JPEG/WebP) or `image_url` (http(s) URL).');
     }
     if ([imagePath, imageUrl, imageData].filter(Boolean).length > 1) {
-      throw new Error('search_by_image accepts only one of: image_path, image_url, image_data');
+      throw opError('invalid_params', 'search_by_image accepts only one of: image_path, image_url, image_data',
+        'Pass exactly one image input: drop the others and keep the one that names the image.');
     }
 
     // D23-#6 — remote OAuth clients are charged through the durable
     // reserve-then-settle ledger below. Local CLI callers bypass the cap
     // (clientId="") because they use their own provider credentials.
-    const clientId = (ctx.remote === true ? (ctx.auth?.clientId ?? '') : '');
+    const clientId = (ctx.remote !== false ? (ctx.auth?.clientId ?? '') : '');
 
     // Resolve image bytes via the SSRF-defended loader. For remote callers,
     // tighter byte cap.
     const remoteCap = await getRemoteMaxBytes(ctx.engine);
     const localCap = await getLocalMaxBytes(ctx.engine);
-    const cap = ctx.remote === true ? remoteCap : localCap;
+    const cap = ctx.remote === false ? localCap : remoteCap;
     const { loadImageInput } = await import('../search/image-loader.ts');
     const loaded = await loadImageInput(
       (imagePath ?? imageUrl ?? `data:${imageMime ?? 'image/png'};base64,${imageData}`)!,
-      { maxBytes: cap },
+      { maxBytes: cap, allowLocalPath: ctx.remote === false },
     );
 
     // Resolve source-scope through the single trust+grant resolver. Pre-fix
@@ -115,7 +129,7 @@ const search_by_image: Operation = {
           limit: (p.limit as number) || 20,
           offset: (p.offset as number) || 0,
           query: queryRefinement,
-          ...imageSourceScope,
+          ...await readPolicyOpts(ctx, imageSourceScope),
         },
       );
     } catch (providerError) {

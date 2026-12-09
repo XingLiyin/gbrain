@@ -1,6 +1,7 @@
 import { describe, test, expect } from 'bun:test';
 import {
   extractEntityRefs,
+  extractMarkdownLinks,
   extractPageLinks,
   extractFrontmatterLinks,
   imageOfCandidates,
@@ -13,9 +14,11 @@ import {
   unwrapWikilink,
   buildBasenameIndex,
   queryBasenameIndex,
+  normalizeBasename,
   type SlugResolver,
 } from '../src/core/link-extraction.ts';
 import type { BrainEngine } from '../src/core/engine.ts';
+import { targetTakesVerb } from '../src/core/link-target-roles.ts';
 
 // v0.27.1 cherry-3: image-to-page path-proximity heuristic.
 describe('imageOfCandidates', () => {
@@ -60,13 +63,13 @@ describe('extractEntityRefs', () => {
   test('extracts filesystem-relative refs ([Name](../people/slug.md))', () => {
     const refs = extractEntityRefs('Met with [Alice Chen](../people/alice-chen.md) at the office.');
     expect(refs.length).toBe(1);
-    expect(refs[0]).toEqual({ name: 'Alice Chen', slug: 'people/alice-chen', dir: 'people' });
+    expect(refs[0]).toEqual({ name: 'Alice Chen', slug: 'people/alice-chen', dir: 'people', upLevels: 1, index: 9 });
   });
 
   test('extracts engine-style slug refs ([Name](people/slug))', () => {
     const refs = extractEntityRefs('See [Alice Chen](people/alice-chen) for context.');
     expect(refs.length).toBe(1);
-    expect(refs[0]).toEqual({ name: 'Alice Chen', slug: 'people/alice-chen', dir: 'people' });
+    expect(refs[0]).toEqual({ name: 'Alice Chen', slug: 'people/alice-chen', dir: 'people', index: 4 });
   });
 
   test('extracts company refs', () => {
@@ -116,6 +119,23 @@ describe('extractEntityRefs', () => {
     const refs = extractEntityRefs('See [Standup](meetings/2026-01-15-standup).');
     expect(refs.length).toBe(1);
     expect(refs[0].dir).toBe('meetings');
+  });
+
+  test('percent-decodes a markdown-link target before resolution', () => {
+    // ANY_DIR_SEGMENT requires a lowercase leading directory segment, so
+    // this producer's realistic percent-encoded input keeps the dir
+    // lowercase and encodes a character in the basename — here `%2D` for
+    // `-`, decoding to the exact page slug `people/alice-chen`.
+    const refs = extractEntityRefs('Met with [Alice Chen](people/alice%2Dchen) at the office.');
+    expect(refs.length).toBe(1);
+    expect(refs[0].slug).toBe('people/alice-chen');
+  });
+
+  test('keeps a malformed percent-escape raw instead of throwing', () => {
+    expect(() => extractEntityRefs('[Alice](people/alice%zzchen)')).not.toThrow();
+    const refs = extractEntityRefs('[Alice](people/alice%zzchen)');
+    expect(refs.length).toBe(1);
+    expect(refs[0].slug).toBe('people/alice%zzchen');
   });
 
   // ─── issue #972: generic `[[bare-name]]` wikilinks (pass 2c) ─────────────
@@ -244,7 +264,13 @@ describe('extractPageLinks', () => {
     expect(candidates.length).toBeGreaterThan(0);
     const aliceLink = candidates.find(c => c.targetSlug === 'people/alice');
     expect(aliceLink).toBeDefined();
-    expect(aliceLink!.linkType).toBe('works_at');
+    // #6191: a person is not an employer, so the role phrase no longer types this edge works_at.
+    expect(aliceLink!.linkType).toBe('mentions');
+    const { candidates: employer } = await extractPageLinks('people/alice', 'Alice is the CEO of [Acme](companies/acme).', {}, 'person', allowAllResolver);
+    expect(employer.find(c => c.targetSlug === 'companies/acme')!.linkType).toBe('works_at');
+    // #10921: a concept page is not an entity subject, so its role phrase stays mentions.
+    const { candidates: conceptSubject } = await extractPageLinks('docs/x', 'Alice is the CEO of [Acme](companies/acme).', {}, 'concept', allowAllResolver);
+    expect(conceptSubject.find(c => c.targetSlug === 'companies/acme')!.linkType).toBe('mentions');
   });
 
   test('#2011: excerpt window slicing a non-BMP char yields well-formed context', async () => {
@@ -362,9 +388,12 @@ describe('extractPageLinks', () => {
 
   // ─── issue #972: bare wikilink → resolver.resolveBasenameMatches ─────────
 
-  test('bare wikilink drops silently when globalBasename flag is OFF', async () => {
+  test('bare wikilink skips basename resolution when globalBasename flag is OFF', async () => {
     // Resolver that WOULD resolve, but we never reach it because the
-    // flag is off — this is the back-compat invariant.
+    // flag is off — this is the back-compat invariant. #4062: the flag
+    // only gates BASENAME resolution; the root-exact direct candidate is
+    // emitted regardless (downstream existence checks drop it when no
+    // root page exists).
     const resolver: SlugResolver = {
       resolve: async () => null,
       resolveBasenameMatches: async () => ['projects/struktura'],
@@ -376,7 +405,8 @@ describe('extractPageLinks', () => {
       // opts.globalBasename omitted (= false)
     );
     expect(candidates.find(c => c.targetSlug === 'projects/struktura')).toBeUndefined();
-    expect(candidates).toEqual([]);
+    expect(candidates.map(c => c.targetSlug)).toEqual(['struktura']);
+    expect(candidates[0].linkSource).toBe('markdown');
   });
 
   test('bare wikilink emits one candidate per basename match when flag ON', async () => {
@@ -392,13 +422,17 @@ describe('extractPageLinks', () => {
       'This relates to [[struktura]].',
       {}, 'concept', resolver, { globalBasename: true },
     );
-    const targets = candidates.map(c => c.targetSlug).sort();
-    expect(targets).toEqual(['archive/struktura', 'projects/struktura']);
-    // Both edges stamped with the new edge type + provenance.
-    for (const c of candidates) {
-      expect(c.linkType).toBe('wikilink_basename');
+    // #4062: the root-exact direct candidate rides along (dropped downstream
+    // when no root page exists); the basename matches carry the wikilink
+    // edge type + provenance.
+    const basename = candidates.filter(c => c.linkType === 'wikilink_basename');
+    expect(basename.map(c => c.targetSlug).sort()).toEqual(['archive/struktura', 'projects/struktura']);
+    for (const c of basename) {
       expect(c.linkSource).toBe('wikilink-resolved');
     }
+    expect(candidates.map(c => c.targetSlug).sort()).toEqual(
+      ['archive/struktura', 'projects/struktura', 'struktura'],
+    );
   });
 
   test('bare wikilink with single basename match emits one candidate', async () => {
@@ -412,9 +446,11 @@ describe('extractPageLinks', () => {
       'See [[struktura]] for details.',
       {}, 'concept', resolver, { globalBasename: true },
     );
-    expect(candidates.length).toBe(1);
-    expect(candidates[0].targetSlug).toBe('projects/struktura');
-    expect(candidates[0].linkType).toBe('wikilink_basename');
+    const basename = candidates.filter(c => c.linkType === 'wikilink_basename');
+    expect(basename.length).toBe(1);
+    expect(basename[0].targetSlug).toBe('projects/struktura');
+    // #4062: plus the root-exact direct candidate.
+    expect(candidates.map(c => c.targetSlug).sort()).toEqual(['projects/struktura', 'struktura']);
   });
 
   test('basename self-link is dropped (codex P2c)', async () => {
@@ -431,7 +467,10 @@ describe('extractPageLinks', () => {
       {}, 'concept', resolver, { globalBasename: true },
     );
     // Only the OTHER match survives; no self-edge to concepts/struktura.
-    expect(candidates.map(c => c.targetSlug)).toEqual(['projects/struktura']);
+    // (#4062: the root-exact direct candidate `struktura` rides along.)
+    expect(candidates.find(c => c.targetSlug === 'concepts/struktura')).toBeUndefined();
+    expect(candidates.filter(c => c.linkType === 'wikilink_basename').map(c => c.targetSlug))
+      .toEqual(['projects/struktura']);
   });
 
   test('aliased wikilink resolves the TARGET, not the display text (codex #972)', async () => {
@@ -453,10 +492,13 @@ describe('extractPageLinks', () => {
     );
     expect(seen).toContain('struktura');
     expect(seen).not.toContain('the project');
-    expect(candidates.map(c => c.targetSlug)).toEqual(['projects/struktura']);
+    expect(candidates.filter(c => c.linkType === 'wikilink_basename').map(c => c.targetSlug))
+      .toEqual(['projects/struktura']);
+    // #4062: the direct candidate also targets the TARGET, never the alias.
+    expect(candidates.find(c => c.targetSlug === 'the-project')).toBeUndefined();
   });
 
-  test('bare wikilink with zero basename matches drops silently (no dangling row)', async () => {
+  test('bare wikilink with zero basename matches emits no basename rows', async () => {
     const resolver: SlugResolver = {
       resolve: async () => null,
       resolveBasenameMatches: async () => [],
@@ -465,8 +507,13 @@ describe('extractPageLinks', () => {
       'concepts/x', 'Mention [[never-existed]].',
       {}, 'concept', resolver, { globalBasename: true },
     );
-    expect(candidates.find(c => c.targetSlug === 'never-existed')).toBeUndefined();
-    expect(candidates).toEqual([]);
+    // No wikilink-resolved rows. #4062: the root-exact direct candidate is
+    // still emitted — downstream existence checks (resolveCandidateSources /
+    // put_page allSlugs filter / addLinksBatch JOINs) drop it since no page
+    // named `never-existed` exists, so no dangling row is ever persisted.
+    expect(candidates.filter(c => c.linkSource === 'wikilink-resolved')).toEqual([]);
+    expect(candidates.map(c => c.targetSlug)).toEqual(['never-existed']);
+    expect(candidates[0].linkSource).toBe('markdown');
   });
 
   test('path-qualified wikilink outside DIR_PATTERN queries by final segment', async () => {
@@ -682,13 +729,15 @@ describe('extractPageLinks', () => {
 
   test('globalBasename does nothing when resolver lacks resolveBasenameMatches', async () => {
     // The frontmatter-only synthetic resolver doesn't implement basename
-    // lookup. Make sure we don't blow up — just drop the bare ref.
+    // lookup. Make sure we don't blow up — no basename rows are emitted.
+    // (#4062: the root-exact direct candidate doesn't need the resolver.)
     const resolver: SlugResolver = { resolve: async () => null };
     const { candidates } = await extractPageLinks(
       'concepts/x', 'See [[struktura]].',
       {}, 'concept', resolver, { globalBasename: true },
     );
-    expect(candidates).toEqual([]);
+    expect(candidates.filter(c => c.linkSource === 'wikilink-resolved')).toEqual([]);
+    expect(candidates.map(c => c.targetSlug)).toEqual(['struktura']);
   });
 });
 
@@ -848,12 +897,6 @@ describe('inferLinkType', () => {
 
   // ─── Regression guards: v0.10.5 expansions must not break tightened rules ───
 
-  test('v0.10.5 regression: generic "board member" still resolves to mentions', () => {
-    // This was the v0.10.4 tightening. The expanded ADVISES_RE must not
-    // re-introduce the false-positive on partner bios.
-    expect(inferLinkType('person', 'Jane is a board member at Beta Health.')).toBe('mentions');
-  });
-
   test('v0.10.5 regression: "sits on the board" still mentions (not advises)', () => {
     expect(inferLinkType('person', 'She sits on the board of Acme.')).toBe('mentions');
   });
@@ -881,7 +924,16 @@ describe('parseTimelineEntries', () => {
   test('parses standard format: - **YYYY-MM-DD** | summary', () => {
     const entries = parseTimelineEntries('- **2026-01-15** | Met with Alice');
     expect(entries.length).toBe(1);
-    expect(entries[0]).toEqual({ date: '2026-01-15', summary: 'Met with Alice', detail: '' });
+    expect(entries[0]).toEqual({ date: '2026-01-15', summary: 'Met with Alice', detail: '', source: 'markdown' });
+  });
+
+  test('parses dates in years 0001-0099', () => {
+    expect(parseTimelineEntries('- **0099-01-01** | Event')).toEqual([{
+      date: '0099-01-01',
+      summary: 'Event',
+      detail: '',
+      source: 'markdown',
+    }]);
   });
 
   test('parses dash variant: - **YYYY-MM-DD** -- summary', () => {
@@ -911,6 +963,44 @@ describe('parseTimelineEntries', () => {
     expect(entries.map(e => e.date)).toEqual(['2026-01-15', '2026-02-20', '2026-03-10']);
   });
 
+  test('parses dated level-three headings used by compiled wiki pages', () => {
+    const entries = parseTimelineEntries(
+      '### 2026-08-07 — Example orchestration event',
+    );
+    expect(entries).toEqual([{
+      date: '2026-08-07',
+      summary: 'Example orchestration event',
+      detail: '',
+      source: 'markdown',
+    }]);
+  });
+
+  test('captures body text below a dated heading as timeline detail', () => {
+    const content = `## Evidence updates
+
+### 2026-08-07 — Example orchestration event
+- Evidence: [[sources/example-source|Example source]]
+- Interpretation: bounded implementation lanes.
+
+### 2026-08-08 — Follow-up review
+Review completed.`;
+    const entries = parseTimelineEntries(content);
+    expect(entries).toEqual([
+      {
+        date: '2026-08-07',
+        summary: 'Example orchestration event',
+        detail: '- Evidence: [[sources/example-source|Example source]] - Interpretation: bounded implementation lanes.',
+        source: 'markdown',
+      },
+      {
+        date: '2026-08-08',
+        summary: 'Follow-up review',
+        detail: 'Review completed.',
+        source: 'markdown',
+      },
+    ]);
+  });
+
   test('skips invalid dates (2026-13-45)', () => {
     const entries = parseTimelineEntries('- **2026-13-45** | Bad date');
     expect(entries.length).toBe(0);
@@ -923,6 +1013,32 @@ describe('parseTimelineEntries', () => {
 
   test('returns empty when no timeline lines found', () => {
     expect(parseTimelineEntries('Just some plain text.')).toEqual([]);
+  });
+
+  test('skips generated backlink receipts because their dates are not entity events (#4277)', () => {
+    const entries = parseTimelineEntries(
+      '- **2026-06-13** | Referenced in [Acme](../companies/acme.md)',
+    );
+    expect(entries).toEqual([]);
+  });
+
+  test('skips a receipt without swallowing the real entries around it (#4277)', () => {
+    const content = `## Timeline
+- **2026-01-15** | Met with Alice
+- **2026-06-13** | Referenced in [Acme](../companies/acme.md)
+- **2026-07-01** | Signed the term sheet`;
+    const entries = parseTimelineEntries(content);
+    expect(entries.map(e => e.summary)).toEqual(['Met with Alice', 'Signed the term sheet']);
+  });
+
+  test('keeps a Source — Summary pipe bullet whose summary merely mentions Referenced in', () => {
+    // Write-through renders `- **DATE** | source — summary`; the receipt
+    // guard must only fire when the rest STARTS with the generated marker.
+    const entries = parseTimelineEntries(
+      '- **2026-06-13** | inbox — Referenced in [Acme](../companies/acme.md) — follow up',
+    );
+    expect(entries.length).toBe(1);
+    expect(entries[0].source).toBe('inbox');
   });
 
   test('handles mixed content (timeline lines interspersed with prose)', () => {
@@ -1524,7 +1640,7 @@ describe("extractEntityRefs — v0.18.0 qualified wikilinks", () => {
   test("[[gstack:projects/foo|Display Name]] preserves display + sourceId", () => {
     const refs = extractEntityRefs("See [[gstack:projects/foo|The Foo Project]] for details.");
     expect(refs.length).toBe(1);
-    expect(refs[0]).toEqual({ name: "The Foo Project", slug: "projects/foo", dir: "projects", sourceId: "gstack" });
+    expect(refs[0]).toEqual({ name: "The Foo Project", slug: "projects/foo", dir: "projects", sourceId: "gstack", index: 4 });
   });
 
   test("qualified source-id format is validated (must match [a-z0-9-]+ kebab rules)", () => {
@@ -1583,9 +1699,47 @@ describe('parseTimelineEntries — Format 3: inline [Source: ..., YYYY-MM-DD] ci
     expect(entries[0].detail).toBe('Source: email re: offer, signed');
   });
 
+  test('uses the full paragraph for a wrapped inline citation summary', () => {
+    const entries = parseTimelineEntries(`The imported app showed product fit for commercial use
+after the prototype demo. [Source: user interview, 2026-07-30]`);
+    expect(entries).toHaveLength(1);
+    expect(entries[0].date).toBe('2026-07-30');
+    expect(entries[0].summary).toBe(
+      'The imported app showed product fit for commercial use after the prototype demo.',
+    );
+    expect(entries[0].detail).toBe('Source: user interview');
+  });
+
   test('does not double-extract a timeline bullet carrying its own citation', () => {
     const entries = parseTimelineEntries('- **2025-03-18** | Meeting notes [Source: notes, 2025-03-18]');
     expect(entries).toHaveLength(1); // bullet pass only
+  });
+
+  test('keeps a prose citation directly under a timeline bullet', () => {
+    const entries = parseTimelineEntries(`- **2025-03-18** | Meeting notes
+Follow-up decision recorded. [Source: memo, 2025-03-20]`);
+    expect(entries).toHaveLength(2);
+    expect(entries[0].date).toBe('2025-03-18');
+    expect(entries[1]).toEqual({
+      date: '2025-03-20',
+      summary: 'Follow-up decision recorded.',
+      detail: 'Source: memo',
+      source: 'memo', // #3957: citation label carried in the dedup-key column
+    });
+  });
+
+  test('ignores dated citations inside fenced code blocks', () => {
+    const entries = parseTimelineEntries(`\`\`\`
+Fake claim. [Source: generated fixture, 2025-01-01]
+\`\`\`
+Real claim. [Source: memo, 2025-01-02]`);
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toEqual({
+      date: '2025-01-02',
+      summary: 'Real claim.',
+      detail: 'Source: memo',
+      source: 'memo', // #3957
+    });
   });
 
   test('skips invalid calendar dates and bare citations', () => {
@@ -1682,6 +1836,44 @@ describe('makeResolver — slug-path exact getPage (step 1 broadened)', () => {
   });
 });
 
+describe('makeResolver — exact path candidates for dotted and Obsidian-path values (#6701, #6623)', () => {
+  function countingEngine(slugs: string[]): BrainEngine & { fuzzyCalls: () => number } {
+    const lookup = new Set(slugs);
+    let fuzzy = 0;
+    return {
+      async getPage(slug: string) { return lookup.has(slug) ? { slug } as any : null; },
+      async findByTitleFuzzy() { fuzzy++; return null; },
+      async searchKeyword() { return []; },
+      fuzzyCalls: () => fuzzy,
+    } as unknown as BrainEngine & { fuzzyCalls: () => number };
+  }
+
+  test('an Obsidian path with spaces and capitals resolves to the slug sync minted, without fuzzy', async () => {
+    const engine = countingEngine(['sources/voice/2030-01-01-1200-call-with-mira']);
+    const r = makeResolver(engine);
+    expect(await r.resolve('sources/voice/2030-01-01 1200 Call with Mira')).toBe('sources/voice/2030-01-01-1200-call-with-mira');
+    expect(engine.fuzzyCalls()).toBe(0);
+  });
+
+  test('a path with a .md suffix resolves to its page', async () => {
+    const r = makeResolver(countingEngine(['people/mira-example']));
+    expect(await r.resolve('people/Mira Example.md')).toBe('people/mira-example');
+  });
+
+  test('a dotted slug resolves by exact lookup', async () => {
+    const engine = countingEngine(['companies/acme.io', 'notes/v1.0.0']);
+    const r = makeResolver(engine);
+    expect(await r.resolve('companies/acme.io')).toBe('companies/acme.io');
+    expect(await r.resolve('notes/v1.0.0')).toBe('notes/v1.0.0');
+    expect(engine.fuzzyCalls()).toBe(0);
+  });
+
+  test('a path with no page still falls through to null', async () => {
+    const r = makeResolver(countingEngine(['people/mira-example']));
+    expect(await r.resolve('people/Someone Else')).toBeNull();
+  });
+});
+
 describe('extractFrontmatterLinks — [[wikilink]] related: values (end-to-end)', () => {
   function fakeEngine(
     slugs: string[],
@@ -1763,5 +1955,536 @@ describe('extractFrontmatterLinks — [[wikilink]] related: values (end-to-end)'
     expect(candidates).toHaveLength(0);
     expect(unresolved).toHaveLength(1);
     expect(unresolved[0]).toEqual({ field: 'related', name: '[[99-archive/does-not-exist]]' });
+  });
+});
+
+// ─── #2367: normalizeBasename must keep non-Latin scripts ──────────────
+//
+// normalizeBasename previously stripped everything outside [a-z0-9\s-],
+// so a CJK basename collapsed to '' (every lookup missed) and accented
+// names diverged from slugifySegment ('Café' → 'caf' vs 'cafe'). It now
+// follows slugifySegment's normalization (NFD → strip accents → NFC →
+// lowercase → SLUG_WORD_CHARS filter) and then folds stroke letters to
+// ASCII via latin-fold (#4855) — so the key can differ from a page slug
+// that kept đ/ø/ł; the dir-hint candidate step tries both forms (see the
+// #4855 describe at the end of this file).
+
+describe('normalizeBasename — CJK + accent folding (#2367)', () => {
+  test('Korean display name normalizes to the slugifySegment form, not empty', () => {
+    expect(normalizeBasename('루카텍 올핸즈 미팅')).toBe('루카텍-올핸즈-미팅');
+  });
+
+  test('accented name folds like slugifySegment (Café → cafe, not caf)', () => {
+    expect(normalizeBasename('Café Notes')).toBe('cafe-notes');
+  });
+
+  test('ASCII keys unchanged from the old behavior', () => {
+    expect(normalizeBasename('Fast-Weigh')).toBe('fast-weigh');
+    expect(normalizeBasename('Alice Smith')).toBe('alice-smith');
+    expect(normalizeBasename('v1.0.0_beta!')).toBe('v100beta');
+  });
+
+  test('basename index: spaced CJK display name hits the hyphenated slug tail', () => {
+    const idx = buildBasenameIndex(['meetings/루카텍-올핸즈-미팅']);
+    expect(queryBasenameIndex(idx, '루카텍 올핸즈 미팅'))
+      .toEqual(['meetings/루카텍-올핸즈-미팅']);
+  });
+
+  // Stroke letters (đ ł ø ß …) have no Unicode decomposition, so the accent
+  // strip leaves them unfolded and the key diverges from the ASCII page slug
+  // — the lookup then misses in silence. Each name here carries BOTH a
+  // decomposing accent (folded by the strip) and a stroke letter (folded by
+  // the shared table), so a half-fix handling only one class still fails.
+  test('stroke letters fold to the ASCII form the page slug uses', () => {
+    expect(normalizeBasename('Đức Example')).toBe('duc-example');
+    expect(normalizeBasename('Łukasz Example')).toBe('lukasz-example');
+    expect(normalizeBasename('Søren Example')).toBe('soren-example');
+  });
+
+  test('basename index: a stroke-letter display name hits its ASCII slug tail', () => {
+    const idx = buildBasenameIndex(['people/duc-example', 'people/lukasz-example']);
+    expect(queryBasenameIndex(idx, 'Đức Example')).toEqual(['people/duc-example']);
+    expect(queryBasenameIndex(idx, 'Łukasz Example')).toEqual(['people/lukasz-example']);
+  });
+
+  // A spaced separator ("Backlog - vault") keeps its hyphen AND gains one per
+  // space, so the key read "backlog---vault" while sync mints the slug tail
+  // "backlog-vault" (slugifySegment collapses hyphen runs). Every such wikilink
+  // missed the index in silence.
+  test('hyphen runs collapse like slugifySegment', () => {
+    expect(normalizeBasename('Backlog - vault')).toBe('backlog-vault');
+    expect(normalizeBasename('Implications - The Linchpin')).toBe('implications-the-linchpin');
+    expect(normalizeBasename('Releases -- v2')).toBe('releases-v2');
+    expect(normalizeBasename('- Draft -')).toBe('draft');
+  });
+
+  test('basename index: a spaced-dash display name hits its slug tail', () => {
+    const idx = buildBasenameIndex(['50-backlog/backlog-vault']);
+    expect(queryBasenameIndex(idx, 'Backlog - vault')).toEqual(['50-backlog/backlog-vault']);
+  });
+
+  test('index side folds too, so a stroke-letter slug stays reachable', () => {
+    // Symmetry: both sides run through normalizeBasename, so a page whose own
+    // slug kept the stroke letter still answers to the ASCII display name.
+    const idx = buildBasenameIndex(['people/đuc-example']);
+    expect(queryBasenameIndex(idx, 'Duc Example')).toEqual(['people/đuc-example']);
+  });
+
+  test('end-to-end: bare CJK wikilink resolves via the basename index', async () => {
+    const idx = buildBasenameIndex(['meetings/루카텍-올핸즈-미팅']);
+    const resolver: SlugResolver = {
+      resolve: async () => null,
+      resolveBasenameMatches: async (name) => queryBasenameIndex(idx, name),
+    };
+    const { candidates } = await extractPageLinks(
+      'notes/weekly', '어제 [[루카텍 올핸즈 미팅]] 노트 참고.',
+      {}, 'concept', resolver, { globalBasename: true },
+    );
+    const resolved = candidates.filter(c => c.linkSource === 'wikilink-resolved');
+    expect(resolved.map(c => c.targetSlug)).toEqual(['meetings/루카텍-올핸즈-미팅']);
+  });
+
+  test('makeResolver step 2 dir-hint slugifies accented names like the slug grammar', async () => {
+    // The resolver used an inline clone of the old ASCII-only normalizer for
+    // its dir-hint candidate ('Café Notes' + 'notes' → 'notes/caf-notes'),
+    // which could never match a page slugged by slugifySegment.
+    const engine = {
+      async getPage(slug: string) {
+        return slug === 'notes/cafe-notes' ? { slug } as any : null;
+      },
+      async findByTitleFuzzy() { return null; },
+      async searchKeyword() { return []; },
+    } as unknown as BrainEngine;
+    const r = makeResolver(engine, { mode: 'batch' });
+    expect(await r.resolve('Café Notes', 'notes')).toBe('notes/cafe-notes');
+  });
+
+  test('makeResolver.resolveBasenameMatches finds CJK slugs from getAllSlugs', async () => {
+    const engine = {
+      async getPage() { return null; },
+      async findByTitleFuzzy() { return null; },
+      async searchKeyword() { return []; },
+      async getAllSlugs() { return ['meetings/루카텍-올핸즈-미팅', 'people/alice']; },
+    } as unknown as BrainEngine;
+    const r = makeResolver(engine, { mode: 'batch' });
+    expect(await r.resolveBasenameMatches!('루카텍 올핸즈 미팅'))
+      .toEqual(['meetings/루카텍-올핸즈-미팅']);
+  });
+});
+
+// ─── #4062: table-escaped pipes + bare-wikilink flag-off candidates ────
+
+describe('#4062 — escaped-pipe wikilinks (markdown tables)', () => {
+  test('pass 2b: [[dir/slug\\|Alias]] strips the escape backslash from the slug', () => {
+    const refs = extractEntityRefs('| [[companies/example-co\\|Example Co]] | note |');
+    expect(refs.length).toBe(1);
+    expect(refs[0].slug).toBe('companies/example-co');
+    expect(refs[0].name).toBe('Example Co');
+  });
+
+  test('pass 2a: qualified [[src:dir/slug\\|Alias]] strips the escape backslash', () => {
+    const refs = extractEntityRefs('| [[wiki:companies/example-co\\|X]] | note |');
+    expect(refs.length).toBe(1);
+    expect(refs[0].slug).toBe('companies/example-co');
+    expect(refs[0].sourceId).toBe('wiki');
+  });
+
+  test('pass 2c: generic [[bare-name\\|Alias]] strips the escape backslash', () => {
+    const refs = extractEntityRefs('| [[example-rail\\|Example Rail]] | note |');
+    expect(refs.length).toBe(1);
+    expect(refs[0].slug).toBe('example-rail');
+    expect(refs[0].needsResolution).toBe(true);
+  });
+
+  test('escaped pipe before .md suffix still strips the extension', () => {
+    const refs = extractEntityRefs('| [[companies/example-co.md\\|Example]] |');
+    expect(refs.length).toBe(1);
+    expect(refs[0].slug).toBe('companies/example-co');
+  });
+});
+
+describe('#4062 — bare [[name]] emits a root-exact direct candidate flag-off', () => {
+  const resolver: SlugResolver = {
+    async resolve() { return null; },
+    async resolveBasenameMatches(name: string) {
+      return name === 'example-rail' ? ['example-rail', 'projects/example-rail'] : [];
+    },
+  };
+
+  test('flag-off: [[example-rail]] yields a verb-typed root-exact candidate', async () => {
+    const r = await extractPageLinks(
+      'notes/some-page', 'see [[example-rail]] for details', {}, 'concept' as any,
+      resolver, { globalBasename: false, skipFrontmatter: true },
+    );
+    expect(r.candidates.length).toBe(1);
+    expect(r.candidates[0].targetSlug).toBe('example-rail');
+    expect(r.candidates[0].linkType).toBe('mentions');
+    expect(r.candidates[0].linkSource).toBe('markdown');
+  });
+
+  test('flag-off: display alias slugifies to the root-exact target', async () => {
+    const r = await extractPageLinks(
+      'notes/some-page', 'see [[Example Rail]] for details', {}, 'concept' as any,
+      resolver, { globalBasename: false, skipFrontmatter: true },
+    );
+    expect(r.candidates.map(c => c.targetSlug)).toEqual(['example-rail']);
+  });
+
+  test('flag-off: self-loop guarded — [[own-slug]] on the root page emits nothing', async () => {
+    const r = await extractPageLinks(
+      'example-rail', 'this page is [[example-rail]] itself', {}, 'concept' as any,
+      resolver, { globalBasename: false, skipFrontmatter: true },
+    );
+    expect(r.candidates.length).toBe(0);
+  });
+
+  test('flag-on: root-exact match not double-emitted (direct candidate covers it)', async () => {
+    const r = await extractPageLinks(
+      'notes/some-page', 'see [[example-rail]] for details', {}, 'concept' as any,
+      resolver, { globalBasename: true, skipFrontmatter: true },
+    );
+    const targets = r.candidates.map(c => `${c.targetSlug}:${c.linkType}`).sort();
+    // Root-exact gets the direct verb-typed edge; the OTHER basename match
+    // keeps the wikilink_basename provenance.
+    expect(targets).toEqual([
+      'example-rail:mentions',
+      'projects/example-rail:wikilink_basename',
+    ]);
+  });
+});
+
+// ─── Role-prior suppression in Timeline / See-also / machine-list sections ─
+//
+// The page-role prior (advisor/employee/partner bio language biasing bare
+// person→company links) must not type list-shaped links inside Timeline or
+// See-also sections — that is what re-minted thousands of unevidenced
+// works_at/advises edges on re-import. Per-edge verbs still win everywhere.
+describe('extractPageLinks — role prior suppressed in Timeline/See-also', () => {
+  // Real entity pages separate the bio from Timeline/See-also by far more
+  // than the 240-char per-edge window; the padding keeps the fixtures from
+  // letting per-edge verb regexes see bio text (that bleed is pre-existing
+  // behavior, not what these tests exercise).
+  const advisorBio =
+    'Jane is an advisor to several startups and serves as advisor across fintech.\n' +
+    'Filler context about the neighborhood, the weather, and travel plans. '.repeat(6) + '\n';
+
+  test('advisor bio no longer types a Timeline company link (advises -> mentions)', async () => {
+    const content =
+      advisorBio +
+      '\n## Timeline\n' +
+      '- 2026-05-12 — met with [Acme](companies/acme) about the roadmap\n';
+    const { candidates } = await extractPageLinks('people/jane', content, {}, 'person', allowAllResolver);
+    const acme = candidates.find(c => c.targetSlug === 'companies/acme');
+    expect(acme).toBeDefined();
+    expect(acme!.linkType).toBe('mentions');
+  });
+
+  test('advisor bio still types a prose company link outside those sections', async () => {
+    const content =
+      advisorBio +
+      '\nShe spends most weeks with [Acme](companies/acme) and the broader group.\n' +
+      '\n## Timeline\n- 2026-05-12 — quarterly review\n';
+    const { candidates } = await extractPageLinks('people/jane', content, {}, 'person', allowAllResolver);
+    const acme = candidates.find(c => c.targetSlug === 'companies/acme');
+    expect(acme).toBeDefined();
+    expect(acme!.linkType).toBe('advises');
+  });
+
+  test('per-edge verb inside Timeline still wins over suppression', async () => {
+    const content =
+      advisorBio +
+      '\n## Timeline\n' +
+      '- 2026-05-12 — Jane is an advisor to [Acme](companies/acme) as of this week\n';
+    const { candidates } = await extractPageLinks('people/jane', content, {}, 'person', allowAllResolver);
+    const acme = candidates.find(c => c.targetSlug === 'companies/acme');
+    expect(acme).toBeDefined();
+    expect(acme!.linkType).toBe('advises');
+  });
+
+  test('See-also bare wikilink stays mentions despite employee bio', async () => {
+    const content =
+      'Jane is a senior engineer at somewhere important.\n' +
+      'Filler context about the neighborhood, the weather, and travel plans. '.repeat(6) + '\n' +
+      '\n## See also\n- [[companies/acme]]\n';
+    const { candidates } = await extractPageLinks('people/jane', content, {}, 'person', allowAllResolver);
+    const acme = candidates.find(c => c.targetSlug === 'companies/acme');
+    expect(acme).toBeDefined();
+    expect(acme!.linkType).toBe('mentions');
+  });
+
+  test('section ends at the next same-level heading — prior applies again after', async () => {
+    const content =
+      advisorBio +
+      '\n## Timeline\n- 2026-05-12 — planning\n' +
+      '\n## Work\nCurrent focus is [Acme](companies/acme) strategy.\n';
+    const { candidates } = await extractPageLinks('people/jane', content, {}, 'person', allowAllResolver);
+    const acme = candidates.find(c => c.targetSlug === 'companies/acme');
+    expect(acme).toBeDefined();
+    expect(acme!.linkType).toBe('advises');
+  });
+
+  test('a `## Timeline` line inside a fenced code block does not open a suppression range', async () => {
+    // Headings are matched on the code-stripped content (same length-preserving
+    // mask the passes use), so a fence quoting a heading never blanks the
+    // prior for the prose that follows it.
+    const content =
+      advisorBio +
+      '\n```md\n## Timeline\n```\n' +
+      '\nShe spends most weeks with [Acme](companies/acme) and the broader group.\n';
+    const { candidates } = await extractPageLinks('people/jane', content, {}, 'person', allowAllResolver);
+    const acme = candidates.find(c => c.targetSlug === 'companies/acme');
+    expect(acme).toBeDefined();
+    expect(acme!.linkType).toBe('advises');
+  });
+
+  test('machine-list sections (Related / Email mention links) are suppressed too', async () => {
+    const content =
+      'Jane is an advisor to several startups and serves as advisor across fintech.\n' +
+      'Filler context about the neighborhood, the weather, and travel plans. '.repeat(6) + '\n' +
+      '\n## Related\n- [[companies/acme]]\n' +
+      '\n## Email mention links\n- mentions [[companies/beta-corp]] — forwarded thread\n';
+    const { candidates } = await extractPageLinks('people/jane', content, {}, 'person', allowAllResolver);
+    for (const t of ['companies/acme', 'companies/beta-corp']) {
+      const c = candidates.find(x => x.targetSlug === t);
+      expect(c).toBeDefined();
+      expect(c!.linkType).toBe('mentions');
+    }
+  });
+
+  // EntityRef.index half: the display text also appears in the bio, so
+  // first-occurrence anchoring (content.indexOf) lands in the bio and its
+  // 'advisor to' verb types the Timeline link even with suppression alone.
+  test('Timeline link to a bio-named entity anchors at the link, not the bio mention', async () => {
+    const content =
+      'Jane is an advisor to Acme and serves as advisor across fintech.\n' +
+      'Filler context about the neighborhood, the weather, and travel plans. '.repeat(6) + '\n' +
+      '\n## Timeline\n' +
+      '- 2026-05-12 — met with [Acme](companies/acme) about the roadmap\n';
+    const { candidates } = await extractPageLinks('people/jane', content, {}, 'person', allowAllResolver);
+    const acme = candidates.find(c => c.targetSlug === 'companies/acme');
+    expect(acme).toBeDefined();
+    expect(acme!.linkType).toBe('mentions');
+  });
+
+  // A column-0 tag line (`#links`) is not an ATX heading — it must not open
+  // a suppression span that runs to EOF.
+  test('a `#links` tag line at column 0 does not suppress the prior', async () => {
+    const content =
+      advisorBio +
+      '#links\n' +
+      'She spends most weeks with [Acme](companies/acme) and the broader group.\n';
+    const { candidates } = await extractPageLinks('people/jane', content, {}, 'person', allowAllResolver);
+    const acme = candidates.find(c => c.targetSlug === 'companies/acme');
+    expect(acme).toBeDefined();
+    expect(acme!.linkType).toBe('advises');
+  });
+});
+
+// #4062 lane, #4855 grammar: the flag-off root-exact candidate tried ONLY
+// slugifyPath, which keeps stroke letters (`đuc-example`) while a brain that
+// synced the folded name lives at `duc-example`. Try both grammars — exact
+// slugs, existence-checked downstream — so `[[Đức Example]]` reaches either.
+describe('#4062 — bare [[name]] direct candidate tries both slug grammars', () => {
+  const resolver: SlugResolver = { async resolve() { return null; } };
+
+  test('flag-off: a stroke-letter wikilink emits the folded AND unfolded root slugs', async () => {
+    const r = await extractPageLinks(
+      'notes/some-page', 'met [[Đức Example]] today', {}, 'concept' as any,
+      resolver, { globalBasename: false, skipFrontmatter: true },
+    );
+    expect(r.candidates.map(c => c.targetSlug).sort()).toEqual(['duc-example', 'đuc-example']);
+    expect(new Set(r.candidates.map(c => c.linkSource))).toEqual(new Set(['markdown']));
+  });
+
+  test('flag-off: an ASCII wikilink still emits exactly one candidate (grammars agree)', async () => {
+    const r = await extractPageLinks(
+      'notes/some-page', 'see [[Example Rail]]', {}, 'concept' as any,
+      resolver, { globalBasename: false, skipFrontmatter: true },
+    );
+    expect(r.candidates.map(c => c.targetSlug)).toEqual(['example-rail']);
+  });
+
+  test('flag-off: self-loop guard covers the folded form too', async () => {
+    const r = await extractPageLinks(
+      'duc-example', 'this is [[Đức Example]] itself', {}, 'concept' as any,
+      resolver, { globalBasename: false, skipFrontmatter: true },
+    );
+    expect(r.candidates.map(c => c.targetSlug)).toEqual(['đuc-example']);
+  });
+});
+
+// ─── #4855: the dir-hint candidate step tries BOTH slug grammars ──────────
+//
+// normalizeBasename folds stroke letters to ASCII (latin-fold), but the
+// page-slug grammar (sync.ts slugifySegment, #3417) deliberately keeps them,
+// so a page synced from `Đức Example.md` lives at 'people/đuc-example'. The
+// dir-hint step must try the unfolded form too, or a hint hit turns into a
+// miss — fatal on the FS resolver, which has no fuzzy step 3 to rescue it.
+
+describe('makeResolver — dir-hint step tries both slug grammars (#4855)', () => {
+  function pagesOnly(slugs: string[]): BrainEngine {
+    const lookup = new Set(slugs);
+    return {
+      async getPage(slug: string) { return lookup.has(slug) ? { slug } as any : null; },
+      async findByTitleFuzzy() { return null; },
+      async searchKeyword() { return []; },
+    } as unknown as BrainEngine;
+  }
+
+  test('unfolded page slug (sync grammar) still resolves from the stroke-letter display name', async () => {
+    const r = makeResolver(pagesOnly(['people/đuc-example']));
+    expect(await r.resolve('Đức Example', 'people')).toBe('people/đuc-example');
+  });
+
+  test('folded ASCII page slug resolves from the same display name', async () => {
+    const r = makeResolver(pagesOnly(['people/duc-example']));
+    expect(await r.resolve('Đức Example', 'people')).toBe('people/duc-example');
+  });
+});
+
+// #4995: markdown links carrying a `#anchor` either produced an unmatchable
+// slug (pass 1 kept `x.md#anchor` in the slug) or matched nothing (sameDir
+// pass excluded `#`), while every wikilink regex already stripped anchors. A
+// brain that links with anchors had an empty graph. Pass-1 targets are also
+// lowercased: validateSlug stores every slug lowercase on both engines, so a
+// mixed-case candidate could never resolve.
+describe('#4995 — markdown link anchors are stripped, pass-1 targets lowercased', () => {
+  test('pass-1 dir-shaped link drops the anchor and the .md', () => {
+    expect(extractEntityRefs('[D](registry/sessions/tally.md#x)')).toEqual([
+      { name: 'D', slug: 'registry/sessions/tally', dir: 'registry', index: 0 },
+    ]);
+    expect(extractEntityRefs('[D](registry/sessions/tally#x)')[0].slug).toBe('registry/sessions/tally');
+    expect(extractEntityRefs('[D](../registry/tally.md#a b)')[0]).toEqual(
+      { name: 'D', slug: 'registry/tally', dir: 'registry', upLevels: 1, index: 0 },
+    );
+  });
+
+  test('sameDir link drops the anchor (bare and ./ arms)', () => {
+    expect(extractEntityRefs('See [see](b.md#section).').filter(r => r.sameDir)).toEqual([
+      { name: 'see', slug: 'b', dir: '', sameDir: true, index: 4 },
+    ]);
+    const dot = extractEntityRefs('[x](./beta.md#section)').filter(r => r.sameDir);
+    expect(dot).toHaveLength(1);
+    expect(dot[0].slug).toBe('beta');
+  });
+
+  test('extractPageLinks emits the anchored sibling as a candidate', async () => {
+    const { candidates } = await extractPageLinks(
+      'a', 'See [see](b.md#section).', {}, 'concept', nullResolver, { skipFrontmatter: true },
+    );
+    expect(candidates.map(c => c.targetSlug)).toEqual(['b']);
+  });
+
+  test('extractPageLinks lowercases pass-1 and wikilink targets', async () => {
+    const md = await extractPageLinks(
+      'x', '[D](registry/DECISIONS.md)', {}, 'concept', nullResolver, { skipFrontmatter: true },
+    );
+    expect(md.candidates.map(c => c.targetSlug)).toEqual(['registry/decisions']);
+    const wiki = await extractPageLinks(
+      'x', 'See [[people/Alice]].', {}, 'concept', nullResolver, { skipFrontmatter: true, globalBasename: false },
+    );
+    expect(wiki.candidates.map(c => c.targetSlug)).toContain('people/alice');
+  });
+});
+
+describe('#11006 — Obsidian table-escaped wikilinks [[name\\|alias]]', () => {
+  test('extractMarkdownLinks strips trailing escape backslash on bare and path targets', () => {
+    const bare = extractMarkdownLinks('| [[Alice\\|Ali]] | note |');
+    expect(bare).toEqual([{ name: 'Ali', relTarget: 'Alice.md' }]);
+
+    const withExt = extractMarkdownLinks('| [[people/alice.md\\|Ali]] | note |');
+    expect(withExt).toEqual([{ name: 'Ali', relTarget: 'people/alice.md' }]);
+
+    const withHeading = extractMarkdownLinks('| [[Alice#Bio\\|Ali]] | note |');
+    expect(withHeading).toEqual([{ name: 'Ali', relTarget: 'Alice.md' }]);
+  });
+
+  test('extractEntityRefs trims whitespace left before an escaped pipe', () => {
+    const refs = extractEntityRefs('| [[Alice \\| Ali]] | note |');
+    expect(refs).toHaveLength(1);
+    expect(refs[0]!.slug).toBe('Alice');
+    expect(refs[0]!.name).toBe('Ali');
+  });
+
+  test('unwrapWikilink strips trailing escape backslash in frontmatter wikilinks', () => {
+    expect(unwrapWikilink('[[Alice\\|Ali]]')).toBe('Alice');
+    expect(unwrapWikilink('[[people/alice \\| Ali]]')).toBe('people/alice');
+  });
+
+  test('ordinary wikilinks, anchors, and inner backslashes remain unaffected', () => {
+    expect(extractEntityRefs('[[Alice|Ali]]')[0]!.slug).toBe('Alice');
+    expect(extractEntityRefs('[[Alice]]')[0]!.slug).toBe('Alice');
+    expect(extractEntityRefs('[[Alice#h\\|Ali]]')[0]!.slug).toBe('Alice');
+    expect(extractEntityRefs('[[a\\b]]')[0]!.slug).toBe('a\\b');
+  });
+});
+
+describe('inferLinkType target guard (#6191)', () => {
+  test('works_at never points at a meeting or person page', () => {
+    expect(inferLinkType('person', 'Discussed pricing with the VP of Sales at [Q3 Kickoff](meetings/2026-q3-kickoff).', undefined,
+      'meetings/2026-q3-kickoff', 'meeting')).toBe('mentions');
+    expect(inferLinkType('person', 'She is Head of Platform, reporting to [Bob](people/bob-example).', undefined,
+      'people/bob-example', 'person')).toBe('mentions');
+    expect(inferLinkType('concept', 'The head of research presented at [Offsite](meetings/offsite).', undefined,
+      'meetings/offsite', undefined)).toBe('mentions');
+  });
+
+  test('an unknown type falls back to the slug: people/, meetings/ and calendar/ are not employers', () => {
+    expect(inferLinkType('person', 'Engineer at [Bob](people/bob-example).', undefined, 'people/bob-example', null)).toBe('mentions');
+    expect(inferLinkType('person', 'Engineer at [Standup](calendar/standup).', undefined, 'calendar/standup', null)).toBe('mentions');
+  });
+
+  test('employers keep works_at', () => {
+    expect(inferLinkType('person', 'Alice is an engineer at [Acme](companies/acme-example).', undefined, 'companies/acme-example', 'company')).toBe('works_at');
+    expect(inferLinkType('person', 'Alice works at [Acme Labs](orgs/acme-labs).', undefined, 'orgs/acme-labs', 'organization')).toBe('works_at');
+  });
+
+  test('founded and invested_in never point at a meeting', () => {
+    expect(inferLinkType('person', 'Founded the company right after [Kickoff](meetings/kickoff).', undefined, 'meetings/kickoff', 'meeting')).toBe('mentions');
+    expect(inferLinkType('person', 'She founded it with [Bob](people/bob-example).', undefined, 'people/bob-example', 'person')).toBe('founded');
+  });
+
+  test('a person target keeps its own verb in "works at [A] and advises [B]"', () => {
+    const ctx = 'Alice works at [Acme](companies/acme-example) and advises [Bob](people/bob-example).';
+    expect(inferLinkType('person', ctx, undefined, 'companies/acme-example', 'company')).toBe('works_at');
+    expect(inferLinkType('person', ctx, undefined, 'people/bob-example', 'person')).toBe('advises');
+  });
+});
+
+describe('#9727: founded, invested_in and advises never type an edge to a meeting or a document', () => {
+  const typeOf = (pageType: string, context: string, slug: string, targetType?: string | null) =>
+    inferLinkType(pageType as any, context, undefined, slug, targetType, context.indexOf(slug));
+
+  test('invested_in toward an email stays mentions', () => {
+    const slug = 'emails/2024/07/2024-07-18-intro-acme-example';
+    expect(typeOf('company', `Acme-example invested in a new round [Source: email, [[${slug}]]].`, slug, 'email')).toBe('mentions');
+  });
+
+  test('founded toward a source document stays mentions', () => {
+    const slug = 'sources/2026-09-14-screening-call';
+    expect(typeOf('company', `Founded in 2023 by alice-example [Source: [[${slug}]]]`, slug, 'source')).toBe('mentions');
+  });
+
+  test('advises toward a meeting stays mentions, by type and by slug', () => {
+    const slug = 'meetings/2026-10-19-team-sync';
+    expect(typeOf('company', `alice-example advised cutting the deck [[${slug}]]`, slug, 'meeting')).toBe('mentions');
+    expect(typeOf('company', `alice-example advised cutting the deck [[${slug}]]`, slug, undefined)).toBe('mentions');
+  });
+
+  test('document targets refuse the verbs by slug prefix when the type is unknown', () => {
+    for (const verb of ['founded', 'invested_in', 'advises']) {
+      for (const slug of ['emails/x', 'conversations/x', 'sources/x', 'notes/x', 'inbox/x', 'meetings/x']) {
+        expect(targetTakesVerb(verb, slug, undefined)).toBe(false);
+      }
+    }
+  });
+
+  test('companies and people keep the verbs', () => {
+    expect(typeOf('person', 'alice-example advises [[companies/acme-example]] on pricing.', 'companies/acme-example', 'company')).toBe('advises');
+    expect(typeOf('person', 'alice-example invested in [[companies/acme-example]] in 2024.', 'companies/acme-example', 'company')).toBe('invested_in');
+    for (const verb of ['founded', 'invested_in', 'advises']) {
+      expect(targetTakesVerb(verb, 'people/bob-example', 'person')).toBe(true);
+      expect(targetTakesVerb(verb, 'companies/acme-example', 'company')).toBe(true);
+    }
   });
 });

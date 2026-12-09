@@ -154,6 +154,10 @@ export class ProvisionRegistry {
     );
   }
 
+  async recordClientActivity(clientId: string): Promise<void> {
+    await this.sql`UPDATE provision_devices SET last_active_at = now() WHERE client_id = ${clientId}`;
+  }
+
   /** Grant the newly discovered source to live devices of this exact Cowork binding. */
   async grantWorkspaceRead(id: string): Promise<void> {
     const match = /^ws-([a-z0-9]+)-[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.exec(id);

@@ -79,6 +79,21 @@ describe('cross-modal-eval/aggregate', () => {
     expect(out.errors).toEqual([{ modelId: 'google:gemini-1.5-pro', error: 'rate limited' }]);
   });
 
+  test('dimension names are aggregated case-insensitively across models', () => {
+    const out = aggregate({
+      slots: [
+        ok('openai:gpt-4o', { CORRECTNESS: 9 }),
+        ok('anthropic:claude-opus-4-7', { correctness: 5 }),
+        err('google:gemini-1.5-pro', 'rate limited'),
+      ],
+    });
+
+    expect(Object.keys(out.dimensions)).toEqual(['correctness']);
+    expect(out.dimensions.correctness!.scores).toEqual([9, 5]);
+    expect(out.dimensions.correctness!.mean).toBe(7);
+    expect(out.verdict).toBe('pass');
+  });
+
   test('1 of 3 succeeded -> INCONCLUSIVE (Q3=A)', () => {
     const out = aggregate({
       slots: [
@@ -128,6 +143,17 @@ describe('cross-modal-eval/aggregate', () => {
     // Three uniques after dedup: "Add concrete examples...", "Tighten...", "Add citations".
     expect(out.topImprovements).toHaveLength(3);
     expect(out.topImprovements[0]).toContain('Add concrete examples');
+  });
+
+  test('two ok slots with zero scored dimensions FAIL instead of silently returning PASS', () => {
+    const out = aggregate({
+      slots: [
+        ok('openai:gpt-4o', {}),
+        ok('anthropic:claude-opus-4-7', {}),
+      ],
+    });
+    expect(out.verdict).toBe('fail');
+    expect(out.verdictMessage).toContain('zero dimensions');
   });
 
   test('top improvements capped at 10', () => {

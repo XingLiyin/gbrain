@@ -31,7 +31,6 @@ writes_to:
   - people/
   - companies/
   - sources/
-upstream: media-ingest@fc834ee
 ---
 
 # Media Ingest Skill
@@ -39,6 +38,7 @@ upstream: media-ingest@fc834ee
 Ingest video, audio, PDF, book, screenshot, and GitHub repo content into the brain.
 
 > **Filing rule:** Read `skills/_brain-filing-rules.md` before creating any new page.
+> **First-party catalog:** If the user wants to catalog their OWN published YouTube channel, playlists, podcast RSS, talks, or archive continuously (keyless, deterministic, zero-AI), use `gbrain sources add <id> --kind published-works` and `gbrain works` instead of manual single-item scraping — see `docs/guides/published-works.md`.
 
 ## Input
 
@@ -114,7 +114,7 @@ A media item is NOT fully ingested until entity propagation is complete.
 
 ### Phase 5: Sync
 
-`gbrain sync` to update the index.
+When autopilot is live, verify with `gbrain get <slug>` or nudge with `gbrain sync trigger --source <id>`; otherwise run `gbrain sync --source <id> --no-pull` to update the index.
 
 ## Output Format
 
@@ -136,6 +136,14 @@ Brain page created with summary, highlights, and entity cross-links. Report to u
 3. **Book OCR quality varies wildly.** Scanned PDFs often have garbled text. If OCR quality is <80% readable, flag to user rather than ingesting garbage.
 4. **Video transcript without speaker diarization is low-value.** If multiple speakers are present but no diarization is available, note this limitation prominently rather than attributing all speech to one person.
 5. **Large audio files (>2hr) can timeout transcription services.** Split into chunks before transcription if needed.
+
+## When it fails
+
+Follow the [agent operator protocol](../conventions/agent-operator-protocol.md) for any gbrain error `code`, exit code, `[AGENT]` block or notice block. Specific to this skill:
+
+- Transcription fails: write `[transcript unavailable]` and continue with metadata; never fabricate content.
+- A transient API failure (network, `timeout`, `rate_limited`): retry once. On an auth failure, abort and tell the user which provider key is missing.
+- `file_upload` refused (size, path outside the allowed root): tell the user the raw file was not stored and keep a pointer in the page.
 
 ## Anti-Patterns
 

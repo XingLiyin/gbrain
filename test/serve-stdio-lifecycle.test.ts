@@ -1,6 +1,7 @@
 import { describe, test, expect, afterEach } from 'bun:test';
 import { EventEmitter } from 'events';
 import { spawnSync } from 'node:child_process';
+import { PassThrough } from 'node:stream';
 import {
   runServe,
   isPidAlive,
@@ -87,6 +88,29 @@ function makeTimerStub(): TimerStub {
     },
     active() {
       return fns.size;
+    },
+  };
+}
+
+/** A manual clock for the boot deadline: timers fire only inside advance(), in due order. */
+function makeBootClock() {
+  let t = 0;
+  let next = 1;
+  const timers = new Map<number, { at: number; fn: () => void }>();
+  return {
+    now: () => t,
+    setTimeout: (fn: () => void, ms: number) => { const id = next++; timers.set(id, { at: t + ms, fn }); return id; },
+    clearTimeout: (h: unknown) => { timers.delete(h as number); },
+    advance(ms: number) {
+      const end = t + ms;
+      for (;;) {
+        const due = [...timers.entries()].filter(([, v]) => v.at <= end).sort((a, b) => a[1].at - b[1].at)[0];
+        if (!due) break;
+        timers.delete(due[0]);
+        t = due[1].at;
+        due[1].fn();
+      }
+      t = end;
     },
   };
 }
@@ -410,6 +434,37 @@ describe('runServe stdio lifecycle', () => {
     expect(h.engine.disconnectCalls).toBe(1);
   });
 
+  test('--stdio-idle-timeout leaves stdin paused until the MCP transport listener is attached', async () => {
+    const h = makeHarness();
+    const stdin = new PassThrough();
+    h.opts.stdin = stdin;
+    const initializeFrame = '{"jsonrpc":"2.0","id":1,"method":"initialize"}\n';
+    let sdkReceived = '';
+
+    h.opts.startMcpServer = async () => {
+      // Model a fast MCP client: it writes initialize while startMcpServer is
+      // still booting, immediately before StdioServerTransport adds its data
+      // listener. A paused Readable buffers this frame for the SDK. Any earlier
+      // lifecycle data listener flips the stream to flowing mode and consumes
+      // the frame before the SDK can observe it.
+      stdin.write(initializeFrame);
+      stdin.on('data', (chunk: Buffer) => { sdkReceived += chunk.toString('utf8'); });
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    };
+
+    await runServe(
+      h.engine as unknown as BrainEngine,
+      ['--stdio-idle-timeout', '60'],
+      h.opts,
+    );
+
+    expect(sdkReceived).toBe(initializeFrame);
+
+    h.signals.emit('SIGTERM');
+    await h.exited;
+    stdin.destroy();
+  });
+
   test('idle timer is reset on every stdin data chunk', async () => {
     const h = makeHarness();
     // Use a very short timeout so we can observe the firing/resetting
@@ -611,6 +666,122 @@ describe('boot-readiness deadline (#3273)', () => {
     await new Promise(r => setTimeout(r, 50));
     expect(h.engine.disconnectCalls).toBe(0);
     expect(h.logs.some(l => l.includes('boot did not complete'))).toBe(false);
+  });
+
+  // #5205: the deadline line used to blame provider endpoints even when the
+  // boot was starved by a pool below what a resident serve needs.
+  test('names the stuck boot phase and a pool below the resident floor', async () => {
+    const h = makeHarness();
+    Object.assign(h.engine, { getPoolDiagnostics: () => ({ tracked: { raw: 0, direct: 0, reserved: 1, tx: 1 }, poolMax: 2, poisonedDiscards: 0 }) });
+    h.opts.startMcpServer = (_engine, startOpts) => {
+      startOpts?.onBootPhase?.('persistence_consumer');
+      return new Promise<void>(() => {});
+    };
+    h.opts.bootTimeoutMs = 20;
+    void runServe(h.engine as unknown as BrainEngine, [], h.opts);
+
+    expect(await h.exited).toBe(1);
+    const line = h.logs.find(l => l.includes('boot did not complete'))!;
+    expect(line).toContain('code=serve_boot_timeout phase=persistence_consumer pool=2/2 tracked checkouts (below the resident floor of 6)');
+    expect(line).toContain('fix: export GBRAIN_POOL_SIZE=6');
+    expect(line).toContain('docs: docs/ENGINES.md#serve-boot-timeout');
+    expect(line).not.toContain('provider endpoints');
+  });
+
+  test('a stall with pool headroom points at the phase, not the pool', async () => {
+    const h = makeHarness();
+    Object.assign(h.engine, { getPoolDiagnostics: () => ({ tracked: { raw: 0, direct: 0, reserved: 0, tx: 0 }, poolMax: 10, poisonedDiscards: 0 }) });
+    h.opts.startMcpServer = (_engine, startOpts) => {
+      startOpts?.onBootPhase?.('startup_sweep');
+      return new Promise<void>(() => {});
+    };
+    h.opts.bootTimeoutMs = 20;
+    void runServe(h.engine as unknown as BrainEngine, [], h.opts);
+
+    expect(await h.exited).toBe(1);
+    const line = h.logs.find(l => l.includes('boot did not complete'))!;
+    expect(line).toContain('phase=startup_sweep pool=0/10 tracked checkouts;');
+    expect(line).toContain('cause: boot stalled in startup_sweep');
+    expect(line).toContain('GBRAIN_SERVE_BOOT_TIMEOUT_SECONDS');
+  });
+
+  // Large-brain ceiling (F4d): a 52k-document brain took ~80 s to boot,
+  // past the 60 s deadline, and serve exited mid-session. The deadline now
+  // measures time without boot progress; a boot that keeps advancing is
+  // never killed, however long it takes in total.
+  test('a slow boot that keeps advancing phases outlives several windows', async () => {
+    const h = makeHarness();
+    const clock = makeBootClock();
+    h.opts.bootClock = clock;
+    h.opts.startMcpServer = async (_engine, startOpts) => {
+      for (const phase of ['source_preflight', 'writeback_config', 'mcp_connect', 'source_scope', 'persistence_consumer', 'resolve_ipc_bind', 'startup_sweep']) {
+        startOpts?.onBootPhase?.(phase);
+        clock.advance(25);
+      }
+    };
+    h.opts.bootTimeoutMs = 60;
+    await runServe(h.engine as unknown as BrainEngine, [], h.opts);
+    clock.advance(100);
+    expect(clock.now()).toBe(275);
+    expect(h.engine.disconnectCalls).toBe(0);
+    expect(h.logs.some(l => l.includes('boot did not complete'))).toBe(false);
+  });
+
+  test('forward-progress notes inside one long phase keep the boot alive', async () => {
+    const { noteForwardProgress } = await import('../src/core/forward-progress.ts');
+    const h = makeHarness();
+    const clock = makeBootClock();
+    h.opts.bootClock = clock;
+    h.opts.startMcpServer = async (_engine, startOpts) => {
+      startOpts?.onBootPhase?.('persistence_consumer');
+      for (let i = 0; i < 12; i++) { noteForwardProgress(); clock.advance(20); }
+    };
+    h.opts.bootTimeoutMs = 60;
+    await runServe(h.engine as unknown as BrainEngine, [], h.opts);
+    clock.advance(100);
+    expect(h.engine.disconnectCalls).toBe(0);
+    expect(h.logs.some(l => l.includes('boot did not complete'))).toBe(false);
+  });
+
+  // The 52k-document serve kept answering tool calls while its boot waited on
+  // the engine behind them; completed requests are progress too. The window is
+  // 10x one request so scheduling stalls on a loaded runner never open a real
+  // no-progress gap as long as the window (#8446), and the boot still runs
+  // about four windows, which only per-request progress keeps alive.
+  test('a boot phase waiting behind answered tool calls is not killed', async () => {
+    const { trackStdioRpc } = await import('../src/mcp/server.ts');
+    const h = makeHarness();
+    h.opts.startMcpServer = async (_engine, startOpts) => {
+      startOpts?.onBootPhase?.('mcp_connect');
+      startOpts?.onBootPhase?.('persistence_consumer');
+      for (let i = 0; i < 40; i++) await trackStdioRpc(() => new Promise(r => setTimeout(r, 20)));
+    };
+    h.opts.bootTimeoutMs = 200;
+    await runServe(h.engine as unknown as BrainEngine, [], h.opts);
+    await new Promise(r => setTimeout(r, 100));
+    expect(h.engine.disconnectCalls).toBe(0);
+    expect(h.logs.some(l => l.includes('boot did not complete'))).toBe(false);
+  });
+
+  test('a boot that stops advancing still exits one window after its last progress, naming the phase', async () => {
+    const h = makeHarness();
+    const clock = makeBootClock();
+    h.opts.bootClock = clock;
+    h.opts.startMcpServer = async (_engine, startOpts) => {
+      startOpts?.onBootPhase?.('source_scope');
+      clock.advance(30);
+      startOpts?.onBootPhase?.('persistence_consumer');
+      clock.advance(49);
+      expect(h.logs.some(l => l.includes('boot did not complete'))).toBe(false);
+      clock.advance(1);
+      return new Promise<void>(() => {});
+    };
+    h.opts.bootTimeoutMs = 50;
+    void runServe(h.engine as unknown as BrainEngine, [], h.opts);
+    expect(await h.exited).toBe(1);
+    const line = h.logs.find(l => l.includes('boot did not complete'))!;
+    expect(line).toContain('no boot progress for 50ms');
+    expect(line).toContain('code=serve_boot_timeout phase=persistence_consumer');
   });
 
   test('bootTimeoutMs = 0 disables the deadline', async () => {

@@ -1,3 +1,4 @@
+import { installPageProjection, readProjectionSnapshot } from '../src/core/page-state/projections.ts';
 /**
  * scripts/run-eval-canary.ts — hermetic CLI retrieval-quality canary.
  *
@@ -65,7 +66,6 @@ const CHILD_ENV_STRIP = [
   'GBRAIN_EMBEDDING_DIMENSIONS',
   'OPENAI_API_KEY',
   'ANTHROPIC_API_KEY',
-  'ZEROENTROPY_API_KEY',
   'VOYAGE_API_KEY',
   'OPENROUTER_API_KEY',
   'DASHSCOPE_API_KEY',
@@ -117,7 +117,8 @@ export async function seedCanaryCorpus(engine: BrainEngine, queries: LegacyQrels
         embedding: basisEmbedding(q.embedding_dim, EMBEDDING_DIMENSIONS),
         token_count: 10,
       };
-      await engine.upsertChunks(slug, [chunk]);
+      const snapshot = (await readProjectionSnapshot(engine, slug, 'default', { allowUnsealed: true }))!;
+      await installPageProjection(engine, snapshot, [chunk], { seal: true });
     }
   }
 }
@@ -204,7 +205,15 @@ async function main(): Promise<number> {
     // dotfiles and Bun-auto-loaded .env files can't reroute the brain.
     const child = spawnSync(
       process.execPath,
-      [join(ROOT, 'src', 'cli.ts'), 'eval', 'gate', '--qrels', QRELS_PATH, '--embedder', 'deterministic', '--json'],
+      [
+        join(ROOT, 'src', 'cli.ts'), 'eval', 'gate', '--qrels', QRELS_PATH, '--embedder', 'deterministic', '--json',
+        // v0.46.8: the corpus grew concept-paraphrase queries (q13/q14) and
+        // the pre-wave observed rate was 10/12 — raise the expected_top1
+        // floor from the loose default (0.50) to 0.85 so a single-query
+        // top-1 regression (incl. a concept-weight regression) actually
+        // FAILS the gate instead of coasting on the old floor.
+        '--threshold-expected-top1', '0.85',
+      ],
       {
         cwd: tmpHome,
         env: childEnv as NodeJS.ProcessEnv,

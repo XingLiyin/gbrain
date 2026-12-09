@@ -58,10 +58,13 @@ test('mid-run steal → structured partial report, no further phases, successor 
     yieldBetweenPhases: async () => {
       if (stole) return;
       stole = true;
-      // Simulate a successor taking the row: new acquisition identity.
+      // Simulate a successor taking the row: a new acquisition identity.
+      // Since v152 every acquisition mints a fresh acquisition_token and
+      // that token IS the fence (#6028); acquired_at moves with it.
       await engine.executeRaw(
         `UPDATE gbrain_cycle_locks
-            SET acquired_at = acquired_at + INTERVAL '1 millisecond',
+            SET acquisition_token = gen_random_uuid(),
+                acquired_at = acquired_at + INTERVAL '1 millisecond',
                 ttl_expires_at = NOW() + INTERVAL '5 minutes',
                 last_refreshed_at = NOW()
           WHERE id = $1`,
@@ -104,4 +107,20 @@ test('steal-free cycle still completes and releases normally (regression guard)'
     ['gbrain-cycle:stealtest2'],
   );
   expect(rows.length).toBe(0);
+});
+
+test("source '__all__' on a lock-free phase selection does not throw (regression guard)", async () => {
+  // `__all__` is the span-every-source sentinel and deliberately FAILS strict
+  // source-id validation (source-id.ts) so it can never leak into lock ids.
+  // A lock-free selection acquires no lock at all, so runCycle must never
+  // evaluate cycleLockIdFor(opts.sourceId) for it — an unconditional
+  // evaluation crashed `gbrain dream --phase orphans --source __all__` with
+  // an uncaught `Invalid source_id`.
+  const report = await runCycle(engine, {
+    brainDir,
+    sourceId: '__all__',
+    phases: ['orphans'],
+  });
+  expect(report.phases.map(p => p.phase)).toEqual(['orphans']);
+  expect(report.reason).not.toBe('lock_stolen');
 });

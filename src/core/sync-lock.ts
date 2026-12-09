@@ -6,6 +6,10 @@
  */
 import type { BrainEngine } from './engine.ts';
 import type { SyncResult } from '../commands/sync.ts';
+import { writeJsonDocument } from './cli-force-exit.ts';
+
+/** D2: under the `--json` guard only writeStdoutFinal reaches fd 1 (writeJsonDocument). */
+const emitJson = (text: string): void => { void writeJsonDocument(text); };
 
 /**
  * v0.42.x (#1794, Part B): typed lock-busy error so callers can distinguish a
@@ -83,13 +87,14 @@ export async function runBreakLock(
   opts: { force: boolean; json: boolean; maxAgeSeconds?: number },
 ): Promise<number> {
   const { inspectLock, deleteLockRow, deleteLockRowIfStale, classifyHolderLiveness } = await import('./db-lock.ts');
+  const { isAbandonedPgliteLock, consumeAbandonedPgliteLock } = await import('./pglite-lifecycle.ts');
   const { hostname } = await import('os');
   const localHost = hostname();
   let snap;
   try { snap = await inspectLock(engine, lockKey); }
   catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
-    if (opts.json) console.log(JSON.stringify({ status: 'error', error: msg, lock: lockKey }));
+    if (opts.json) emitJson(JSON.stringify({ status: 'error', error: msg, lock: lockKey }));
     else console.error(`Failed to inspect lock ${lockKey}: ${msg}`);
     return 1;
   }
@@ -108,13 +113,13 @@ export async function runBreakLock(
         `appears wedged, the cause is not a held lock; inspect checkpoint/resume ` +
         `state with \`gbrain sync --source ${sourceId}\` or \`gbrain doctor\`.`;
       if (opts.json) {
-        console.log(JSON.stringify({ status: 'absent', lock: lockKey, source_id: sourceId, wedge_hint: wedgeHint }));
+        emitJson(JSON.stringify({ status: 'absent', lock: lockKey, source_id: sourceId, wedge_hint: wedgeHint }));
       } else {
         console.log(wedgeHint);
       }
       return 0;
     }
-    if (opts.json) console.log(JSON.stringify({ status: 'absent', lock: lockKey, source_id: sourceId }));
+    if (opts.json) emitJson(JSON.stringify({ status: 'absent', lock: lockKey, source_id: sourceId }));
     else console.log(`Lock ${lockKey} is not held (nothing to break).`);
     return 0;
   }
@@ -132,7 +137,7 @@ export async function runBreakLock(
     // who need to clear a cross-host lock use --force-break-lock.
     if (snap.holder_host !== localHost) {
       if (opts.json) {
-        console.log(JSON.stringify({
+        emitJson(JSON.stringify({
           status: 'refused', reason: 'cross_host', lock: lockKey, source_id: sourceId,
           snapshot: snap, local_host: localHost,
         }));
@@ -143,10 +148,10 @@ export async function runBreakLock(
       return 1;
     }
     const { deleted, lastRefreshedAt } = await deleteLockRowIfStale(
-      engine, lockKey, snap.holder_pid, opts.maxAgeSeconds,
+      engine, lockKey, snap.holder_pid, opts.maxAgeSeconds, snap.acquisition_token,
     );
     if (opts.json) {
-      console.log(JSON.stringify({
+      emitJson(JSON.stringify({
         status: deleted ? 'broken' : 'refused',
         reason: deleted ? 'max_age_breached' : 'within_max_age',
         lock: lockKey,
@@ -176,9 +181,9 @@ export async function runBreakLock(
 
   // Force path: skip all guards, atomic DELETE, warn.
   if (opts.force) {
-    const { deleted } = await deleteLockRow(engine, lockKey, snap.holder_pid);
+    const { deleted } = await deleteLockRow(engine, lockKey, snap.holder_pid, snap.acquisition_token);
     if (opts.json) {
-      console.log(JSON.stringify({
+      emitJson(JSON.stringify({
         status: deleted ? 'force_broken' : 'race_already_cleared',
         lock: lockKey, source_id: sourceId, snapshot: snap,
       }));
@@ -191,10 +196,28 @@ export async function runBreakLock(
     return 0;
   }
 
+  // Persistent PGLite holds the exclusive kernel lock; a lock row present before
+  // opening this datastore belongs to an exited prior process (e.g. SIGKILL).
+  if (isAbandonedPgliteLock(engine, lockKey, snap.acquisition_token)) {
+    const { deleted } = await deleteLockRow(engine, lockKey, snap.holder_pid, snap.acquisition_token);
+    if (deleted) consumeAbandonedPgliteLock(engine, lockKey);
+    if (opts.json) {
+      emitJson(JSON.stringify({
+        status: deleted ? 'broken' : 'race_already_cleared',
+        reason: 'pglite_abandoned_pre_open', lock: lockKey, source_id: sourceId, snapshot: snap,
+      }));
+    } else if (deleted) {
+      console.log(`Broke lock ${lockKey} (was held by pid ${snap.holder_pid} on ${snap.holder_host}, age ${formatAgeHuman(snap.age_ms)}; reason: pglite_abandoned_pre_open).`);
+    } else {
+      console.log(`Lock ${lockKey} was already cleared by another process between our check and DELETE (race-safe).`);
+    }
+    return 0;
+  }
+
   // Safe path: must be local host AND (TTL-expired OR (PID-dead AND age >= 60s)).
   if (snap.holder_host !== localHost) {
     if (opts.json) {
-      console.log(JSON.stringify({
+      emitJson(JSON.stringify({
         status: 'refused',
         reason: 'cross_host',
         lock: lockKey, source_id: sourceId, snapshot: snap, local_host: localHost,
@@ -232,7 +255,7 @@ export async function runBreakLock(
 
   if (!safe) {
     if (opts.json) {
-      console.log(JSON.stringify({
+      emitJson(JSON.stringify({
         status: 'refused', reason, lock: lockKey, source_id: sourceId, snapshot: snap,
       }));
     } else {
@@ -247,9 +270,9 @@ export async function runBreakLock(
     return 1;
   }
 
-  const { deleted } = await deleteLockRow(engine, lockKey, snap.holder_pid);
+  const { deleted } = await deleteLockRow(engine, lockKey, snap.holder_pid, snap.acquisition_token);
   if (opts.json) {
-    console.log(JSON.stringify({
+    emitJson(JSON.stringify({
       status: deleted ? 'broken' : 'race_already_cleared',
       reason, lock: lockKey, source_id: sourceId, snapshot: snap,
     }));

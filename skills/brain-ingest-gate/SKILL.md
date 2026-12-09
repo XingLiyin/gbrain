@@ -24,7 +24,6 @@ writes_to:
   - companies/
   - concepts/
   - projects/
-upstream: brain-ingest-gate@fc834ee
 # Brain-first applies in its purest form here: the entire gate IS a
 # brain-first lookup performed at write time (entity card, alias-expanded
 # search, read the top hit) before anything external or new is written.
@@ -237,11 +236,9 @@ This skill guarantees:
 - Batches end with a `gbrain check-backlinks check` verification pass.
 - Routing matches the canonical triggers in the frontmatter.
 - Output written under the directories listed in `writes_to:`.
-- Privacy contract preserved: no real names, no fork-specific filesystem path
-  literals, no upstream-fork references.
+- Examples use placeholder names and paths.
 
-The full behavior contract is documented in the body sections above; this
-section exists for the conformance test.
+The full behavior contract is documented in the body sections above.
 
 ## Output Format
 
@@ -262,6 +259,14 @@ Verification: check-backlinks check → 0 gaps on admitted pages
 Every "linked" or "duplicate" row MUST name the matched slug. If any row says
 "written", the enrichment delegation (which skill handled it) should be
 recoverable from the conversation.
+
+## When it fails
+
+Follow the [agent operator protocol](../conventions/agent-operator-protocol.md) for any gbrain error `code`, exit code, `[AGENT]` block or notice block. Specific to this skill:
+
+- The "is this already in the brain?" search is empty with a degraded notice: an empty keyword-only result is not proof the content is missing. Check by slug, URL or exact title before importing.
+- `gbrain capture` / `put` returns `write_pending` (exit 10): the content is accepted. Poll `gbrain write-request <request_id>`; do not capture it again.
+- `source_binding_required` or `insufficient_scope` on an MCP write: this connection cannot write that source. Tell the user which source and scope are missing; the brain host's operator grants them.
 
 ## Anti-Patterns
 

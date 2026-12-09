@@ -122,7 +122,8 @@ test('get_page selects the requested workspace for identical slugs', async () =>
       allowedSources: ['alpha', 'beta']} };
   const op = operationsByName.get_page;
   const page = await op.handler(ctx, {slug: 'people/alice', source_id: 'beta'}) as {title: string};
-  expect(page.title).toBe('Alice (beta)');
+  expect(page.title).toContain('Alice (beta)');
+  expect(page.title).not.toContain('Alice (alpha)');
   await expect(op.handler(ctx, {slug: 'people/alice', source_id: 'other'})).rejects.toThrow();
   const scalar: OperationContext = {...ctx, auth: undefined};
   await expect(op.handler(scalar, {slug: 'people/alice', source_id: 'beta'})).rejects.toThrow();

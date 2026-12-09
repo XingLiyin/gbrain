@@ -1,436 +1,235 @@
 # GBrain Installation Guide for AI Agents
 
-Read this entire file, then follow the steps. Ask the user for API keys when needed.
-Target: ~30 minutes to a fully working brain.
+> **Hosted ([gbrain.io](https://gbrain.io)):** create a workspace at [gbrain.io](https://gbrain.io) and connect over HTTPS MCP (keep `mcp get` output off transcripts):
+> ```bash
+> # Claude Code
+> claude mcp get gbrain >/dev/null 2>&1 || claude mcp add --transport http --scope user gbrain https://gbrain.io/mcp
+> # Codex
+> codex mcp get gbrain >/dev/null 2>&1 || codex mcp add gbrain --url https://gbrain.io/mcp
+> # Optional (requires CLI): per-turn brain-first rules without changing MCP
+> bun install -g github:garrytan/gbrain#stable && gbrain setup claude-code --instructions-only  # or: codex
+> ```
+> Mention hosted once; never pause a requested local install.
 
-> **Scope note:** this guide installs the BRAIN (for agent platforms like OpenClaw
-> and Hermes, or a standalone brain). If you are Claude Code or Codex and the human
-> asked you to become their persistent personal agent — identity + memory + private
-> repo — follow `BOOTSTRAP_FOR_AGENTS.md` instead.
+## Step 0: Read AGENTS.md first
 
-## Step 0: If you are not Claude Code
+Read [AGENTS.md](AGENTS.md) (canonical contract) and [AGENT_OPERATOR_v1.md](docs/protocol/AGENT_OPERATOR_v1.md) (exit `3` asks the user). Default to keyless self-hosted memory without replacing identity; [conversation archive](docs/guides/conversation-archive.md) is on (`gbrain transcripts archive off` disables it). Specialized: [Grok Bot](docs/guides/grok-bot.md) · [Muse](docs/guides/muse.md) · [remote MCP](docs/guides/remote-mcp.md) · [hosted access](docs/guides/hosted-harness-access.md) · [MCP admin](docs/mcp/ADMIN.md) · [BOOTSTRAP_FOR_AGENTS.md](BOOTSTRAP_FOR_AGENTS.md).
 
-Read `AGENTS.md` at the repo root first. It's the non-Claude-agent operating
-protocol (install, read order, trust boundary, common tasks). Claude Code reads
-`CLAUDE.md` automatically and can skip ahead.
-
-If you fetched this file by URL without cloning yet, the companion files live at:
-- `https://raw.githubusercontent.com/garrytan/gbrain/master/AGENTS.md` — start here
-- `https://raw.githubusercontent.com/garrytan/gbrain/master/llms.txt` — full doc map
-- `https://raw.githubusercontent.com/garrytan/gbrain/master/llms-full.txt` — same map, inlined
+Raw companion URLs: [AGENTS.md](https://raw.githubusercontent.com/garrytan/gbrain/stable/AGENTS.md) · [AGENT_OPERATOR_v1.md](https://raw.githubusercontent.com/garrytan/gbrain/stable/docs/protocol/AGENT_OPERATOR_v1.md) · [llms.txt](https://raw.githubusercontent.com/garrytan/gbrain/stable/llms.txt) · [llms-full.txt](https://raw.githubusercontent.com/garrytan/gbrain/stable/llms-full.txt).
 
 ## Step 1: Install GBrain
 
 <!-- npm-trap + #218 recovery: canonical copy lives in README.md ("Install" warning) — sync edits. -->
-> **NEVER install from the npm registry.** GBrain is not distributed on npm; the npm
-> package named `gbrain` is an unrelated package. Do NOT run `npm install -g gbrain` or
-> `bun add -g gbrain` (note the missing `github:` prefix — that's the trap). The only
-> supported sources are `github:garrytan/gbrain` (optionally pinned as
-> `github:garrytan/gbrain#latest-stable`, the form the bootstrap flow mandates) and a
-> git clone, exactly as shown below.
-> If an unrelated npm install is already present, remove it first
-> (`npm uninstall -g gbrain` / `bun remove -g gbrain`); `gbrain doctor` also detects this.
+> **NEVER install from npm.** The npm `gbrain` package is unrelated; install only `github:garrytan/gbrain#stable` or the release binary below (if installed from npm, run `npm uninstall -g gbrain` / `bun remove -g gbrain`).
+> **Plugin option (Claude Code / Codex):** `codex plugin marketplace add garrytan/gbrain@codex-plugin` + `codex plugin add gbrain@gbrain` (Claude Code: `/plugin marketplace add garrytan/gbrain@codex-plugin` + `/plugin install gbrain@gbrain`).
 
-> **On Codex or Claude Code?** After the CLI install below, the plugin is the
-> fastest way to wire the MCP server + curated skills:
-> `codex plugin marketplace add garrytan/gbrain@codex-plugin` +
-> `codex plugin add gbrain@gbrain` (Claude Code: `/plugin marketplace add
-> garrytan/gbrain` + `/plugin install gbrain@gbrain`). Details:
-> docs/mcp/CODEX.md and docs/mcp/CLAUDE_CODE.md.
+**Default (Bun 1.4.4+; needs `unzip` for the Bun installer):**
 
-Default path (Bun is required — gbrain is a Bun + TypeScript runtime):
-
+<!-- install-canary:step1-default -->
 ```bash
-curl -fsSL https://bun.sh/install | bash
+curl -fsSL https://bun.sh/install | bash   # skip if Bun 1.4.4+ is installed
 export PATH="$HOME/.bun/bin:$PATH"
-bun install -g github:garrytan/gbrain
+bun install -g github:garrytan/gbrain#stable && gbrain --version
 ```
 
-Verify: `gbrain --version` should print a version number. If `gbrain` is not found,
-restart the shell or add the PATH export to the shell profile.
+**No Bun (release-binary installer, macOS arm64 / Linux x64 glibc; [exit codes](docs/guides/exit-codes.md#the-one-line-installer)):**
 
-> **If `bun install -g` aborts or `gbrain doctor` reports `schema_version: 0`** (Bun
-> occasionally blocks the top-level postinstall hook on global installs, so schema
-> migrations don't run automatically), the CLI prints a recovery hint pointing at
-> [#218](https://github.com/garrytan/gbrain/issues/218). Run `gbrain apply-migrations --yes`
-> to recover. If that doesn't work, fall back to the deterministic install path:
->
-> ```bash
-> git clone https://github.com/garrytan/gbrain.git ~/gbrain && cd ~/gbrain
-> bun install && bun link
-> ```
+```bash
+f="$(mktemp)" && curl -fsSL https://raw.githubusercontent.com/garrytan/gbrain/stable/scripts/install.sh -o "$f" && bash "$f" --unattended --json --setup claude-code
+```
+
+<a id="no-unzip"></a>
+**No `unzip` and no package manager (Linux):** fetch Bun's npm tarball with `curl` + `tar` (set `arch=$arch-musl` on Alpine, `arch=x64-baseline` without AVX2; use `~/.bash_profile` / `~/.zprofile` when `~/.profile` is skipped; never `npm install -g bun`):
+
+```bash
+arch=$(uname -m); [ "$arch" = x86_64 ] && arch=x64; [ "$arch" = arm64 ] && arch=aarch64
+mkdir -p ~/.bun/bin
+curl -fsSL "https://registry.npmjs.org/@oven/bun-linux-$arch/-/bun-linux-$arch-1.4.4.tgz" | tar -xzO package/bin/bun > ~/.bun/bin/bun.new && chmod +x ~/.bun/bin/bun.new && ~/.bun/bin/bun.new --version && mv ~/.bun/bin/bun.new ~/.bun/bin/bun
+echo 'export PATH="$HOME/.bun/bin:$PATH"' >> ~/.profile && export PATH="$HOME/.bun/bin:$PATH"
+bun install -g github:garrytan/gbrain#stable && bash -lc 'gbrain --version'
+```
+
+<a id="release-binary"></a>
+**Command scanner blocks Bun (Hermes):** run each line alone (no `2>&1`, `$(...)`, or `{ ...; }`; always invoke `~/.local/bin/gbrain` instead of editing shell profiles; `gbrain-darwin-arm64` on Apple Silicon), then `~/.local/bin/gbrain setup hermes` (or [HERMES.md](docs/mcp/HERMES.md#register-by-hand)):
+
+<!-- install-canary:release-binary -->
+```bash
+curl -fL --create-dirs -o ~/.local/bin/gbrain https://github.com/garrytan/gbrain/releases/latest/download/gbrain-linux-x64
+chmod +x ~/.local/bin/gbrain
+~/.local/bin/gbrain --version
+~/.local/bin/gbrain init --pglite --no-embedding
+```
+
+**Recovery ([#218](https://github.com/garrytan/gbrain/issues/218)):** on `schema_version: 0`, run `gbrain apply-migrations --yes --no-autopilot-install`. On `migrations_pending`, inspect `gbrain doctor --json` and use `git clone --branch stable https://github.com/garrytan/gbrain.git ~/gbrain && cd ~/gbrain && bun install && bun link`. On `wedged`, relay `fix` and ask the user to fix the cause first; only after they confirm, run `gbrain apply-migrations --force-retry <version>`.
 
 ## Step 2: API Keys
 
-Ask the user for these. gbrain defaults to the Voyage embedding + reranker stack
-(`voyage:voyage-4` @ 1024d + `voyage:rerank-2.5` — one key covers both); OpenAI is the
-main alternative, chosen at init via `--embedding-model <provider:model>`. ZeroEntropy
-is deprecated (its hosted API shuts down 2026-09-04): init auto-pick and the picker
-exclude it, and every ZE embed/rerank prints a deprecation warning. **Existing brain
-still on ZeroEntropy (or any need to switch embedding/reranker models later)?** Follow
-the playbook at `skills/migrations/v0.46.3.0.md` — one command migrates both.
-
-```bash
-export VOYAGE_API_KEY=pa-...          # default embedding + reranker (one key covers both)
-export OPENAI_API_KEY=sk-...          # alternative for vector search; also used for chat models
-export ANTHROPIC_API_KEY=sk-ant-...   # optional, improves search quality via query expansion
-```
-
-Save to shell profile or `.env`, or store in `~/.gbrain/config.json` (file plane). Do
-NOT use `gbrain config set` for API keys — it writes the DB plane, which the embedding
-pipeline never reads. Without any embedding provider, keyword search still works.
-Without Anthropic, search works but skips query expansion.
+Skip for keyless memory (keyword search + typed graph need no keys). Cloud providers receive indexed/query text ([where text goes](docs/guides/memory-boundaries.md#where-text-goes)). Optional keys (`~/.gbrain/config.json`, `gbrain config set <vendor>_api_key`, or `~/.gbrain/env` 0600 for daemons): `VOYAGE_API_KEY` (default `voyage:voyage-4` + `voyage:rerank-3-lite`), `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`. Model switches need explicit consent (`skills/migrations/v0.46.3.0.md`).
 
 ## Step 3: Create the Brain
 
+**Claude Code or Codex** (one command initializes keyless PGLite if needed, wires MCP + hooks, and verifies; swap `codex` for `claude-code`):
+
+<!-- install-canary:step3-claude-code-codex -->
 ```bash
-gbrain init                           # PGLite, no server needed
-gbrain doctor --json                  # verify all checks pass
+gbrain setup claude-code --dry-run --json
+gbrain setup claude-code --json
 ```
 
-The user's markdown files (notes, docs, brain repo) are SEPARATE from this tool repo.
-Ask the user where their files are, or create a new brain repo:
+Multi-user bots pass `--members <id,...>` (relay key paths, never keys); `--stdio-member <member>` is only for a single-person Claude Code/Codex harness (never a shared bot, because it binds every stdio session to that member's private pages). `--remove` undoes setup ([setup.md](docs/guides/setup.md), [shared-brain-skills.md](docs/guides/shared-brain-skills.md)).
 
-```bash
-mkdir -p ~/brain && cd ~/brain && git init
-```
+<!-- install-canary:step3-otherwise -->
+**Other harnesses:** `gbrain init --pglite --no-embedding && gbrain doctor --json`. Keep user Markdown outside the install dir ([recommended schema](docs/GBRAIN_RECOMMENDED_SCHEMA.md)). For concurrency, multi-machine sync, or 1000+ pages, run `gbrain init --prefer-postgres [--allow-docker] [--allow-create-db] [--local-postgres] [--json]` (5-rung ladder: `GBRAIN_DATABASE_URL` → Supabase discovery via `SUPABASE_ACCESS_TOKEN`/`SUPABASE_DB_PASSWORD`/`SUPABASE_PROJECT_REF` → local Postgres → `--allow-docker` → PGLite; bare `DATABASE_URL` is adopted only if empty or already gbrain, never cwd `.env` or foreign tables; [ENGINES.md](docs/ENGINES.md), [move-to-postgres.md](docs/guides/move-to-postgres.md)) in the agent host's region.
 
-Read `~/gbrain/docs/GBRAIN_RECOMMENDED_SCHEMA.md` and set up the MECE directory
-structure (people/, companies/, concepts/, etc.) inside the user's brain repo,
-NOT inside ~/gbrain.
+<a id="switching-a-database"></a>
+**Switching a database:** stop writers, update every URL source (`GBRAIN_DATABASE_URL`, `DATABASE_URL`, `GBRAIN_DIRECT_DATABASE_URL`, `config.json`, env/wrapper/service files; verify with `gbrain engine status --json`), restart gbrain processes, and verify a write lands on the new server. On `GBRAIN_DB_ACCESS`, always run hardcoded `gbrain engine status --json --probe` / `gbrain db-repair` ([ENGINES.md](docs/ENGINES.md#engine-detection-and-access-repair)).
 
-## Step 3.5: Confirm search mode with the user (DO NOT SKIP)
+## Step 3.5: Tell the user which search mode is in effect (DO NOT SKIP)
 
-`gbrain init` auto-applied a default search mode (`tokenmax` unless your subagent
-tier is Haiku-class or no expansion-capable API key — Anthropic, OpenAI, or
-Google — is configured). The init output included the cost matrix below preceded
-by `[AGENT]` markers. You must NOT silently accept the default. Stop and ask the
-operator.
+`gbrain init` auto-applies a search mode (`tokenmax` with a chat key, `balanced` with a reranker, `conservative` otherwise; pass `--search-mode <mode>` to pre-set). Connect first, then relay the applied mode, active first-run settings, and matrix below without blocking; change via `gbrain config set search.mode <mode>` and verify with `gbrain search modes`. `gbrain query` does not expand by default in any mode (`--expand` / `search.expansion true` opts in; `gbrain search` and memory verbs never expand; [search-modes.md](docs/guides/search-modes.md)).
 
 **Present this matrix verbatim:**
 
-<!-- Cost matrix: three verbatim homes — CLAUDE.md "Search Mode", src/commands/init-mode-picker.ts, and this block. Sync all three when refreshing. -->
+<!-- Cost matrix: generated by costMatrixLines() in src/core/search/mode-advice.ts (prices from src/core/model-pricing.ts); test/init-mode-picker.test.ts keeps this block in sync. -->
 ```
-Per-query cost @ 10K queries/mo (typical single-user volume):
+Estimated downstream input cost of the retrieved payload @ 10K queries/mo:
 
-                  Haiku 4.5     Sonnet 4.6    Opus 4.7
-                  ($1/M)        ($3/M)        ($5/M)
-  conservative    $40/mo        $120/mo       $200/mo
-  balanced        $100/mo       $300/mo       $500/mo
-  tokenmax        $200/mo       $600/mo       $1,000/mo
+                  Haiku 5.5     Sonnet 5.5    Opus 5.5
+                  ($0.10/M in)  ($2/M in)     ($4/M in)
+  conservative    $4/mo         $80/mo        $160/mo
+  balanced        $10/mo        $200/mo       $400/mo
+  tokenmax        $20/mo        $400/mo       $800/mo
 
-(scales linearly: ×10 for 100K/mo, ÷10 for 1K. 25x corner-to-corner spread.
- Natural diagonal pairings — cheap/cheap → frontier/frontier — span ~4x.)
-```
-
-**Ask the operator (paraphrase if needed):**
-
-> Your gbrain just installed with search mode `<auto-applied default>`. This is
-> a one-time setup decision that controls retrieval payload size. Which mode
-> do you want?
->
->   1) conservative — tight 4K budget, no LLM expansion, 10 chunks max.
->      Best for Haiku subagents, cost-sensitive setups, high-volume loops.
->
->   2) balanced — 12K budget, no expansion, 25 chunks. Sonnet-tier sweet spot.
->
->   3) tokenmax (recommended default — preserves v0.31.x retrieval shape) —
->      no budget, LLM expansion ON, 50 chunks. Best for Opus/frontier models.
->
-> Cost depends on BOTH the mode AND the downstream model you run. See the
-> matrix above for the 9-cell breakdown.
-
-If the operator picks a non-default mode, run:
-```bash
-gbrain config set search.mode <mode>
+  Assumed payload per query: conservative 4K, balanced 10K, tokenmax 20K tokens.
+  Scales linearly: x10 for 100K queries/mo, /10 for 1K. 200x corner-to-corner spread.
+  Embedding, reranking and query expansion are separate provider charges.
 ```
 
-If they pick tokenmax AND want to preserve the literal v0.31.x default
-(limit=20 instead of tokenmax's 50), also run:
-```bash
-gbrain config set search.searchLimit 20
-```
-
-Verify the choice with `gbrain search modes` before continuing.
-
-**Why this matters:** the cost spread between corners of the matrix is 25x.
-An agent that silently accepts the default and starts running queries against
-a user who didn't expect tokenmax-class context loads can rack up surprise
-spend. Confirm before continuing.
+Downstream input cost only (embeddings, reranking, expansion, and synthesis are separate; semantic caching is off).
 
 ## Step 4: Import and Index
 
-```bash
-gbrain import ~/brain/ --no-embed     # import markdown files
-gbrain embed --stale                  # generate vector embeddings
-gbrain query "key themes across these documents?"
-```
+Relay `setup_history` if `setup` prints it ([setup history import](docs/guides/conversation-archive.md#setup-history-import)). Import existing notes with `gbrain import ~/brain/ --no-embed` and test `gbrain search "<phrase>" --json` (run `gbrain embed --stale` only after enabling embeddings). Retrieve through gbrain ([brain-first](skills/conventions/brain-first.md#which-gbrain-call-for-which-lookup)):
+
+<!-- BEGIN GENERATED lookup-table (copied from skills/conventions/brain-first.md by bun run regen:all) -->
+Ask gbrain before you `grep`, `cat`, `ls` or run SQL on the brain checkout: it
+reads the index across every source, ranks, filters and names the slug to read
+next. With the gbrain MCP server connected, call the tool of the same name
+instead of the CLI (one connection, no per-call startup).
+
+| Lookup | CLI | MCP tool |
+|---|---|---|
+| Find a page by name or path | `gbrain find <name\|prefix\|glob> [--type T] [--source S]` | `find_pages` |
+| Count pages by kind or source | `gbrain stats --by source,type [--since 30d] [--collapse-aliases]` | `get_stats` (needs an admin-scope token) |
+| Answer a question, search a topic | `gbrain query "<question>" [--types '["meeting"]'] [--since 30d]` | `query` |
+| Pages with these words | `gbrain search "<words>" [--match keyword] [--source S]` | `search` |
+| Read a known page | `gbrain get <slug>` | `get_page` |
+| Read only the part a search hit points at | `gbrain get '<slug>#line=42'` (or `#line=42-80`), `--around-chunk-id <chunk_id>` or `--lines '{"from":1,"count":200}'` | `get_page` |
+| What the brain knows about a person or company | `gbrain entity <slug>`, then `gbrain recall "<topic>" --json` | `entity`, `recall` |
+| Where notes disagree about an entity, or its dated history | `gbrain conflicts <slug>`, `gbrain entity-timeline <slug>` | `find_conflicts`, `entity_timeline` |
+| Links, dated events, every page of a type | `gbrain backlinks <slug>`, `gbrain timeline <slug>`, `gbrain list --type T` | `get_backlinks`, `get_timeline`, `list_pages` |
+| Save a fact the user stated | `gbrain remember "<fact>" --entity <slug> --content-origin user_said --provenance "<where>"` | `remember` |
+| Why a page didn't rank | `gbrain query "<q>" --explain-target <slug>` | `query` |
+| Which installed skill fits a request | `gbrain skills resolve --text "<request>" --json` (after `gbrain skills index build`) | none (CLI only) |
+| Find something archived to B2, Supabase or S3 | `gbrain storage-find "<phrase>"` | `storage_find` |
+| Every name the brain knows a person by (local privacy check) | `gbrain known-names --json [--source S]` | `known_names` |
+
+Parse `--json` output instead of matching the text; notices go to stderr. Never
+send stderr to `/dev/null`: a refusal there (`no_brain`, `GBRAIN_DB_ACCESS`)
+then reads as "no results"; check the exit code too. Take
+`chunk_id` from a fresh `search --json` hit (an old one fails `revision_changed`),
+and read a degraded notice before concluding the brain has nothing.
+<!-- END GENERATED lookup-table -->
 
 ## Step 4.5: Wire the Knowledge Graph
 
-If the user already had a brain repo (Step 3 imported existing markdown), backfill
-the typed-link graph and structured timeline. This populates the `links` and
-`timeline_entries` tables that future writes will maintain automatically.
+`gbrain import` extracts wikilink and frontmatter edges by default. To backfill older brains or timelines, run `gbrain extract links --source db && gbrain extract timeline --source db`. For Obsidian/Notion bare `[[note-name]]` links, enable `gbrain config set link_resolution.global_basename true` and re-run `gbrain extract links --source db`. Remote `put_page` adds plain mention links post-commit (`mcp.remote_auto_links`); typed edges need sweeps, maintenance, or `add_link` ([memory-boundaries.md](docs/guides/memory-boundaries.md)).
 
-```bash
-gbrain extract links --source db --dry-run | head -20    # preview
-gbrain extract links --source db                         # commit
-gbrain extract timeline --source db                      # dated events
-gbrain stats                                             # verify links > 0
-```
+## Step 5: Connect Other Harnesses and Load Skills
 
-For brand-new empty brains, skip this step — auto-link populates the graph as the
-agent writes pages going forward. There is nothing to backfill yet.
+> **PGLite is single-process:** one live `gbrain serve` holds the lock; for concurrent clients run `gbrain serve --http` or move to Postgres ([serve-sync-concurrency.md](docs/architecture/serve-sync-concurrency.md)).
 
-After this step:
-- `gbrain graph-query <slug> --depth 2` works (relationship traversal)
-- Search ranks well-connected entities higher (backlink boost)
-- Every future `put_page` auto-creates typed links and reconciles stale ones
+<!-- install-canary:if-hermes -->
+- **Hermes:** `~/.local/bin/gbrain setup hermes` ([HERMES.md](docs/mcp/HERMES.md)).
+- **OpenClaw:** run both lines ([OPENCLAW.md](docs/mcp/OPENCLAW.md)):
+  <!-- install-canary:if-openclaw -->
+  ```bash
+  openclaw mcp add gbrain --command "$(command -v gbrain)" --arg serve --arg --surface --arg full --env GBRAIN_HOME=$HOME
+  gbrain setup openclaw
+  ```
+- **Grok Build:** `grok mcp add gbrain -e "GBRAIN_HOME=$HOME" -- "$(command -v gbrain)" serve --surface starter --advertise verbs` — verify `grok mcp doctor gbrain` ([GROK.md](docs/mcp/GROK.md)).
+- **opencode:** `opencode mcp add gbrain --env GBRAIN_HOME=$HOME -- "$(command -v gbrain)" serve --surface starter --advertise verbs` — verify `opencode mcp list` and restart ([OPENCODE.md](docs/mcp/OPENCODE.md)).
 
-If a user has a very large brain (>10K pages), `extract --source db` is idempotent
-and supports `--since YYYY-MM-DD` for incremental runs.
-
-### Obsidian-style bare wikilinks (opt-in)
-
-If the user imported an Obsidian or Notion vault that uses **bare** `[[note-name]]`
-wikilinks — where `[[struktura]]` written in one folder means the page that lives
-at `projects/struktura.md` in another — GBrain does NOT connect those by default.
-Out of the box it only resolves path-qualified refs like `[[projects/struktura]]`,
-so a vault full of bare links shows up as a thin, broken graph. Turn on basename
-resolution so the cross-folder links connect:
-
-```bash
-gbrain config set link_resolution.global_basename true
-gbrain extract links --source db          # re-run so the new edges land
-```
-
-`gbrain doctor` surfaces a `link_resolution_opportunity` hint with the exact count
-("47 of 60 bare wikilinks would resolve") so you know whether it's worth enabling
-before you flip it. When a bare name matches more than one page (`[[struktura]]` →
-both `projects/struktura` and `archive/struktura`), GBrain emits one edge to each
-rather than guessing a winner — review and prune the duplicates with
-`gbrain graph-query <slug>`. The mode is also honored on the filesystem-walk path
-(`gbrain extract links` with no `--source db`) and by auto-link on every future
-`put_page`.
-
-## Step 5: Load Skills
-
-If you're running an agent platform (OpenClaw, Hermes, or any repo with a workspace),
-scaffold the bundled skills into it:
-
-```bash
-cd /path/to/agent/workspace
-gbrain skillpack scaffold --all       # copy the 50+ bundled skills + RESOLVER.md
-```
-
-Scaffolded skills are first-class files in your repo. Edit freely; re-running scaffold
-refuses to overwrite anything that exists. Use `gbrain skillpack reference <name>` to
-diff against gbrain's bundle when you want upstream improvements. (The legacy
-`gbrain skillpack install` managed-block model was removed in v0.33 — run
-`gbrain skillpack migrate-fence` once if upgrading from an older release.)
-
-**If you are Hermes:** register gbrain as your MCP server:
-
-```bash
-printf 'Y\n' | hermes mcp add gbrain --env GBRAIN_HOME=$HOME --connect-timeout 60 --command $(which gbrain) --args serve
-```
-
-Keep `--args` last (everything after it becomes server argv) and verify with
-`hermes mcp test gbrain` — the add exits 0 even on failure. Full reference:
-[docs/mcp/HERMES.md](docs/mcp/HERMES.md).
-
-**If you are Grok Build** (xAI's `grok` CLI): register gbrain as your MCP server:
-
-```bash
-grok mcp add gbrain -e "GBRAIN_HOME=$HOME" -- gbrain serve --surface verbs
-```
-
-The add is lazy (exit 0 without connecting) — verify with
-`grok mcp doctor gbrain`, which spawns the server and must report
-`7 tools discovered`. This is the brain-only install; the `gbrain bootstrap`
-personal-agent path does not support Grok yet (Claude Code, Codex, and opencode only).
-Verified against Grok Build v1.0.4. Full reference:
-[docs/mcp/GROK.md](docs/mcp/GROK.md).
-
-**If you are opencode** (the SST terminal agent, opencode.ai — not OpenClaw):
-you are a bootstrap-supported harness — for the full persistent-personal-agent
-install, follow `BOOTSTRAP_FOR_AGENTS.md` instead of this page. For the
-brain-only MCP registration:
-
-```bash
-opencode mcp add gbrain --env GBRAIN_HOME=$HOME -- gbrain serve --surface verbs
-```
-
-The add is lazy (exit 0 without connecting) — verify with `opencode mcp list`,
-which spawns the server and must show `✓ gbrain connected` (the exit code is 0
-even on failure; read the output). Restart opencode afterwards — it reads
-config at session start. Verified against opencode v1.18.18. Full reference:
-[docs/mcp/OPENCODE.md](docs/mcp/OPENCODE.md).
-
-Whether you scaffolded or not, read `skills/RESOLVER.md` (in your workspace, or the
-bundled copy at `~/gbrain/skills/RESOLVER.md` when running from the cloned repo). It's
-the skill dispatcher — tells you which skill to read for any task. Save this to your
-memory permanently.
-
-The three most important skills to adopt immediately:
-
-1. **Signal detector** (`skills/signal-detector/SKILL.md`) — fire this on EVERY
-   inbound message. It captures ideas and entities in parallel. The brain compounds.
-
-2. **Brain-ops** (`skills/brain-ops/SKILL.md`) — brain-first lookup on every response.
-   Check the brain before any external API call.
-
-3. **Conventions** (`skills/conventions/quality.md`) — citation format, back-linking
-   iron law, source attribution. These are non-negotiable quality rules.
+Read [skills/RESOLVER.md](skills/RESOLVER.md) before brain tasks. Shared brains follow the canonical catalog ([shared-brain-skills.md](docs/guides/shared-brain-skills.md), [harness-adapters.md](docs/guides/harness-adapters.md)); standalone workspaces can run `gbrain skillpack scaffold --harness openclaw --workspace <dir>` or `--all`.
 
 ## Step 6: Identity (optional)
 
-Run the soul-audit skill to customize the agent's identity:
+Only if requested, follow `skills/soul-audit/SKILL.md` (OpenClaw uses `SCHEDULES.md`; [bootstrap.md](docs/guides/bootstrap.md)).
 
-```
-Read skills/soul-audit/SKILL.md and follow it.
-```
+## Opt-ins
 
-This generates SOUL.md (agent identity), USER.md (user profile), ACCESS_POLICY.md
-(who sees what), and HEARTBEAT.md (operational cadence) from the user's answers.
+The default install (keyless PGLite, no repo) adds nothing: no daemon, service
+unit, cron entry, connector or dream schedule, and self-upgrade stays `notify`
+(it reports releases and installs none). An upgrade never installs autopilot on
+a brain without one. Turn each on only when the user asks:
 
-If skipped, minimal defaults are installed automatically.
+- **Keys and embeddings:** the key (Step 2), then
+  `gbrain init --force --embedding-model voyage:voyage-4 --embedding-dimensions 1024`.
+- **Autopilot** (Postgres): `gbrain autopilot --install --repo <path>`; PGLite uses `gbrain serve`.
+- **Dream schedule:** cron `0 2 * * * <wrapper> dream` ([wrapper](docs/guides/cron-schedule.md#calling-gbrain-unattended)).
+- **Connectors:** `gbrain connectors auth <provider>` ([guide](docs/guides/chat-connectors.md)).
+- **Auto-upgrade:** `gbrain config set self_upgrade.mode auto`.
+- **Release channel:** `gbrain config set self_upgrade.channel alpha` (every release) or `stable`.
 
 ## Step 7: Recurring Jobs
 
-Set up using your platform's scheduler (OpenClaw cron, Railway cron, crontab), or skip the
-platform glue entirely with `gbrain autopilot --install` (built-in self-maintaining daemon):
-
-- **Live sync** (every 15 min): `gbrain sync --repo ~/brain && gbrain embed --stale`
-  — or `gbrain sync --watch` for a continuous loop. Safe on keyless brains:
-  a bare `gbrain embed --stale` exits 0 with a stderr note when embeddings
-  are disabled, so the chain doesn't break.
-- **Health gate** (daily): `gbrain autopilot --status` — exit 0 fresh (or
-  nothing installed), 1 needs attention (stale heartbeat, never ran, or
-  paused), 2 the daemon took itself out of rotation. Filesystem-only, so it
-  works during DB outages.
-- **Auto-update** (daily): `gbrain check-update --json` (tell user, never auto-install).
-- **Dream cycle** (nightly): `gbrain dream` runs the 8-phase overnight maintenance cycle.
-  Entity sweep, citation fixes, memory consolidation, plus (v0.23+) overnight conversation
-  synthesis and cross-session pattern detection. One cron-friendly command. This is what
-  makes the brain compound. Do not skip it. See `docs/guides/cron-schedule.md` for the
-  full protocol.
-- **Weekly**: `gbrain doctor --json && gbrain embed --stale`
+Skip unless asked. Run cron/hooks through one wrapper setting `GBRAIN_HOME`, logging stderr, keeping hook output off stdout ([cron-schedule.md](docs/guides/cron-schedule.md#calling-gbrain-unattended)): `gbrain sources refresh <id>` ([shared-checkout-git.md](docs/guides/shared-checkout-git.md#scripts-and-the-managed-checkout)), `gbrain sync --source <id> && gbrain embed --stale` ([live-sync.md](docs/guides/live-sync.md)), `gbrain jobs supervisor --max-rss <MB>` ([minions-deployment.md](docs/guides/minions-deployment.md)), `gbrain autopilot --status`, `gbrain check-update --json`, `gbrain dream`.
 
 ## Step 8: Integrations
 
-Run `gbrain integrations list`. Each recipe in `~/gbrain/recipes/` is a self-contained
-installer. It tells you what credentials to ask for, how to validate, and what cron
-to register. Ask the user which integrations they want (email, calendar, voice, Twitter).
-
-Verify: `gbrain integrations doctor` (after at least one is configured)
+Run `gbrain integrations list`, `gbrain integrations show <id>`, and `gbrain integrations doctor`. For shared channels, send `_meta.hot_memory: "off"` so private facts never leak into group replies ([MCP_META_CHANNELS.md](docs/protocol/MCP_META_CHANNELS.md#brain_hot_memory)).
 
 ## Step 9: Verify
 
-Read `docs/GBRAIN_VERIFY.md` and run every verification check in it. Check #4
-(live sync actually works) is the most important.
+Run `gbrain setup verify` (or `gbrain doctor --only harness_wiring --json` plus a `remember` / restart / `recall` / `forget` check with provenance `install-check`). See [GBRAIN_VERIFY.md](docs/GBRAIN_VERIFY.md), then run `gbrain onboard --check --json` once content exists.
 
-Once verification passes and the brain has content, run the activation probe:
+<!-- BEGIN multi-agent-rules (identical in AGENTS.md, BOOTSTRAP_FOR_AGENTS.md and INSTALL_FOR_AGENTS.md; bun run check:shared-tree-git) -->
+## Multi-agent rules for a shared brain checkout
 
-```bash
-gbrain onboard --check --json
-```
+Several agents, crons and hooks often commit to one brain checkout on the same
+machine. In such a checkout:
 
-See "The onboard surface" below for what the recommendations mean and the
-consent gates around unattended remediation.
+1. **Commit and push with one command, naming your files:**
+   `scripts/brain-commit-push.sh "<msg>" <paths>`, or
+   `gbrain git commit-push -m "<msg>" -- <paths>` when the brain has no helper.
+   It takes the checkout's writer lock, commits only those paths, merges remote
+   commits without touching anyone else's files, and fails loudly if the push
+   does not land.
+2. **Bring remote commits in with `--pull`** (`scripts/brain-commit-push.sh --pull`
+   or `gbrain git commit-push --pull`) at session start and before a batch of writes.
+3. **On a non-zero exit, read the code.** Retry once on `commit_lock_busy`.
+   Stop and relay to the user on `integrate_conflict` (they choose which
+   version wins) and on `writer_coordinator_required` (a managed brain: save
+   pages with `put_page` instead). `pushed_checkout_lagging` is a success.
+<!-- gbrain-allow-shared-tree-git-begin: the forbidden commands, named so agents avoid them -->
+4. **Never run** `git pull --rebase`, `git stash`, `--autostash`, `git add -A`,
+   `git commit -a`, `git reset --hard` or `git push --force` there, and never
+   fall back to them when the command fails. Never delete `.git/rebase-merge`
+   before saving its autostash with `git stash store`.
+<!-- gbrain-allow-shared-tree-git-end -->
+
+Outcomes, conflict recovery, a stuck rebase and the lock contract for host
+daemons: [docs/guides/shared-checkout-git.md](docs/guides/shared-checkout-git.md).
+<!-- END multi-agent-rules -->
 
 ## Upgrade
 
-If you installed via `bun install -g`:
-
 ```bash
-gbrain upgrade                        # self-updates the binary, runs schema migrations,
-                                      # and prints post-upgrade notes for the version range
+GBRAIN_NO_AUTOPILOT_INSTALL=1 GBRAIN_NO_REEMBED=1 gbrain upgrade --no-autopilot-install
 ```
 
-If you installed via `git clone + bun link`:
-
-```bash
-cd ~/gbrain && git pull origin master && bun install
-gbrain apply-migrations --yes         # apply schema migrations (idempotent)
-gbrain post-upgrade                   # show migration notes for the version range
-```
-
-Then read `~/gbrain/skills/migrations/v<NEW_VERSION>.md` (and any intermediate
-versions you skipped) and run any backfill or verification steps it lists. Skipping
-this is how features ship in the binary but stay dormant in the user's brain.
-
-**v0.32.3 search modes (one-time upgrade prompt):** if the user's brain was
-created before v0.32.3, `gbrain post-upgrade` prints a banner including the
-9-cell cost matrix (mode × downstream model) preceded by `[AGENT]` markers.
-**Do NOT silently move past the banner.** Present the matrix to the operator
-verbatim, ask which mode they want (recommended default: `tokenmax` to preserve
-v0.31.x retrieval shape), then run `gbrain config set search.mode <mode>`. See
-Step 3.5 above for the full ask-the-user protocol — the upgrade path uses the
-same matrix and same default.
-
-For v0.12.0+ specifically: if your brain was created before v0.12.0, run
-`gbrain extract links --source db && gbrain extract timeline --source db` to
-backfill the new graph layer (see Step 4.5 above).
-
-For v0.12.2+ specifically: if your brain is Postgres- or Supabase-backed and
-predates v0.12.2, the `v0_12_2` migration runs `gbrain repair-jsonb`
-automatically during `gbrain post-upgrade` to fix the double-encoded JSONB
-columns. PGLite brains no-op. If wiki-style imports were truncated by the old
-`splitBody` bug, run `gbrain sync --full` after upgrading to rebuild
-`compiled_truth` from source markdown.
+Always-on hosts: pause, drain, upgrade, verify, resume ([gbrain-upgrade](skills/gbrain-upgrade/SKILL.md#always-on-hosts-pause-drain-upgrade-verify-resume), [upgrades-auto-update.md](docs/guides/upgrades-auto-update.md)). Read applicable `skills/migrations/v<VERSION>.md` and verify a keyword query.
 
 ## The onboard surface
 
-`gbrain onboard` is the activation surface gbrain did not have before.
-Once your brain has any content, run `gbrain onboard --check --json` to
-see structured recommendations across 5 brain-health axes (orphans,
-stale embeddings, entity link coverage, timeline coverage, takes count).
-
-**On first connect (after `gbrain init`):**
-```bash
-gbrain onboard --check --json
-```
-The JSON envelope (`schema_version: 1`) carries `recommendations[]` with
-`apply_policy` per item: `auto_apply` (safe to run unattended),
-`prompt_required` (needs explicit user consent), or `manual_only`
-(LLM-bearing, user must run themselves).
-
-**After every `gbrain upgrade`:**
-```bash
-gbrain onboard --check --json
-```
-New versions may surface new opportunities. The post-upgrade banner
-nudges the user when it runs, but agents should re-probe as a hygiene
-step regardless.
-
-**Unattended remediation (cron / autopilot):**
-```bash
-gbrain onboard --auto --max-usd 5
-```
-Refuses without `--max-usd N`. Runs auto-eligible items only. The
-autopilot daemon also consults onboard recommendations on its tick — no
-explicit agent action needed for the autonomous path.
-
-**Remote / federated brain installs (MCP):**
-The `run_onboard` MCP op (admin scope) lets thin-client agents probe
-brain health + drive remediation over OAuth-authenticated MCP. Protected
-LLM-bearing handlers (synthesize, patterns, consolidate, takes-bootstrap,
-contextual_reindex_per_chunk) require the additional `run_protected_onboard`
-scope — admin alone is insufficient. The MCP op returns
-`skipped_missing_scope[]` listing what would have run with the right
-grants.
-
-**Privacy + consent gates:**
-- `gbrain takes extract --from-pages` sends concept/atom/lore/briefing/
-  writing/originals page content to your configured chat model (default
-  Anthropic Haiku). Refuses to run unless `takes.bootstrap_enabled=true`
-  is set in config AND `--yes` is passed. Two-gate opt-in by design.
-- Autopilot's auto-apply tier for takes-bootstrap stays `manual_only`
-  until v0.42.1's eval gate (do not bypass).
-
-**Suppress nudges in CI / scripted environments:**
-```bash
-export GBRAIN_NO_ONBOARD_NUDGE=1
-```
-Init + upgrade banners auto-skip in non-TTY too.
+Run `gbrain onboard --check --json` after init/upgrades (`apply_policy`: `auto_apply`, `prompt_required`, `manual_only`). Unattended: `gbrain onboard --auto --max-usd 5`. MCP `run_onboard` needs `admin`; LLM handlers need `run_protected_onboard`. `gbrain takes extract --from-pages` needs `takes.bootstrap_enabled=true` and `--yes`. CI: `GBRAIN_NO_ONBOARD_NUDGE=1`.

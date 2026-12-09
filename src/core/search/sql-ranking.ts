@@ -19,6 +19,11 @@
 
 import { quarantineFilterFragment } from '../quarantine.ts';
 import { unverifiedExtractionFragment } from '../extraction-review.ts';
+import { privatePagesFilterForCaller } from './private-visibility.ts';
+import { chunkVisibleFilter, requiresSafeChunks, safeChunksFilter, servedTextProjectionFilter } from './safe-chunks.ts';
+import { pageEligibleSql, rederiveHiddenSql } from '../eligibility/sql.ts';
+import { RETIRED_ATOMS_EXCLUDE_PREFIX } from './source-boost.ts';
+import type { TrustTier } from '../trust/tier.ts';
 
 /**
  * Escape `%`, `_`, and `\` so a string can be used as a LIKE prefix literal.
@@ -125,7 +130,9 @@ export function buildHardExcludeClause(slugColumn: string, prefixes: string[]): 
   if (!prefixes.length) return '';
   const likes = prefixes
     .filter(p => p.length > 0)
-    .map(p => `${slugColumn} LIKE ${buildLikePrefixLiteral(p)}`)
+    .map(p => p === RETIRED_ATOMS_EXCLUDE_PREFIX
+      ? `${slugColumn} LIKE ${buildLikePrefixLiteral(p)} OR ${slugColumn} LIKE 'atoms/%/${escapeLikePattern('_')}%'`
+      : `${slugColumn} LIKE ${buildLikePrefixLiteral(p)}`)
     .join(' OR ');
   if (!likes) return '';
   return `AND NOT (${likes})`;
@@ -169,11 +176,48 @@ export function buildHardExcludeClause(slugColumn: string, prefixes: string[]): 
  * @returns raw SQL fragment, e.g.
  *   `AND p.deleted_at IS NULL AND NOT s.archived AND NOT (COALESCE(p.frontmatter, '{}'::jsonb) ? 'quarantine')`
  */
-export function buildVisibilityClause(pageAlias: string, sourceAlias: string): string {
+export function buildVisibilityClause(
+  pageAlias: string,
+  sourceAlias: string,
+  opts?: {
+    /**
+     * #4352 — untrusted-caller predicate: hide pages whose frontmatter
+     * carries `visibility: private` (absent visibility defaults to 'world',
+     * or to 'private' on derived atoms and synthesized concepts).
+     * Set from SearchOpts.excludePrivate by both engines; callers resolve
+     * trust + the config gate via resolveExcludePrivatePages
+     * (search/private-visibility.ts). Off by default — trusted local reads
+     * are unchanged.
+     */
+    excludePrivate?: boolean;
+    requireSafeChunks?: boolean;
+    /** #5575: the read floor and proactive activation control (eligibility/sql.ts), applied before LIMIT. */
+    minTrust?: TrustTier;
+    suppressFlagged?: boolean;
+    /**
+     * Wave B: the chunk table alias when the statement reads `content_chunks`
+     * rows joined to the page; adds the live body generation predicate
+     * (`chunkVisibleFilter`) in place of the page-only projection filter.
+     */
+    chunkAlias?: string;
+  },
+): string {
   // Single source of truth for the quarantine SQL lives in quarantine.ts so
   // the marker key + filter can't drift from the search filter (#1699).
   const quarantine = quarantineFilterFragment(pageAlias);
-  return `AND ${pageAlias}.deleted_at IS NULL AND NOT ${sourceAlias}.archived AND ${quarantine}`;
+  // #4352 remediation: the predicate text lives ONCE in private-visibility.ts
+  // (shared with listPages + the relational-arm hydrate) so it cannot drift.
+  const privateClause = opts?.excludePrivate
+    ? ` AND ${privatePagesFilterForCaller(pageAlias)}`
+    : '';
+  const chunksClause = requiresSafeChunks(opts) ? ` AND ${safeChunksFilter(pageAlias)}` : '';
+  // C4: a pinned question's page holds only the question and owner notes; it is
+  // read through questions_* and never ranks in retrieval (questions/pages.ts).
+  const pinnedQuestion = ` AND NOT (COALESCE(${pageAlias}.frontmatter, '{}'::jsonb) ? 'pinned_question')`;
+  const trustClause = opts?.minTrust || opts?.suppressFlagged
+    ? ` AND ${pageEligibleSql(pageAlias, { floor: opts.minTrust, suppressFlagged: opts.suppressFlagged })}` : '';
+  const projection = opts?.chunkAlias ? chunkVisibleFilter(pageAlias, opts.chunkAlias) : servedTextProjectionFilter(pageAlias);
+  return `AND ${pageAlias}.deleted_at IS NULL AND ${rederiveHiddenSql('pages', pageAlias)} AND ${projection} AND NOT ${sourceAlias}.archived AND ${quarantine}${pinnedQuestion}${privateClause}${chunksClause}${trustClause}`;
 }
 
 // ============================================================
@@ -228,6 +272,66 @@ export function buildBestPerPagePoolCte(candidateCte: string): string {
 }
 
 // ============================================================
+// websearch_to_tsquery input bounds
+// ============================================================
+
+export const MAX_WEBSEARCH_QUERY_CHARS = 64_000;
+export const MAX_WEBSEARCH_QUERY_TERMS = 256;
+
+/** Longest run of dash negations `websearch_to_tsquery` parses: its operator stack holds 32 entries. */
+export const MAX_WEBSEARCH_DASH_RUN = 31;
+
+/**
+ * Collapse runs of more than MAX_WEBSEARCH_DASH_RUN dash negations to their
+ * parity. websearch_to_tsquery reads every `-` before a term as one more NOT
+ * (`x ---- y` is `'x' & !!!!'y'`), so a markdown rule or setext underline of
+ * 32+ dashes (`-----...` or `- - - ...`) overflows its operator stack and
+ * raises `tsquery stack too small`, failing the keyword and title arms for
+ * the whole query. An even run becomes a space and an odd run a single `-`:
+ * the tsquery a deeper stack would build. Shorter runs, and so every query
+ * that parses today, pass through unchanged.
+ */
+export function collapseWebsearchDashRuns(query: string): string {
+  return query.replace(/-(?:\s*-){31,}/g, run => ((run.match(/-/g)!.length % 2) === 1 ? ' -' : ' '));
+}
+
+/**
+ * Bound caller text before feeding it to `websearch_to_tsquery`.
+ *
+ * Postgres can hit `stack depth limit exceeded` when websearch parses very
+ * large, high-term-count strings. Keep ordinary exact-title/body searches
+ * untouched, but cap pasted grounding blobs before they reach SQL.
+ */
+export function boundWebsearchQuery(raw: string): string {
+  const query = collapseWebsearchDashRuns(raw);
+  if (query.length <= MAX_WEBSEARCH_QUERY_CHARS) {
+    let terms = 0;
+    for (const _ of query.matchAll(/[\p{L}\p{N}]+/gu)) {
+      terms++;
+      if (terms > MAX_WEBSEARCH_QUERY_TERMS) break;
+    }
+    if (terms <= MAX_WEBSEARCH_QUERY_TERMS) return query;
+  }
+
+  let end = Math.min(query.length, MAX_WEBSEARCH_QUERY_CHARS);
+  let terms = 0;
+  for (const match of query.matchAll(/[\p{L}\p{N}]+/gu)) {
+    if (match.index >= MAX_WEBSEARCH_QUERY_CHARS) {
+      end = Math.min(end, match.index);
+      break;
+    }
+    terms++;
+    if (terms > MAX_WEBSEARCH_QUERY_TERMS) {
+      end = Math.min(end, match.index);
+      break;
+    }
+  }
+
+  const bounded = query.slice(0, end).trim();
+  return bounded.length > 0 ? bounded : query.slice(0, MAX_WEBSEARCH_QUERY_CHARS).trim();
+}
+
+// ============================================================
 // AND→OR keyword-recall fallback (fix/title-retrieval-arm, D2)
 // ============================================================
 
@@ -263,13 +367,25 @@ export function buildOrFallbackWebsearchQuery(query: string): string | null {
   // F3 operator guard: any double quote, or a dash LEADING a token
   // (whitespace/start boundary — interior hyphens like "foo-bar" are fine).
   if (query.includes('"') || /(^|\s)-\S/.test(query)) return null;
-  const tokens = query
+  const tokens = orFallbackTokens(query);
+  return tokens.length < 2 ? null : tokens.join(' OR ');
+}
+
+/**
+ * The OR fallback's terms: word tokens without the literal OR/AND words, each
+ * once (case-insensitive, first spelling kept). A repeated word adds no match
+ * and only makes ts_rank evaluate the lexeme again on every matching row:
+ * 4.5 s against 0.55 s over a 16,840-page match set, with identical scores
+ * (#7135, diagnosed by @veltri-23 in #7136). Callers apply the operator guard.
+ */
+export function orFallbackTokens(query: string): string[] {
+  const seen = new Set<string>();
+  return query
     .normalize('NFKC')
     .split(/[^\p{L}\p{N}]+/u)
     .filter(Boolean)
-    .filter(t => { const u = t.toUpperCase(); return u !== 'OR' && u !== 'AND'; });
-  if (tokens.length < 2) return null;
-  return tokens.join(' OR ');
+    .filter(t => { const u = t.toUpperCase(); return u !== 'OR' && u !== 'AND'; })
+    .filter(t => { const k = t.toLowerCase(); if (seen.has(k)) return false; seen.add(k); return true; });
 }
 
 // ============================================================
@@ -355,4 +471,18 @@ export function buildRecencyComponentSql(opts: {
 }
 
 // Exported for unit tests
+/**
+ * #7175: keyword ranking has no phrase term, so a chunk holding the query's words as one contiguous phrase
+ * (a rare exact phrase in a long transcript) ranked like any chunk that merely repeats them. A chunk that
+ * matches the query as a phrase (`phraseto_tsquery`, stemmed, stopword gaps kept) scores this many times higher.
+ * A one-word query matches every candidate equally, so its order is unchanged. Opt-in: `search.keyword_phrase true` turns it on.
+ */
+export const KEYWORD_PHRASE_FACTOR = 2;
+
+/** The phrase multiplier on a chunk's ts_rank; `param` is the SQL placeholder holding the rank query text. */
+export function keywordPhraseFactorSql(ftsLang: string, param: string, enabled = false, vector = 'cc.search_vector'): string {
+  if (!enabled) return '1';
+  return `(CASE WHEN ${vector} @@ phraseto_tsquery('${ftsLang}', ${param}) THEN ${KEYWORD_PHRASE_FACTOR} ELSE 1 END)`;
+}
+
 export const __test__ = { escapeLikePattern, escapeSqlLiteral, buildLikePrefixLiteral };

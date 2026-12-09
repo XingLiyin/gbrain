@@ -10,9 +10,9 @@
  * assign each to the bin (shard) with the current minimum total. Worst-
  * case makespan is within 4/3 of optimal. Runs in O(n log n).
  *
- * Weights live in scripts/test-weights.json — committed, mined from real
+ * Weights live in .context/shard-weights/ (or GBRAIN_SHARD_WEIGHTS_DIR), restored
  * CI run logs via scripts/mine-shard-weights.ts. Files absent from the
- * weights map fall back to the corpus median (not zero — that would
+ * weights map fall back to the corpus p75 (not zero — that would
  * favor unknown new files into the smallest shard, defeating balance).
  *
  * CLI:
@@ -20,8 +20,22 @@
  *     Reads test file list from stdin (one path per line). Prints the
  *     subset assigned to <shard-index> to stdout, one per line.
  *
- *   bun run scripts/sharding.ts <shard-index> <total-shards> --files <glob>
- *     Walks the filesystem for matching files instead of reading stdin.
+ *   bun run scripts/sharding.ts <shard-index> <total-shards> --weights <path>
+ *     Uses lane-specific weights. --fallback-on-error warns and uses uniform
+ *     weights if the advisory file is malformed (serial runner compatibility).
+ *
+ *   bun run scripts/sharding.ts <shard-index> <total-shards> --spread-memory-heavy
+ *     The unit lane (scripts/test-shard.sh): MEMORY_HEAVY_UNIT_FILES are
+ *     spread over test.yml's runners, UNIT_SHARDS_PER_JOB shards each.
+ *
+ *   bun run scripts/sharding.ts --sum [--weights <path>]
+ *     Read-only diagnostic: reads an already-partitioned file list from
+ *     stdin and prints its predicted weight (the same per-file weights and
+ *     p75 fallback `partition` uses) as one line, e.g.
+ *     `predicted 412.3s over 401 files (37 unweighted at p75 1.2s)`.
+ *     test-shard.sh prints it beside its "(LPT-balanced)" line so a shard
+ *     whose measured time is far above the prediction points at the runner
+ *     or a process-wide slowdown, not at the partition.
  *
  * Exit codes:
  *   0   success
@@ -31,15 +45,95 @@
  * Used by: scripts/test-shard.sh (thin wrapper), test/scripts/sharding.test.ts.
  */
 
+import { spawnSync } from "node:child_process";
 import { readFileSync, existsSync } from "node:fs";
-import { resolve, dirname } from "node:path";
+import { resolve, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(__dirname, "..");
-const DEFAULT_WEIGHTS_PATH = resolve(REPO_ROOT, "scripts/test-weights.json");
+export const SHARD_WEIGHTS_DIR_ENV = "GBRAIN_SHARD_WEIGHTS_DIR";
+export const DEFAULT_SHARD_WEIGHTS_DIR = ".context/shard-weights";
+export const LANE_WEIGHT_FILES = {
+  unit: "test-weights.json",
+  serial: "serial-weights.json",
+  e2e: "e2e-weights.json",
+  "pg-arms": "postgres-arm-weights.json",
+  "pg-arms-postgres-only": "postgres-arm-weights-postgres-only.json",
+  stress: "stress-iteration-weights.json",
+} as const;
+export type WeightLane = keyof typeof LANE_WEIGHT_FILES;
+
+export function shardWeightsDir(root: string = REPO_ROOT): string {
+  const override = process.env[SHARD_WEIGHTS_DIR_ENV]?.trim();
+  return override ? resolve(override) : resolve(root, DEFAULT_SHARD_WEIGHTS_DIR);
+}
+
+export function defaultWeightsPath(lane: WeightLane = "unit", root: string = REPO_ROOT): string {
+  return join(shardWeightsDir(root), LANE_WEIGHT_FILES[lane]);
+}
+
+/**
+ * test.yml's unit matrix size, also e2e.yml's coverage-full-unit matrix;
+ * test/scripts/unit-shard-budget.test.ts pins both workflows to it.
+ */
+export const UNIT_SHARDS = 64;
+/** Unit shards each test.yml `test` job runs at once (scripts/test-shard-pack.sh); test/scripts/ci-gates.test.ts pins the matrix to it. */
+export const UNIT_SHARDS_PER_JOB = 2;
+/** test.yml's `test` job `timeout-minutes: 22`: the only bound on a unit shard, its setup steps included. */
+export const UNIT_JOB_TIMEOUT_MS = 22 * 60 * 1000;
+/** The job's steps before the shard (checkout, Bun, cache restores, install): 10-20 s measured on a warm cache. */
+export const UNIT_SETUP_ALLOWANCE_MS = 60 * 1000;
+/**
+ * A unit shard's mined weight may be at most this: on a runner twice as slow
+ * as the mined weights (master shards ran 0.8-1.4x their prediction, and one
+ * cancelled at the timeout) it still ends a minute inside the job timeout
+ * after setup.
+ */
+export const UNIT_SHARD_BUDGET_MS = (UNIT_JOB_TIMEOUT_MS - UNIT_SETUP_ALLOWANCE_MS - 60_000) / 2;
+
+/** Each unit shard's files as test.yml runs them: scripts/test-shard.sh's own discovery and partition. */
+export function unitShards(root: string, n: number = UNIT_SHARDS): string[][] {
+  return Array.from({ length: n }, (_, i) => {
+    const r = spawnSync("bash", [join(root, "scripts/test-shard.sh"), "--dry-run-list", String(i + 1), String(n)], { cwd: root, encoding: "utf8" });
+    if (r.status !== 0) throw new Error(`scripts/test-shard.sh --dry-run-list ${i + 1} ${n} ${r.signal ? `killed by ${r.signal}` : "failed"}: ${r.stderr}`);
+    return r.stdout.split("\n").filter(Boolean);
+  });
+}
+
+/**
+ * Unit files whose own `bun test` process peaks at 2.5 GB resident or more
+ * (`/usr/bin/time -f %M`, 4 vCPU and 16 GB, like a test.yml runner; 2026-11-28).
+ * A runner holds UNIT_SHARDS_PER_JOB shard processes in 16 GB. Packing by time
+ * alone put ten of these in shards 11 and 12, and that runner was killed twice
+ * (exit 143), so the unit lane spreads them over the runners first.
+ */
+export const MEMORY_HEAVY_UNIT_FILES: readonly string[] = [
+  "test/belief-ledger-restore.test.ts",
+  "test/concept-rebuild-holds-managed-9653.test.ts",
+  "test/contacts-relist-checkpoint-8906.slow.test.ts",
+  "test/large-pages/remote-get-page-privacy.test.ts",
+  "test/large-pages/remote-window-privacy.test.ts",
+  "test/large-pages/segmented-facts-reconcile.test.ts",
+  "test/large-pages/segmented-forced-cuts.test.ts",
+  "test/large-pages/segmented-semantic-writes-near-ceiling.slow.test.ts",
+  "test/large-pages/segmented-withdrawal-mirror.test.ts",
+  "test/large-pages/segmented-write-sweep-over-ceiling.slow.test.ts",
+  "test/large-pages/upload-over-ceiling.test.ts",
+  "test/purge-shared-origin-tombstone-7311.test.ts",
+];
 
 export type WeightMap = Map<string, number>;
+
+/**
+ * test.yml's unit partition with each shard's mined weight (`root`'s cached test-weights.json, falling back to
+ * uniform weights on a cold cache): the plan test/scripts/unit-shard-budget.test.ts and the ci:ubicloud gate
+ * both hold to UNIT_SHARD_BUDGET_MS.
+ */
+export function unitShardPlan(root: string): { shard: number; files: string[]; ms: number }[] {
+  const weights = loadWeights(defaultWeightsPath("unit", root));
+  return unitShards(root).map((files, i) => ({ shard: i + 1, files, ms: Math.round(predictedWeight(files, weights).totalMs) }));
+}
 
 export class WeightsLoadError extends Error {
   constructor(public readonly path: string, public readonly cause: unknown) {
@@ -53,8 +147,11 @@ export class WeightsLoadError extends Error {
  * Throws WeightsLoadError on malformed JSON or non-object shape — the
  * caller decides whether to fall through to defaults or surface.
  */
-export function loadWeights(path: string = DEFAULT_WEIGHTS_PATH): WeightMap {
-  if (!existsSync(path)) return new Map();
+export function loadWeights(path: string = defaultWeightsPath("unit")): WeightMap {
+  if (!existsSync(path)) {
+    console.error(`warning: weights missing at ${path}; using uniform fallback weights`);
+    return new Map();
+  }
   let raw: string;
   try {
     raw = readFileSync(path, "utf8");
@@ -110,12 +207,18 @@ export function computeQuantile(values: number[], q: number): number {
 export interface PartitionOpts {
   /**
    * Weight to assign files that are absent from the weights map. Defaults
-   * to the median of present weights (computed inside `partition`) so
+   * to the p75 of present weights (computed inside `partition`) so
    * unknown new files cluster around the typical file's cost.
    *
    * Override mainly for tests; production callers should use the default.
    */
   fallbackWeight?: number;
+  /**
+   * Files to place before the rest, each in the group of `groupSize`
+   * consecutive shards holding the fewest of them (then the lightest group),
+   * so no group gets a second one before every group has one.
+   */
+  spread?: { files: ReadonlySet<string>; groupSize: number };
 }
 
 /**
@@ -130,7 +233,7 @@ export interface PartitionOpts {
  *   - Every file in `files` appears in exactly one returned shard.
  *   - If `files` is empty, returns `n` empty arrays.
  *   - If `n <= 0`, throws RangeError.
- *   - Files missing from `weights` get `opts.fallbackWeight` (or median).
+ *   - Files missing from `weights` get `opts.fallbackWeight` (or p75).
  */
 export function partition(
   files: string[],
@@ -140,6 +243,9 @@ export function partition(
 ): string[][] {
   if (!Number.isInteger(n) || n <= 0) {
     throw new RangeError(`shard count must be a positive integer, got ${n}`);
+  }
+  if (opts.spread && (!Number.isInteger(opts.spread.groupSize) || opts.spread.groupSize <= 0)) {
+    throw new RangeError(`spread group size must be a positive integer, got ${opts.spread.groupSize}`);
   }
   const shards: string[][] = Array.from({ length: n }, () => []);
   if (files.length === 0) return shards;
@@ -164,12 +270,8 @@ export function partition(
   } else {
     fallback = computeQuantile(Array.from(weights.values()), 0.75);
   }
-  // Cold-start guard: if the weights map is empty AND no explicit
-  // fallback was supplied, every effective weight would be 0 and LPT
-  // collapses (all ties → lowest-index wins → every file in shard 0).
-  // Normalize fallback to 1 so LPT degenerates to round-robin, which is
-  // a strictly better default than "everything in shard 1" until
-  // test-weights.json gets mined.
+  // Keep a nonzero estimate for unknown files until timings are available.
+  // Equal-load file-count ties also distribute explicitly zero-valued weights.
   if (fallback === 0 && opts.fallbackWeight === undefined) {
     fallback = 1;
   }
@@ -185,16 +287,43 @@ export function partition(
     return a.path < b.path ? -1 : a.path > b.path ? 1 : 0;
   });
 
-  // Running per-shard totals. argmin tiebreaker: lowest index (stable).
+  // Equal loads prefer fewer files, then lowest index. In particular, measured
+  // zero-duration files must not all collapse into the first shard.
+  // Spread files are placed first; every shard still lists its files in
+  // the sort order above.
   const totals = new Array<number>(n).fill(0);
-  for (const t of tuples) {
-    let minIdx = 0;
-    for (let i = 1; i < n; i++) {
-      if (totals[i]! < totals[minIdx]!) minIdx = i;
+  const counts = new Array<number>(n).fill(0);
+  const assigned = new Array<number>(tuples.length);
+  const place = (k: number, from: number, to: number) => {
+    let minIdx = from;
+    for (let i = from + 1; i < to; i++) {
+      if (totals[i]! < totals[minIdx]! ||
+          (totals[i] === totals[minIdx] && counts[i]! < counts[minIdx]!)) minIdx = i;
     }
-    shards[minIdx]!.push(t.path);
-    totals[minIdx] = totals[minIdx]! + t.weight;
+    assigned[k] = minIdx;
+    totals[minIdx] = totals[minIdx]! + tuples[k]!.weight;
+    counts[minIdx] = counts[minIdx]! + 1;
+  };
+  const spread = opts.spread;
+  if (spread) {
+    const size = spread.groupSize;
+    const groups = Math.ceil(n / size);
+    const held = new Array<number>(groups).fill(0);
+    const groupTotal = (g: number) => totals.slice(g * size, (g + 1) * size).reduce((a, b) => a + b, 0);
+    tuples.forEach((t, k) => {
+      if (!spread.files.has(t.path)) return;
+      let g = 0;
+      for (let j = 1; j < groups; j++) {
+        if (held[j]! < held[g]! || (held[j] === held[g] && groupTotal(j) < groupTotal(g))) g = j;
+      }
+      held[g] = held[g]! + 1;
+      place(k, g * size, Math.min(n, (g + 1) * size));
+    });
   }
+  tuples.forEach((t, k) => {
+    if (!spread?.files.has(t.path)) place(k, 0, n);
+  });
+  tuples.forEach((t, k) => shards[assigned[k]!]!.push(t.path));
   return shards;
 }
 
@@ -214,6 +343,32 @@ export function imbalanceRatio(shards: string[][], weights: WeightMap, fallback:
   const min = Math.min(...totals);
   if (min === 0) return max === 0 ? 1 : Infinity;
   return max / min;
+}
+
+/**
+ * Predicted weight of an already-partitioned file list: the sum of each
+ * file's mined weight, with the same p75 fallback `partition` assigns to
+ * files absent from the map. Read-only over the weights.
+ */
+export function predictedWeight(
+  files: string[],
+  weights: WeightMap,
+): { totalMs: number; files: number; unweighted: number; fallbackMs: number } {
+  let fallbackMs = computeQuantile(Array.from(weights.values()), 0.75);
+  if (fallbackMs === 0) fallbackMs = 1;
+  let totalMs = 0;
+  let unweighted = 0;
+  for (const f of files) {
+    const w = weights.get(f);
+    if (w === undefined) unweighted++;
+    totalMs += w ?? fallbackMs;
+  }
+  return { totalMs, files: files.length, unweighted, fallbackMs };
+}
+
+export function formatPredictedWeight(p: ReturnType<typeof predictedWeight>): string {
+  const s = (ms: number) => `${(ms / 1000).toFixed(1)}s`;
+  return `predicted ${s(p.totalMs)} over ${p.files} files (${p.unweighted} unweighted at p75 ${s(p.fallbackMs)})`;
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -236,16 +391,58 @@ async function readStdinLines(): Promise<string[]> {
 
 async function main(): Promise<number> {
   const argv = process.argv.slice(2);
-  if (argv.length < 2) {
-    console.error("usage: bun run scripts/sharding.ts <shard-index> <total-shards>");
+  const positional: string[] = [];
+  let weightsPath: string | undefined;
+  let lane: WeightLane = "unit";
+  let fallbackOnError = false;
+  let sumOnly = false;
+  let spreadMemoryHeavy = false;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!;
+    if (arg === "--weights" && argv[i + 1] && !argv[i + 1]!.startsWith("--")) weightsPath = argv[++i];
+    else if (arg === "--lane" && argv[i + 1] && !argv[i + 1]!.startsWith("--")) {
+      const next = argv[++i]!;
+      if (!(next in LANE_WEIGHT_FILES)) {
+        console.error(`error: unknown lane ${next}`);
+        return 2;
+      }
+      lane = next as WeightLane;
+    } else if (arg === "--fallback-on-error") fallbackOnError = true;
+    else if (arg === "--sum") sumOnly = true;
+    else if (arg === "--spread-memory-heavy") spreadMemoryHeavy = true;
+    else if (arg.startsWith("--")) {
+      console.error(`error: unknown or incomplete option ${arg}`);
+      return 2;
+    } else positional.push(arg);
+  }
+  weightsPath ??= defaultWeightsPath(lane);
+  if (sumOnly) {
+    if (positional.length !== 0) {
+      console.error("usage: bun run scripts/sharding.ts --sum [--weights PATH]  (reads the shard's file list from stdin)");
+      return 2;
+    }
+    let weights: WeightMap;
+    try {
+      weights = loadWeights(weightsPath);
+    } catch (e) {
+      console.error(`${fallbackOnError ? "warning" : "error"}: ${e instanceof Error ? e.message : String(e)}`);
+      if (!fallbackOnError) return 1;
+      weights = new Map();
+    }
+    process.stdout.write(`${formatPredictedWeight(predictedWeight(await readStdinLines(), weights))}\n`);
+    return 0;
+  }
+  if (positional.length !== 2) {
+    console.error("usage: bun run scripts/sharding.ts <shard-index> <total-shards> [--weights PATH] [--fallback-on-error] [--spread-memory-heavy]");
+    console.error("       bun run scripts/sharding.ts --sum [--weights PATH]");
     console.error("       (reads file list from stdin, one path per line)");
     return 2;
   }
-  const idx = Number.parseInt(argv[0]!, 10);
-  const total = Number.parseInt(argv[1]!, 10);
-  if (!Number.isInteger(idx) || !Number.isInteger(total) || idx < 1 || total < 1 || idx > total) {
+  const idx = Number(positional[0]);
+  const total = Number(positional[1]);
+  if (!positional.every((v) => /^[0-9]+$/.test(v)) || !Number.isSafeInteger(idx) || !Number.isSafeInteger(total) || idx < 1 || total < 1 || idx > total) {
     console.error(
-      `error: shard index ${argv[0]} / total ${argv[1]} invalid (need 1 <= index <= total, both ints)`,
+      `error: shard index ${positional[0]} / total ${positional[1]} invalid (need 1 <= index <= total, both ints)`,
     );
     return 2;
   }
@@ -257,12 +454,13 @@ async function main(): Promise<number> {
   }
   let weights: WeightMap;
   try {
-    weights = loadWeights();
+    weights = loadWeights(weightsPath);
   } catch (e) {
-    console.error(`error: ${e instanceof Error ? e.message : String(e)}`);
-    return 1;
+    console.error(`${fallbackOnError ? "warning" : "error"}: ${e instanceof Error ? e.message : String(e)}`);
+    if (!fallbackOnError) return 1;
+    weights = new Map();
   }
-  const shards = partition(files, weights, total);
+  const shards = partition(files, weights, total, spreadMemoryHeavy ? { spread: { files: new Set(MEMORY_HEAVY_UNIT_FILES), groupSize: UNIT_SHARDS_PER_JOB } } : {});
   for (const f of shards[idx - 1]!) {
     process.stdout.write(`${f}\n`);
   }
@@ -270,5 +468,11 @@ async function main(): Promise<number> {
 }
 
 if (import.meta.main) {
-  main().then((code) => process.exit(code));
+  // #5669: set exitCode and let the runtime drain instead of process.exit().
+  // With stdout a PIPE (test-shard.sh / run-unit-shard.sh / the serial pool
+  // all consume this CLI), process.exit() can terminate before the pending
+  // writes flush — a 10,000-file selection delivered 8,187 paths at exit 0,
+  // so the wrapper ran a partial shard without knowing. Setting exitCode
+  // keeps the codes identical while the event loop flushes stdout first.
+  main().then((code) => { process.exitCode = code; });
 }

@@ -23,8 +23,7 @@ downstream feature degrades:
 - **Orphan inflation** — 5,521 concept-redirect pages inflated orphan
   counts without adding knowledge value.
 
-Issue #1479 catalogues the 9 clusters with exact counts. This doc is
-the response: a coherent 14-type taxonomy with subtypes/format/origin
+This doc is the response: a coherent 14-type taxonomy with subtypes/format/origin
 pushed to frontmatter, alias-table rows for redirects, real link-table
 rows for edge-shaped pages.
 
@@ -52,6 +51,19 @@ rows for edge-shaped pages.
 binds any uncovered legacy type to `note` with
 `frontmatter.legacy_type = <original>` preserved for rollback.
 
+The pack also declares `question`, the owner-private annotation type
+the pinned-question writer stamps on its pages (non-extractable, no
+folder prefix), so pinned questions never read as undeclared types.
+It also declares `code` (the code importer's page type, non-extractable
+media, no folder prefix) and `extract_receipt` (the extract receipt
+writer's page type under `extracts/`, a non-extractable annotation), so
+imported code and extraction receipts never read as undeclared types and
+the catch-all retype leaves them alone. Since 1.6.0 it declares
+`stored-object` (a storage shelf card, a non-extractable annotation with no
+folder prefix) for the same reason, and since 1.7.0 `facts` (the type gbrain
+setup stamps on the me/facts and company/facts starter pages: one dated line
+per fact; a non-extractable annotation with no folder prefix).
+
 ## Subtypes (declared in frontmatter post-unify)
 
 | Canonical | Subtype field | Values |
@@ -74,8 +86,7 @@ gbrain onboard --check                         # surfaces pack_upgrade_available
         ↓
 gbrain onboard --check --explain               # per-cluster narrative dry-run
         ↓
-gbrain jobs submit unify-types \               # PROTECTED + manual_only
-  --allow-protected \
+gbrain jobs submit unify-types \               # PROTECTED + manual_only (CLI submit trusts it)
   --params '{"target_pack":"gbrain-base-v2","apply":true}'
                                                # omit "apply":true → dry-run (default)
         ↓
@@ -127,7 +138,7 @@ For brains with substantial custom types that deserve their own canonical
 1. Fork gbrain-base-v2: `gbrain schema fork gbrain-base-v2 my-pack`
 2. Edit your fork to add page_types + mapping_rules covering your
    custom domain.
-3. Target your fork: `gbrain jobs submit unify-types --allow-protected
+3. Target your fork: `gbrain jobs submit unify-types
    --params '{"target_pack":"my-pack","apply":true}'` (omit `"apply":true`
    for a dry-run preview — that is the default)
 

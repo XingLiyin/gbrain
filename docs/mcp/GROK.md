@@ -1,5 +1,7 @@
 # Connect GBrain to Grok Build
 
+This guide is for the **Grok Build CLI**. For the personal **Grok Bot** with its own computer, use the dedicated [Grok Bot guide](../guides/grok-bot.md).
+
 > This page is the MCP-registration reference for **Grok Build** — xAI's
 > official `grok` CLI (early beta, subscriber-gated; not the community
 > `superagent-ai/grok-cli`, which ships a colliding `grok` binary — see
@@ -16,13 +18,16 @@ tunnel, no token needed. Works with both PGLite and Supabase engines.
 ## Register (recommended)
 
 ```bash
-grok mcp add gbrain -e "GBRAIN_HOME=$HOME" -- gbrain serve --surface verbs
+grok mcp add gbrain -e "GBRAIN_HOME=$HOME" -- "$(command -v gbrain)" serve --surface starter --advertise verbs
 ```
 
-`--surface verbs` exposes the seven-verb memory protocol (`recall`,
-`remember`, `entity`, `synthesize`, `forget`, `context_pack`, `delta` —
-[MEMORY_VERBS v1](../protocol/MEMORY_VERBS_v1.md)) instead of the full
-100+-op catalog — the recommended starting surface for coding agents.
+`--surface starter` lists the daily-driver tools: the seven memory verbs
+([MEMORY_VERBS v1](../protocol/MEMORY_VERBS_v1.md)), `search`, `query`,
+`get_page`, `put_page`, `capture`, graph reads and skills. It is the surface every
+new registration gbrain writes pins. A parameter it leaves out is refused (`param_not_on_surface`) apart from a short reviewed list,
+and `request_tools` returns the schemas this surface may pass or widens the session to a left-out tool. `--surface full` lists every
+operation (`put_pages`, admin and tuning ops) and is the opt-in; `--surface verbs`
+lists only the seven verbs.
 Three facts about `grok mcp add`, all observed:
 
 - **The env flag is repeatable, one `KEY=value` per flag** (`-e A=1 -e B=2`).
@@ -33,6 +38,21 @@ Three facts about `grok mcp add`, all observed:
 - **Scope:** the default writes to `~/.grok/config.toml`; add `-s project`
   to write a committable `./.grok/config.toml` instead (reference secrets as
   `${VAR}` in project scope — values are stored verbatim).
+
+## Brain-first instructions
+
+Registering the MCP server only makes the tools available. Agents seldom call a
+brain nobody told them about, so finish the install with:
+
+```bash
+gbrain setup grok-build --instructions-only
+```
+
+Grok Build has no instruction file gbrain writes, so this prints the block to
+paste into your Grok Build instructions: search the brain before reading
+sources one by one, read the best hit, fill gaps with other tools, apply your own
+access rules, then finish the task. Keep the marker lines, so a later paste
+replaces the old block; delete the block to opt out.
 
 ## Direct config (equally supported)
 
@@ -76,8 +96,8 @@ grok mcp doctor gbrain      # THE real probe: spawns the server
 ```
 
 `grok mcp doctor gbrain` performs the actual handshake — expect the checks
-`command found`, `server started`, `handshake OK`, and `7 tools discovered`
-(the seven verbs), exit 0. A broken registration exits 1 with a failing
+`command found`, `server started`, `handshake OK`, and `N tools discovered`
+(the full surface; 7 on `--surface verbs`), exit 0. A broken registration exits 1 with a failing
 check and a hint. Then one real round-trip:
 
 ```bash
@@ -85,6 +105,26 @@ grok -p "use the gbrain recall tool to answer: what did I import most recently?"
 ```
 
 `grok -p` (single-turn headless) prints the final answer on stdout.
+
+## Import session logs
+
+Grok Build writes one `chat_history.jsonl` per session under
+`~/.grok/sessions/<url-encoded-cwd>/<uuid>/` (`GROK_HOME` relocates the
+user dir). Those dead logs import through the same `gbrain transcripts ingest`
+lane as Claude Code / Codex / OpenClaw / Hermes:
+
+```bash
+gbrain transcripts ingest                    # discover, including ~/.grok/sessions
+gbrain transcripts ingest --all              # import every discovered harness log
+gbrain transcripts ingest ~/.grok/sessions --format grok --dry-run
+```
+
+**Say to your agent:** *"Archive my grok session transcripts"* — *"Import my Grok Build chat history into the brain."*
+
+Sidecars (`updates.jsonl`, `events.jsonl`, `summary.json`, `prompt_history.jsonl`)
+are skipped; only `chat_history.jsonl` is a session. User/assistant text
+turns land as conversation pages; system prompts, reasoning, and tool
+traffic do not.
 
 ## Headless auth + model pin
 

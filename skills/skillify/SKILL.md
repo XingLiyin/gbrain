@@ -48,7 +48,6 @@ tools:
   - write
   - edit
 mutating: true
-upstream: skillify@fc834ee
 ---
 
 # Skillify — The Meta Skill
@@ -74,7 +73,7 @@ times. Each run:
 
 1. Detects existing artifacts (SKILL.md, tests, evals, code, resolver entries)
 2. Identifies what's new: bug report, user feedback, new input, or quality gap
-3. Improves existing files rather than rewriting from scratch
+3. Improves existing files rather than rewriting from scratch, following the update ladder (CONTRIBUTING.md, "Changing a skill"): fix it below the skill first, then edit the existing line instead of appending
 4. Preserves what works, fixes what's broken
 5. Re-runs the checklist and only touches items that fail
 
@@ -128,14 +127,10 @@ three intents, not one), do NOT build one skill covering them all. Stop,
 propose splitting into separate skillify targets, and ask the user which one
 to skillify first.
 
-DRY/MECE pre-check: before scaffolding, grep `skills/RESOLVER.md` and the
-skill manifest for overlapping trigger phrases and near-duplicate
-descriptions. If a proposed trigger collides with an existing skill, prefer
-merging — add a trigger, mode, or phase to the existing skill, bump its minor
-version, and run this checklist on the merged result — over creating a
-near-duplicate. If you create a separate skill despite overlap, record the
-one-sentence distinction in the new SKILL.md. `gbrain check-resolvable`
-(Phase 5) is the backstop that catches what the pre-check misses.
+DRY/MECE pre-check: draft it (`gbrain skills draft <slug>`) and run
+`gbrain skills check <slug> --json`, which names the nearest skills and the
+phrases the draft would take. On overlap, merge into the existing skill (Mode
+B); if you keep both, record the one-sentence distinction in the new SKILL.md.
 
 ### Mode B: Improve Existing Skill (SKILL.md exists)
 
@@ -155,7 +150,8 @@ new input, or when a quality pass is requested.
      SKILL.md, update code, add tests for the new behavior.
    - **Quality pass:** no specific bug, just running the checklist again.
      Audit, cross-modal eval, fill gaps.
-3. Apply changes surgically — edit existing files, don't rewrite them.
+3. Apply changes surgically — edit existing files, don't rewrite them (in a
+   harness folder: `gbrain skills evolve`, `diff`, `activate`, `undo`).
 4. Re-run ALL existing tests to ensure no regressions.
 5. Update the version in frontmatter (patch for bug fixes, minor for new
    capability).
@@ -181,6 +177,8 @@ Missing items: [check each of the 15]
 ```
 
 ## Phase 2: Write SKILL.md + Code (items 1-2)
+
+Save to the folder `gbrain skills save-dir --harness <yours> --skill <slug> --saver skillify` prints; scaffold with `gbrain skillify scaffold <slug> --skills-dir <folder>`. A `harness_user` folder skips Phases 4-5's test stub and resolver row.
 
 ### SKILL.md frontmatter template (copy-paste):
 
@@ -287,21 +285,31 @@ gbrain eval cross-modal \
   --output skills/<slug>/SKILL.md
 ```
 
-The command runs 3 frontier models from 3 different providers in parallel,
+The command runs 3 judge models (frontier models from 3 different providers) in parallel,
 scores the OUTPUT against the TASK on the given dimensions (default: 5
 standard dimensions when `--dimensions` is omitted), and writes a receipt
 under `~/.gbrain/.gbrain/eval-receipts/<slug>-<sha8>.json` (the sha-8 binds
 the receipt to the current SKILL.md content — re-running after edits writes a
 new receipt, so every iteration leaves its own baseline).
 
-**Default models** (override per slot via `--slot-a-model`, `--slot-b-model`,
-`--slot-c-model`):
+**Judge models** resolve per slot, in this order:
 
-| Slot | Default | Provider |
-|------|---------|----------|
-| A | `openai:gpt-5.2` | OpenAI |
-| B | `anthropic:claude-opus-4-7` | Anthropic |
-| C | `deepseek:deepseek-v4-pro` | DeepSeek |
+| Slot | 1. flag | 2. brain config key | 3. fallback |
+|------|---------|---------------------|-------------|
+| A | `--slot-a-model <provider:model>` | `models.eval.cross_modal.slot_a` | gbrain's shipped default for slot A |
+| B | `--slot-b-model <provider:model>` | `models.eval.cross_modal.slot_b` | gbrain's shipped default for slot B |
+| C | `--slot-c-model <provider:model>` | `models.eval.cross_modal.slot_c` | gbrain's shipped default for slot C |
+
+The brain config keys are the same ones the nightly quality probe reads, so
+pin them once (`gbrain config set models.eval.cross_modal.slot_a
+<provider:model>`) and every run — CLI or probe — judges with the same
+panel. `gbrain models` shows the panel the probe resolves. The shipped
+defaults are three current frontier models from three providers; they move
+with gbrain releases, so do not copy literal ids into a skill — a slot whose
+default provider has no key here is substituted with an available model from
+an unused provider first, then an unused keyed model, and the configured chat
+model as a last resort (#4636), and the receipt records the model that actually
+judged.
 
 **These MUST be frontier models from DIFFERENT providers.** Using a single
 provider's family or budget models defeats the purpose — different families
@@ -361,9 +369,11 @@ gbrain providers test    # see what's configured
 gbrain config            # set keys
 ```
 
-Or set env vars: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
-`GOOGLE_GENERATIVE_AI_API_KEY`, `TOGETHER_API_KEY`, etc. The gateway reads
-from `~/.gbrain/config.json` plus `process.env`.
+Each slot needs a key for its provider: `gbrain providers test --model
+<provider:model>` says whether a slot's model is reachable, and `gbrain
+providers env <provider>` names the env var or `<vendor>_api_key` config key
+that recipe reads (`~/.gbrain/config.json` plus `process.env`). Pin the slots
+to providers you have keys for instead of acquiring keys for the defaults.
 
 ### Cost expectations
 
@@ -471,12 +481,11 @@ NOW that eval has proven quality, write tests that lock it in:
 ## Phase 5: Resolver + Check-Resolvable (items 7-9)
 
 1. Add to skills/RESOLVER.md with trigger phrases users ACTUALLY type
-2. Resolver eval: feed triggers, assert correct routing
-3. Check-resolvable:
-   - Skill reachable from skills/RESOLVER.md (not orphaned)
-   - No MECE overlap with other skills
-   - No DRY violations (shared logic in lib/, not copy-pasted)
-   - No ambiguous trigger routing
+2. Resolver eval: `gbrain skills check <slug> --json` routes every trigger
+   and example here (no secret, no overlap); a draft goes live with
+   `gbrain skills activate <slug>`
+3. Check-resolvable: reachable from skills/RESOLVER.md, no MECE overlap, no
+   DRY violations (shared logic in lib/), no ambiguous trigger routing
 
 After creating or updating a skill, re-run `gbrain check-resolvable --json`
 and resolve every flag: two skills confusable by the same trigger get
@@ -515,6 +524,7 @@ gbrain skillify check skills/<slug>/scripts/<slug>.mjs --json | \
   jq '.[] | .items[] | select(.name | contains("Cross-modal"))'
 ls -t ~/.gbrain/.gbrain/eval-receipts/<slug>-*.json | head -2   # receipt landed; prior baseline visible
 gbrain check-resolvable --json | jq .ok          # resolver clean
+gbrain skills saved <folder>/<slug> --saver skillify
 ```
 
 ## Worked Example: Skillifying a "summarize-pr" Feature
@@ -526,10 +536,11 @@ Phase 2: Write SKILL.md + extract script to scripts/summarize-pr.ts
 Phase 2.5: Declare eval_contract — goal: reviewer-ready PR summary;
   dimensions: file_coverage, test_plan, specificity;
   hard-fail: any fabricated claim about the diff
-Phase 3: Cross-modal eval cycle 1 (dimensions from the contract) →
-  gpt-5.2: file_coverage=6, test_plan=4, specificity=5 → "misses file-level diffs"
-  claude-opus-4-7: file_coverage=7, test_plan=5, specificity=5 → "no test plan in summary"
-  deepseek-v4-pro: file_coverage=6, test_plan=5, specificity=5 → "template feels generic"
+Phase 3: Cross-modal eval cycle 1 (dimensions from the contract; slots from
+  models.eval.cross_modal.slot_*) →
+  slot A (<provider-1 model>): file_coverage=6, test_plan=4, specificity=5 → "misses file-level diffs"
+  slot B (<provider-2 model>): file_coverage=7, test_plan=5, specificity=5 → "no test plan in summary"
+  slot C (<provider-3 model>): file_coverage=6, test_plan=5, specificity=5 → "template feels generic"
   Aggregate: file_coverage=6.3 FAIL, test_plan=4.7 FAIL
   Top improvements: add file-level changes, include test plan, use PR context
   → Apply fixes → Cycle 2: file_coverage=8, test_plan=7.5, specificity=7 → PASS
@@ -618,6 +629,15 @@ Skillify produces three durable artifacts per skill:
 JSON output (`gbrain skillify check --json`) includes the same fields plus
 the per-item detail string, so agents can route on the structured envelope
 without parsing prose.
+
+## When it fails
+
+Follow the [agent operator protocol](../conventions/agent-operator-protocol.md) for any gbrain error `code`, exit code, `[AGENT]` block or notice block. Specific to this skill:
+
+- `gbrain skillify check` reports failing checklist items: fix only those items and re-run; any edit must keep existing tests green (no-regression law).
+- `gbrain eval cross-modal` fails or lacks a provider key: report the eval as not run; do not mark the skill proven.
+- `skill_save_unrecorded`: files are written; run its fix.
+- `gbrain check-resolvable` reports the new skill unreachable or overlapping: fix its RESOLVER row and re-run. Scaffolding appends the row under a placeholder `## Uncategorized` heading; move it into a fitting category.
 
 ## Anti-Patterns
 

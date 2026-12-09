@@ -16,7 +16,7 @@ FROM oven/bun:1 AS builder
 ARG VOYAGE_API_KEY
 ENV VOYAGE_API_KEY=$VOYAGE_API_KEY
 
-RUN bun install -g github:garrytan/gbrain#latest-stable
+RUN bun install -g github:garrytan/gbrain#stable
 RUN gbrain init --pglite  # auto-picks the Voyage default (voyage-4 @ 1024d), persists config
 ```
 
@@ -26,7 +26,7 @@ RUN gbrain init --pglite  # auto-picks the Voyage default (voyage-4 @ 1024d), pe
   env:
     VOYAGE_API_KEY: ${{ secrets.VOYAGE_API_KEY }}
   run: |
-    bun install -g github:garrytan/gbrain#latest-stable
+    bun install -g github:garrytan/gbrain#stable
     gbrain init --pglite
 ```
 
@@ -40,7 +40,7 @@ If the API key is a runtime secret (Kubernetes secret, runtime env injection, en
 
 ```dockerfile
 FROM oven/bun:1
-RUN bun install -g github:garrytan/gbrain#latest-stable
+RUN bun install -g github:garrytan/gbrain#stable
 
 # Build the brain shape without a provider — schema lands at the default
 # width, but no embed callsite will actually run until runtime config.
@@ -64,11 +64,11 @@ The runtime `gbrain init --force` re-runs the init flow against the now-populate
 
 ## Pattern 3: No key, ever (keyless mode)
 
-`--no-embedding` isn't only a deferral — it's also the install shape for **keyless mode**, a first-class supported end state (not a broken one). With zero provider keys, gbrain runs keyword-only (BM25) search and takes memory from agent-authored `## Facts` fences and write ops; embedding and extraction paths refuse cleanly instead of failing silently. Concretely: the documented always-current chain (`gbrain sync --repo <path> && gbrain embed --stale`) is safe to schedule on a keyless brain — a bare stale embed exits 0 with a stderr note instead of breaking the chain, while explicit embed requests (a slug, `--slugs`, `--all`) still exit 1.
+`--no-embedding` isn't only a deferral — it's also the install shape for **keyless mode**, a first-class supported end state (not a broken one). With zero provider keys, gbrain runs keyword-only (BM25) search and takes memory from agent-authored `## Facts` fences and write ops; embedding and extraction paths refuse cleanly instead of failing silently. Concretely: the documented always-current chain (`gbrain sync --source <id> && gbrain embed --stale`, after registering the source once with `gbrain sources add <id> --path <path>`) is safe to schedule on a keyless brain — a bare stale embed exits 0 with a stderr note instead of breaking the chain, while explicit embed requests (a slug, `--slugs`, `--all`) still exit 1.
 
 ```dockerfile
 FROM oven/bun:1
-RUN bun install -g github:garrytan/gbrain#latest-stable
+RUN bun install -g github:garrytan/gbrain#stable
 RUN gbrain init --pglite --no-embedding   # keyless install — done; no runtime re-init needed
 ```
 
@@ -76,16 +76,13 @@ RUN gbrain init --pglite --no-embedding   # keyless install — done; no runtime
 
 Since every embedding cost gate is structurally moot with no key, none of `docs/operations/spend-controls.md` applies until you add one.
 
-## What changed from older releases
+## Repairing a provider/column mismatch
 
 ```dockerfile
-# On older gbrain releases this persisted a silent provider default that
-# mismatched the runtime key (a legacy-width column with a different-width
-# provider at runtime).
 RUN gbrain init --pglite   # no keys in the build env
 ```
 
-It now continues keyless — the same end state as Pattern 3 — and recovery is Pattern 2's runtime `gbrain init --force`. If an older image shipped the mismatched shape, `gbrain doctor` will surface the mismatch on first run after upgrade and print a paste-ready repair command — `gbrain init --force --pglite --embedding-model <model> --embedding-dimensions <dims>` for brains with no embeddings yet, `gbrain migrate embeddings --to <model> --dim <dims>` for non-empty brains.
+With no key in the build env this continues keyless — the same end state as Pattern 3 — and recovery is Pattern 2's runtime `gbrain init --force`. If an image carries a persisted embedding provider whose column width does not match the runtime key, `gbrain doctor` surfaces the mismatch on first run and prints a paste-ready repair command — `gbrain init --force --pglite --embedding-model <model> --embedding-dimensions <dims>` for brains with no embeddings yet, `gbrain migrate embeddings --to <model> --dim <dims>` for non-empty brains.
 
 ## Verifying a headless install
 

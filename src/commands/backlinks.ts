@@ -15,7 +15,7 @@ import { join, relative, basename } from 'path';
 import { extractEntityRefs as canonicalExtractEntityRefs } from '../core/link-extraction.ts';
 import { createProgress, startHeartbeat } from '../core/progress.ts';
 import { getCliOptions, cliOptsToProgressOptions } from '../core/cli-options.ts';
-import { parseMarkdown, frontmatterBodyOffset } from '../core/markdown.ts';
+import { parseMarkdown, frontmatterBodyOffset, findTimelineSplitIndex, validatorFrontmatterFence } from '../core/markdown.ts';
 import { atomicWriteFileSync } from '../core/atomic-write.ts';
 import { withPageLock } from '../core/page-lock.ts';
 
@@ -41,7 +41,18 @@ export interface BacklinkGap {
  * filesystem-walker code that does `${dir}/${slug}` keeps working.
  */
 export function extractEntityRefs(content: string, _pagePath: string): { name: string; slug: string; dir: string }[] {
-  const refs = canonicalExtractEntityRefs(content);
+  return projectPeopleCompaniesRefs(canonicalExtractEntityRefs(content));
+}
+
+/**
+ * The legacy people/companies projection shared by the exported wrapper above
+ * and findBacklinkGaps (#1776: the gap walker extracts canonical refs ONCE per
+ * page and derives both this projection and the backlink-credit slug set from
+ * that single pass).
+ */
+function projectPeopleCompaniesRefs(
+  refs: { name: string; slug: string; dir: string }[],
+): { name: string; slug: string; dir: string }[] {
   return refs
     .filter(r => r.dir === 'people' || r.dir === 'companies')
     .map(r => ({
@@ -65,74 +76,169 @@ export function hasBacklink(targetContent: string, sourceFilename: string): bool
   return targetContent.includes(sourceFilename);
 }
 
-/** Build a timeline back-link entry */
-export function buildBacklinkEntry(sourceTitle: string, sourcePath: string, date: string): string {
-  return `- **${date}** | Referenced in [${sourceTitle}](${sourcePath})`;
+/** Build an undated back-link entry without inventing event chronology. */
+export function buildBacklinkEntry(sourceTitle: string, sourcePath: string): string {
+  // #1776: dir-shaped sources get an extension-less link (the brain-slug
+  // convention the canonical extractor parses, so a freshly-written row is
+  // credited by the next check pass instead of re-flagged). Root-level
+  // sources keep the `.md` form: the extractor only parses `dir/name`
+  // paths, so the legacy filename-substring check is the only thing that
+  // can credit those rows — stripping `.md` there would make fix→check
+  // non-idempotent (duplicate rows on every run).
+  const bare = sourcePath.replace(/^(?:\.\.\/)+/, '');
+  const linkPath = bare.includes('/') ? sourcePath.replace(/\.md$/, '') : sourcePath;
+  return `- Referenced in [${sourceTitle}](${linkPath})`;
 }
 
-/** Scan a brain directory for back-link gaps */
-export function findBacklinkGaps(brainDir: string): BacklinkGap[] {
-  const gaps: BacklinkGap[] = [];
-
-  // Collect all markdown files
-  const allPages: { path: string; relPath: string; content: string }[] = [];
-  function walk(dir: string) {
-    for (const entry of readdirSync(dir)) {
-      if (entry.startsWith('.')) continue;
-      const full = join(dir, entry);
-      if (lstatSync(full).isDirectory()) {
-        walk(full);
-      } else if (entry.endsWith('.md') && !entry.startsWith('_')) {
-        const relPath = relative(brainDir, full);
-        try {
-          allPages.push({ path: full, relPath, content: readFileSync(full, 'utf-8') });
-        } catch { /* skip unreadable */ }
-      }
-    }
+/**
+ * Pages the walker visits: every `.md` under `brainDir`, skipping dot
+ * entries and `_`-prefixed files, in readdir order (the order the gap list
+ * follows). Symlinks are not followed as directories (lstat).
+ */
+function* walkMarkdownFiles(brainDir: string, dir = brainDir): Generator<{ full: string; relPath: string }> {
+  for (const entry of readdirSync(dir)) {
+    if (entry.startsWith('.')) continue;
+    const full = join(dir, entry);
+    if (lstatSync(full).isDirectory()) yield* walkMarkdownFiles(brainDir, full);
+    else if (entry.endsWith('.md') && !entry.startsWith('_')) yield { full, relPath: relative(brainDir, full) };
   }
-  walk(brainDir);
+}
 
-  // Build a lookup of existing pages by directory/slug
-  const pagesBySlug = new Map<string, { path: string; content: string }>();
-  for (const page of allPages) {
-    const slug = page.relPath.replace('.md', '');
-    pagesBySlug.set(slug, { path: page.path, content: page.content });
-  }
+/** Files between event-loop yields in the async walker (#6438). */
+export const BACKLINKS_YIELD_EVERY = 64;
 
-  // For each page, check entity references
-  for (const page of allPages) {
-    const refs = extractEntityRefs(page.content, page.relPath);
-    const sourceFilename = basename(page.relPath);
-    // LOCAL PATCH (paolo, 2026-05-12): dedupe (source, target) pairs within
-    // a single source page. extractEntityRefs returns one EntityRef per
-    // occurrence, so a source page that mentions the same target N times
-    // produced N identical gaps → N duplicate "Referenced in" lines on the
-    // target. The per-ref `hasBacklink(target.content, ...)` check reads a
-    // stale snapshot (target.content is frozen at this scope), so every
-    // iteration sees the same "no backlink yet" state and pushes another
-    // gap. Tracking seen target slugs per source caps gaps at one per pair.
-    const seen = new Set<string>();
+/**
+ * A fresh copy of a string sliced out of a page body. JSC substrings share
+ * their parent's buffer, so a title or display name kept from `content`
+ * would pin the whole page in memory (the retention #6438 is about); the
+ * UTF-8 round trip allocates a new backing store.
+ */
+function detach(s: string): string {
+  return Buffer.from(s, 'utf8').toString('utf8');
+}
 
-    for (const ref of refs) {
-      const targetSlug = `${ref.dir}/${ref.slug}`;
-      if (seen.has(targetSlug)) continue;
-      seen.add(targetSlug);
-      const target = pagesBySlug.get(targetSlug);
-      if (!target) continue; // target page doesn't exist
+interface GapCandidate {
+  relPath: string;
+  sourceSlug: string;
+  sourceFilename: string;
+  title: string;
+  /** Unique targets in first-mention order (#967 dedupe), with the display name of the first mention. */
+  refs: Array<{ targetSlug: string; name: string }>;
+}
 
-      // Check if the target already has a back-link to this source page
-      if (!hasBacklink(target.content, sourceFilename)) {
-        gaps.push({
-          sourcePage: page.relPath,
-          targetPage: targetSlug + '.md',
-          entityName: ref.name,
-          sourceTitle: extractPageTitle(page.content),
+/**
+ * The streaming gap scan (#6438). Pass 1 reads each page once and keeps only
+ * its slug, title and candidate `people/`/`companies/` targets (never the
+ * body); pass 2 reads each referenced existing target once, records which
+ * referencing sources it already credits (legacy `<basename>.md` substring
+ * or a canonical outgoing ref, #1776) and drops the body; pass 3 emits the
+ * gaps in the same order the single-pass walker produced them. The working
+ * set is the file currently read plus candidate/index metadata, so a brain's
+ * size in bytes no longer bounds the scan. The passes are generators so the
+ * sync and async entry points share one implementation; the async one
+ * yields to the event loop every BACKLINKS_YIELD_EVERY files, which lets the
+ * progress heartbeat and the minion RSS watchdog run mid-scan.
+ */
+class BacklinkGapScan {
+  private readonly existingSlugs = new Set<string>();
+  private readonly candidates: GapCandidate[] = [];
+  /** target slug -> candidate indexes that mention it */
+  private readonly referrers = new Map<string, number[]>();
+  /** target slug -> candidate indexes the target already credits */
+  private readonly credited = new Map<string, Set<number>>();
+
+  constructor(private readonly brainDir: string) {}
+
+  *pass1(): Generator<void> {
+    for (const { full, relPath } of walkMarkdownFiles(this.brainDir)) {
+      let content: string;
+      try {
+        content = readFileSync(full, 'utf-8');
+      } catch { continue; /* skip unreadable */ }
+      this.existingSlugs.add(relPath.replace('.md', ''));
+      const refs = projectPeopleCompaniesRefs(canonicalExtractEntityRefs(content));
+      if (refs.length > 0) {
+        const seen = new Set<string>();
+        const unique: GapCandidate['refs'] = [];
+        for (const ref of refs) {
+          const targetSlug = detach(`${ref.dir}/${ref.slug}`);
+          if (seen.has(targetSlug)) continue;
+          seen.add(targetSlug);
+          unique.push({ targetSlug, name: detach(ref.name) });
+        }
+        const index = this.candidates.length;
+        this.candidates.push({
+          relPath,
+          sourceSlug: relPath.replace(/\.md$/, ''),
+          sourceFilename: basename(relPath),
+          title: detach(extractPageTitle(content)),
+          refs: unique,
         });
+        for (const { targetSlug } of unique) {
+          const list = this.referrers.get(targetSlug);
+          if (list) list.push(index);
+          else this.referrers.set(targetSlug, [index]);
+        }
       }
+      yield;
     }
   }
 
-  return gaps;
+  *pass2(): Generator<void> {
+    for (const [targetSlug, indexes] of this.referrers) {
+      if (!this.existingSlugs.has(targetSlug)) continue;
+      let content: string;
+      try {
+        content = readFileSync(join(this.brainDir, `${targetSlug}.md`), 'utf-8');
+      } catch { continue; /* vanished since pass 1: not a target */ }
+      const outgoing = new Set(canonicalExtractEntityRefs(content).map(r => r.slug));
+      const credits = new Set<number>();
+      for (const i of indexes) {
+        const c = this.candidates[i]!;
+        if (hasBacklink(content, c.sourceFilename) || outgoing.has(c.sourceSlug)) credits.add(i);
+      }
+      this.credited.set(targetSlug, credits);
+      yield;
+    }
+  }
+
+  gaps(): BacklinkGap[] {
+    const gaps: BacklinkGap[] = [];
+    this.candidates.forEach((c, i) => {
+      for (const ref of c.refs) {
+        const credits = this.credited.get(ref.targetSlug);
+        if (!credits) continue; // target page doesn't exist
+        if (credits.has(i)) continue;
+        gaps.push({ sourcePage: c.relPath, targetPage: ref.targetSlug + '.md', entityName: ref.name, sourceTitle: c.title });
+      }
+    });
+    return gaps;
+  }
+}
+
+/** Scan a brain directory for back-link gaps (synchronous; see findBacklinkGapsAsync for the yielding form). */
+export function findBacklinkGaps(brainDir: string): BacklinkGap[] {
+  const scan = new BacklinkGapScan(brainDir);
+  for (const _ of scan.pass1()) { /* drain */ }
+  for (const _ of scan.pass2()) { /* drain */ }
+  return scan.gaps();
+}
+
+/**
+ * The same scan, yielding to the event loop every BACKLINKS_YIELD_EVERY files
+ * so timers (the progress heartbeat, the worker RSS watchdog) run mid-scan.
+ */
+export async function findBacklinkGapsAsync(brainDir: string): Promise<BacklinkGap[]> {
+  const scan = new BacklinkGapScan(brainDir);
+  const yieldNow = () => new Promise<void>(resolve => setImmediate(resolve));
+  for (const pass of [scan.pass1(), scan.pass2()]) {
+    let n = 0;
+    for (const _ of pass) {
+      if (++n % BACKLINKS_YIELD_EVERY === 0) await yieldNow();
+    }
+    await yieldNow();
+  }
+  return scan.gaps();
 }
 
 /** Per-run outcome of the fixer: entries inserted + per-file skip reasons. */
@@ -159,37 +265,54 @@ function firstEditBlockingError(content: string, filePath: string): string | nul
 }
 
 /**
- * Insert a timeline entry into the body of `content`, never touching bytes
- * before `bodyStart`. The `## Timeline` heading is matched only as a real
- * heading line at/after bodyStart (CRLF-tolerant), so a `## Timeline` string
- * inside YAML frontmatter, a `### Timeline` sub-heading, or a
- * `## Timeline (2026)` variant never anchors the insertion. With multiple real
- * headings, the FIRST one wins deterministically (post-validation guards the
- * result either way). Exported for direct unit tests.
+ * Insert an undated back-link into a dedicated `## Referenced by` section,
+ * never touching bytes before `bodyStart` and never inserting into the
+ * timeline region. Existing timeline sentinels take precedence over bare
+ * `## Timeline` / `## History` headings.
  */
-export function insertTimelineEntry(content: string, bodyStart: number, entry: string): string {
+export function insertBacklinkEntry(content: string, bodyStart: number, entry: string): string {
   const bodySlice = content.slice(bodyStart);
-  const headingMatch = /^## Timeline[ \t]*\r?$/m.exec(bodySlice);
-
-  if (!headingMatch) {
-    // No real Timeline heading in the body — append a fresh section.
-    return content.trimEnd() + '\n\n## Timeline\n\n' + entry + '\n';
+  const lines = bodySlice.split('\n');
+  const splitIndex = findTimelineSplitIndex(lines);
+  let timelineStart = content.length;
+  if (splitIndex >= 0) {
+    timelineStart = bodyStart;
+    for (let i = 0; i < splitIndex; i++) timelineStart += lines[i].length + 1;
+  } else {
+    const bareTimeline = /^## (?:Timeline|History)[ \t]*\r?$/im.exec(bodySlice);
+    if (bareTimeline) timelineStart = bodyStart + bareTimeline.index;
   }
 
-  const headingAbs = bodyStart + headingMatch.index;
-  const headingLineEnd = content.indexOf('\n', headingAbs);
-  const sectionStart = headingLineEnd === -1 ? content.length : headingLineEnd + 1;
+  const beforeTimeline = content.slice(bodyStart, timelineStart);
+  const headingMatch = /^## Referenced by[ \t]*\r?$/im.exec(beforeTimeline);
+  const eol = bodySlice.includes('\r\n') ? '\r\n' : '\n';
 
-  const nextHeading = /^## /m.exec(content.slice(sectionStart));
-  if (nextHeading) {
-    const insertAt = sectionStart + nextHeading.index;
-    return content.slice(0, insertAt) + entry + '\n' + content.slice(insertAt);
+  if (headingMatch) {
+    const headingAbs = bodyStart + headingMatch.index;
+    const headingLineEnd = content.indexOf('\n', headingAbs);
+    const sectionStart = headingLineEnd === -1 ? content.length : headingLineEnd + 1;
+    const nextHeading = /^##\s+\S/m.exec(content.slice(sectionStart, timelineStart));
+    const sectionEnd = nextHeading ? sectionStart + nextHeading.index : timelineStart;
+    const suffix = content.slice(sectionEnd);
+    const updatedSection = content.slice(0, sectionEnd).trimEnd() + eol + entry + eol;
+    return suffix ? updatedSection + eol + suffix : updatedSection;
   }
-  return content.trimEnd() + '\n' + entry + '\n';
+
+  const prefix = content.slice(0, timelineStart).trimEnd();
+  const suffix = content.slice(timelineStart);
+  const section = `${prefix}${prefix ? eol + eol : ''}## Referenced by${eol}${eol}${entry}${eol}`;
+  return suffix ? section + eol + suffix : section;
 }
 
 /**
- * Fix back-link gaps by inserting timeline entries into target pages.
+ * @deprecated Compat alias whose name predates the undated 'Referenced by'
+ * behavior (entries are no longer dated timeline lines). Kept for downstream
+ * imports; new code uses insertBacklinkEntry.
+ */
+export const insertTimelineEntry = insertBacklinkEntry;
+
+/**
+ * Fix back-link gaps by inserting undated entries into target pages.
  *
  * Safety pipeline per target file (each failure isolates to that file and is
  * reported in `skipped` — one bad page can't kill the batch or corrupt itself):
@@ -204,7 +327,6 @@ export async function fixBacklinkGaps(
   dryRun: boolean = false,
   opts?: { lockRoot?: string },
 ): Promise<BacklinkFixOutcome> {
-  const today = new Date().toISOString().slice(0, 10);
   const outcome: BacklinkFixOutcome = { fixed: 0, skipped: [] };
 
   // Group gaps by target page to batch writes
@@ -234,6 +356,13 @@ export async function fixBacklinkGaps(
         }
 
         const bodyStart = frontmatterBodyOffset(content);
+        if (bodyStart === 0 && validatorFrontmatterFence(content.split('\n')).opens) {
+          outcome.skipped.push({
+            page: targetPage,
+            reason: 'frontmatter has no closing --- at the start of a line — file left untouched',
+          });
+          return;
+        }
         let inserted = 0;
         for (const gap of targetGaps) {
           // Compute relative path from target to source
@@ -242,8 +371,8 @@ export async function fixBacklinkGaps(
           const relPrefix = '../'.repeat(depth);
           const relPath = relPrefix + gap.sourcePage;
 
-          const entry = buildBacklinkEntry(gap.sourceTitle, relPath, today);
-          content = insertTimelineEntry(content, bodyStart, entry);
+          const entry = buildBacklinkEntry(gap.sourceTitle, relPath);
+          content = insertBacklinkEntry(content, bodyStart, entry);
           inserted++;
         }
 
@@ -292,6 +421,8 @@ export interface BacklinksResult {
   /** Pages the fixer refused to touch (invalid frontmatter, lock/write errors). */
   skipped_invalid?: number;
   skipped_pages?: Array<{ page: string; reason: string }>;
+  /** The gaps the scan found, so the CLI prints them without a second walk (#6438). */
+  gaps?: BacklinkGap[];
 }
 
 export interface ParsedBacklinksArgs {
@@ -340,15 +471,28 @@ export async function runBacklinksCore(opts: BacklinksOpts): Promise<BacklinksRe
   if (!existsSync(opts.dir)) {
     throw new Error(`Directory not found: ${opts.dir}`);
   }
+  // #5341: the fixer writes markdown files directly, which a managed
+  // canonical worktree refuses page by page. Refuse once, before the scan,
+  // and for --dry-run too, so a preview never claims fixes that cannot apply.
+  if (opts.action === 'fix') {
+    const { isManagedFilesystemPath } = await import('../core/persistence/filesystem-guard.ts');
+    if (isManagedFilesystemPath(opts.dir)) {
+      throw new Error(
+        `check-backlinks fix is not supported on a managed canonical worktree (${opts.dir}): it writes markdown files directly, ` +
+        'and managed brains accept file changes only through the persistence coordinator. ' +
+        '`gbrain check-backlinks check` still reports the gaps; the graph extractor already stores these links as edges.',
+      );
+    }
+  }
 
-  // findBacklinkGaps is a sync double-walk of the brain dir. On 50K-page
-  // brains that can take seconds — heartbeat so agents see we're working.
+  // The scan streams the brain dir (#6438) and yields every few files so
+  // this heartbeat and the worker's RSS watchdog fire while it runs.
   const progress = createProgress(cliOptsToProgressOptions(getCliOptions()));
   progress.start('backlinks.scan');
   const stopHb = startHeartbeat(progress, 'walking pages for missing back-links…');
   let gaps: BacklinkGap[];
   try {
-    gaps = findBacklinkGaps(opts.dir);
+    gaps = await findBacklinkGapsAsync(opts.dir);
   } finally {
     stopHb();
     progress.finish();
@@ -376,9 +520,10 @@ export async function runBacklinksCore(opts: BacklinksOpts): Promise<BacklinksRe
       dryRun: !!opts.dryRun,
       skipped_invalid: fixOutcome.skipped.length,
       skipped_pages: fixOutcome.skipped,
+      gaps,
     };
   }
-  return { action: opts.action, gaps_found: gaps.length, fixed: 0, pages_affected: pagesAffected, dryRun: !!opts.dryRun };
+  return { action: opts.action, gaps_found: gaps.length, fixed: 0, pages_affected: pagesAffected, dryRun: !!opts.dryRun, gaps };
 }
 
 export async function runBacklinks(args: string[]) {
@@ -411,8 +556,7 @@ export async function runBacklinks(args: string[]) {
     return;
   }
   if (result.action === 'check') {
-    // Re-walk for user-facing output (core returns counts, CLI shows detail).
-    const gaps = findBacklinkGaps(brainDir);
+    const gaps = result.gaps ?? [];
     console.log(`Found ${gaps.length} missing back-link(s):\n`);
     for (const gap of gaps) {
       console.log(`  ${gap.targetPage} <- ${gap.sourcePage}`);

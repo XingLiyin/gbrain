@@ -1,6 +1,6 @@
 # `gbrain eval takes-quality` — reproducible cross-modal quality eval
 
-v0.32+ ships a CI-able quality gate for the takes layer. Three frontier models
+`gbrain eval takes-quality` is a CI-able quality gate for the takes layer. Three frontier models
 score a sample of takes against a 5-dimension rubric, the runner aggregates to
 PASS / FAIL / INCONCLUSIVE, and the receipt persists to `eval_takes_quality_runs`
 so a follow-up `trend` or `regress` can compare against history.
@@ -17,7 +17,7 @@ bumps the version.
 | `gbrain eval takes-quality run [flags]` | yes (samples takes) | 0 PASS, 1 FAIL, 2 INCONCLUSIVE |
 | `gbrain eval takes-quality replay <receipt>` | **no** (disk-only) | 0 PASS, 1 FAIL, 2 INCONCLUSIVE |
 | `gbrain eval takes-quality trend [flags]` | yes (reads runs table) | 0 |
-| `gbrain eval takes-quality regress --against <receipt>` | yes | 0 OK, 1 regression |
+| `gbrain eval takes-quality regress --against <receipt>` | yes | 0 OK, 1 regression, 2 INCONCLUSIVE (fresh run was inconclusive; no comparison) |
 
 `replay` is the only mode that runs without `DATABASE_URL` — it reads the
 receipt file from disk and re-renders it. The other modes need the brain.
@@ -29,9 +29,9 @@ receipt file from disk and re-renders it. The other modes need the brain.
 | `--limit N` | 100 | Random sample of N takes from the brain. |
 | `--cycles N` | 3 (TTY) / 1 (non-TTY) | Up to N panel calls before giving up; early-stop on PASS or INCONCLUSIVE. |
 | `--budget-usd N` | unset | Abort before next call's projected cost would exceed cap. Models without a `pricing.ts` entry fail loud rather than silently blowing the budget. |
-| `--source db|fs` | `db` | `fs` is reserved for v0.33+. |
+| `--source db|fs` | `db` | `fs` is reserved; the runner refuses it and asks for `--source db`. |
 | `--slug-prefix P` | unset | Filter takes to pages whose slug starts with P. |
-| `--models a,b,c` | `openai:gpt-5.2,anthropic:claude-opus-4-7,google:gemini-2.0-flash` | Comma-separated panel. |
+| `--models a,b,c` | `google:gemini-4-neon,anthropic:claude-opus-5-5,deepseek:deepseek-v4-pro` | Comma-separated panel (default spans 3 distinct providers). At least 2 panel models need a configured provider key; otherwise the run returns a zero-call `inconclusive` receipt (exit 2) naming the missing keys before calling any judge. With 2 of 3 usable, only those judges are priced and called, and the third is recorded in `errors` as `provider_unavailable`. |
 | `--json` | off | Emit the full receipt to stdout. |
 
 ## Receipt JSON shape (`schema_version: 1`)
@@ -50,7 +50,7 @@ receipt file from disk and re-renders it. The other modes need the brain.
   },
   "prompt_sha8": "abcd1234",
   "models_sha8": "abcd1234",
-  "models": ["openai:gpt-5.2", "anthropic:claude-opus-4-7", "google:gemini-2.0-flash"],
+  "models": ["google:gemini-4-neon", "anthropic:claude-opus-5-5", "deepseek:deepseek-v4-pro"],
   "cycles_run": 3,
   "successes_per_cycle": [3, 3, 2],
   "verdict": "pass",
@@ -65,7 +65,12 @@ receipt file from disk and re-renders it. The other modes need the brain.
   "cost_usd": 1.85,
   "improvements": ["..."],
   "errors": [],
-  "verdictMessage": "PASS: every dim mean >=7 and min >=5 ..."
+  "verdictMessage": "PASS: every dim mean >=7 and min >=5 ...",
+  "protocol_version": 2,
+  "correction_selection_rule": "corrected_if_valid",
+  "corrections": [
+    { "cycle": 0, "modelId": "deepseek:deepseek-v4-pro", "first_error": "incomplete_scores: missing dim(s) [accuracy]", "corrected": "valid" }
+  ]
 }
 ```
 
@@ -87,9 +92,25 @@ receipt file from disk and re-renders it. The other modes need the brain.
 - `verdict` — `pass` if every dim mean >= 7 AND every dim min across
   contributing models >= 5; `fail` otherwise; `inconclusive` if fewer than
   2/3 models contributed complete scores.
-- `cost_usd` — sum of per-call cost via `pricing.ts`. Unknown models when
-  `--budget-usd` is set produce a `PricingNotFoundError` before any call
-  fires.
+- `protocol_version` — the eval protocol (absent on older receipts, read as
+  1). Protocol 2 runs every judge with thinking off (so a judge-sized output
+  cap is not spent on reasoning) and re-asks a malformed slot once. `regress`
+  lists a protocol change among the dissimilar inputs.
+- `corrections` — one entry per slot whose reply was malformed: unparseable
+  (`parse_failed`, including an empty reply) or missing a dimension
+  (`incomplete_scores`). The same model gets the same sample once more with
+  the validator's error appended. `first_error` is the first attempt's
+  failure; `corrected` is `valid`, `invalid` (with `corrected_error`), or
+  `null` when the correction was not sent (`skipped_reason`: `budget` when the
+  cap could not cover it, `aborted`). Under `correction_selection_rule:
+  corrected_if_valid` a corrected reply replaces the first attempt only when
+  it validates. Provider errors and valid low scores are never re-asked.
+  Correction calls count toward `cost_usd` and the budget cap.
+- `cost_usd` — sum of per-call cost via `pricing.ts` (a rate registered with
+  `gbrain pricing set`, else the canonical table). An unpriced model with
+  `--budget-usd` set refuses with `no_pricing` before any call fires; its fix
+  is `gbrain pricing set <model> --input <usd/1M> --output <usd/1M> --source
+  <url>`. Without a cap it runs with a warning and its spend is not counted.
 
 ## Receipt persistence
 
@@ -99,8 +120,11 @@ as a best-effort artifact. The DB row carries the full receipt JSON in the
 `receipt_json` JSONB column, so when the disk artifact is gone, `replay`
 can still reconstruct via `loadReceiptFromDb`.
 
-The 4-sha primary key is unique (`UNIQUE` constraint) so re-running an
-identical eval is `INSERT ... ON CONFLICT DO NOTHING` — idempotent.
+The 4-sha primary key is unique (`UNIQUE` constraint), so re-running an
+identical eval keeps the stored row, except that a stored `inconclusive` row
+is replaced by a later `pass` or `fail` run with the same four shas. A
+zero-call `inconclusive` run (too few usable judges, `cycles_run: 0`) is
+not persisted to the DB or disk.
 
 ## Trend output
 
@@ -137,12 +161,13 @@ gbrain eval takes-quality regress --against .ci/takes-quality-baseline.json \
   --threshold 0.5
 # exit 0 → no regression past threshold
 # exit 1 → some dim dropped > 0.5; CI fails
+# exit 2 → the fresh run was inconclusive; no comparison was made
 ```
 
 The threshold is the per-dim-mean drop counting as regression. Default 0.5.
 Regress reuses the **same** model panel + slug prefix + source as the prior
 receipt for an apples-to-apples compare. Diffs in `corpus_sha8` /
-`prompt_sha8` / `rubric_sha8` are surfaced as informational warnings (the
+`prompt_sha8` / `rubric_sha8` / `protocol_version` are surfaced as informational warnings (the
 runner doesn't refuse — that's the caller's call).
 
 ## Contract stability

@@ -9,7 +9,7 @@
  */
 
 import type { Operation } from './contract.ts';
-import { sourceScopeOpts } from './context.ts';
+import { readPolicyOpts } from './context.ts';
 
 // ──────────────────────────────────────────────────────────────────────
 // v0.40.6.0 Schema Cathedral v3 — 9 new MCP ops for the agent on-ramp.
@@ -27,17 +27,20 @@ import { sourceScopeOpts } from './context.ts';
 
 const get_active_schema_pack: Operation = {
   name: 'get_active_schema_pack',
-  description: 'v0.40.6.0: cheap identity packet for the active schema pack. Returns {pack_name, version, sha8, page_types_count, link_types_count, primitive_summary, source_tier}. Useful for agents to know which pack they are operating against without paying full manifest load cost.',
+  mutating: false,
+  idempotent: true,
+  outputRedaction: 'no_stored_text',
+  description: 'Cheap identity packet for the active schema pack. Returns {pack_name, version, sha8, page_types_count, link_types_count, primitive_summary, source_tier}. Useful for agents to know which pack they are operating against without paying full manifest load cost.',
   params: {},
   scope: 'read',
   handler: async (ctx) => {
     const { loadActivePack, resolveActivePackNameOnly } = await import('../schema-pack/load-active.ts');
-    const { loadConfig } = await import('../config.ts');
-    const cfg = loadConfig();
-    const sourceOpts: Record<string, unknown> = {};
-    if (ctx.sourceId) sourceOpts.sourceId = ctx.sourceId;
-    const resolution = resolveActivePackNameOnly({ cfg, remote: ctx.remote ?? true, ...sourceOpts });
-    const pack = await loadActivePack({ cfg, remote: ctx.remote ?? true, ...sourceOpts });
+    const { engineSchemaInput } = await import('../schema-pack/engine-resolution.ts');
+    // #3792/#7942: the DB-plane tiers (brain-wide and the caller source's
+    // override) so this packet reports the pack writes validate against.
+    const input = await engineSchemaInput(ctx.engine, { remote: ctx.remote ?? true, sourceId: ctx.sourceId });
+    const resolution = resolveActivePackNameOnly(input);
+    const pack = await loadActivePack(input);
     const primitiveSummary: Record<string, number> = {};
     for (const t of pack.manifest.page_types) {
       primitiveSummary[t.primitive] = (primitiveSummary[t.primitive] ?? 0) + 1;
@@ -57,7 +60,10 @@ const get_active_schema_pack: Operation = {
 
 const list_schema_packs: Operation = {
   name: 'list_schema_packs',
-  description: 'v0.40.6.0: list installed schema packs (bundled + user-installed). Returns {bundled: string[], installed: string[]}. Read-only directory listing.',
+  mutating: false,
+  idempotent: true,
+  outputRedaction: 'no_stored_text',
+  description: 'List installed schema packs (bundled + user-installed). Returns {bundled: string[], installed: string[]}. Read-only directory listing.',
   params: {},
   scope: 'read',
   handler: async (_ctx) => {
@@ -82,38 +88,53 @@ const list_schema_packs: Operation = {
 
 const schema_stats: Operation = {
   name: 'schema_stats',
-  description: 'v0.40.6.0: per-type page counts + typed-coverage from the DB. Returns {schema_version:1, pack_identity, aggregate, per_source, dead_prefixes}. Multi-source aware via ctx.sourceId/allowedSources.',
+  mutating: false,
+  idempotent: true,
+  outputRedaction: 'no_stored_text',
+  description: 'Per-type page counts + typed-coverage from the DB. Returns {schema_version:1, pack_identity, aggregate, per_source, dead_prefixes}. Multi-source aware via ctx.sourceId/allowedSources.',
   params: {},
   scope: 'read',
   handler: async (ctx) => {
     const { runStatsCore } = await import('../schema-pack/stats.ts');
-    const scope = sourceScopeOpts(ctx);
-    const opts: { sourceId?: string; sourceIds?: string[] } = {};
-    if (scope.sourceIds && scope.sourceIds.length > 0) opts.sourceIds = scope.sourceIds;
-    else if (scope.sourceId) opts.sourceId = scope.sourceId;
+    const policy = await readPolicyOpts(ctx);
+    const opts: { sourceId?: string; sourceIds?: string[]; excludePrivate?: boolean } = {};
+    if (policy.sourceIds !== undefined) opts.sourceIds = policy.sourceIds;
+    else if (policy.sourceId) opts.sourceId = policy.sourceId;
+    if (policy.excludePrivate) opts.excludePrivate = true;
     return runStatsCore(ctx, opts);
   },
 };
 
 const schema_lint: Operation = {
   name: 'schema_lint',
-  description: 'v0.40.6.0: lint the active (or named) schema pack. File-plane rules only over MCP — the with_db option is rejected for remote callers (DB-aware rules require local CLI). Returns {ok, errors, warnings} structured report.',
+  mutating: false,
+  idempotent: true,
+  outputRedaction: 'no_stored_text',
+  description: 'Lint the active (or named) schema pack. File-plane rules only over MCP — the with_db option is rejected for remote callers (DB-aware rules require local CLI). Returns {ok, errors, warnings} structured report.',
   params: {
     pack: { type: 'string', description: 'Pack name (default: active pack)' },
   },
   scope: 'read',
   handler: async (ctx, p) => {
     const { runAllLintRules } = await import('../schema-pack/lint-rules.ts');
-    const { loadActivePack } = await import('../schema-pack/load-active.ts');
-    const { loadConfig, gbrainPath } = await import('../config.ts');
+    const { resolveLoadedPack } = await import('../schema-pack/load-active.ts');
+    const { gbrainPath } = await import('../config.ts');
     const { existsSync } = await import('node:fs');
     const { join } = await import('node:path');
-    const cfg = loadConfig();
     let manifest;
     if (p.pack) {
       // Locate by name without trust-gating per-call schema_pack opt
       // (that's a separate axis — this is just file lookup).
       const packName = p.pack as string;
+      // SECURITY: `pack` is caller-supplied on a remote-reachable read op and
+      // is joined into a filesystem path below — an unguarded '../'-shaped
+      // name escapes $GBRAIN_HOME/schema-packs/ (existence oracle + arbitrary
+      // pack.yaml parse). Reuse the SAME name guard the mutate path uses
+      // (isValidPackName in schema-pack/mutate.ts) BEFORE any join.
+      // Anti-enumeration: invalid names answer EXACTLY like missing packs
+      // (pack_not_found, no path echo), never a distinct "bad name" shape.
+      const { isValidPackName } = await import('../schema-pack/mutate.ts');
+      if (!isValidPackName(packName)) return { error: 'pack_not_found', pack: packName };
       const candidates = ['pack.yaml', 'pack.yml', 'pack.json'];
       let path: string | null = null;
       for (const c of candidates) {
@@ -122,10 +143,13 @@ const schema_lint: Operation = {
       }
       if (!path) return { error: 'pack_not_found', pack: packName };
       const { loadPackFromFile: loader } = await import('../schema-pack/loader.ts');
-      manifest = loader(path);
+      // #4373: lint the MERGED manifest so extends-inherited page types
+      // count as declared — parity with the active-pack branch below.
+      manifest = (await resolveLoadedPack(loader(path))).manifest;
     } else {
-      const resolved = await loadActivePack({ cfg, remote: ctx.remote ?? true, sourceId: ctx.sourceId });
-      manifest = resolved.manifest;
+      // #4653/#7942: the DB-plane tiers, same resolution get_active_schema_pack does.
+      const { loadActivePackForEngine } = await import('../schema-pack/engine-resolution.ts');
+      manifest = (await loadActivePackForEngine(ctx.engine, { remote: ctx.remote ?? true, sourceId: ctx.sourceId })).manifest;
     }
     // File-plane only over MCP; the engine-aware --with-db opt-in is
     // CLI-only (Phase 5 wiring). MCP callers get the 9 file-plane rules.
@@ -135,14 +159,16 @@ const schema_lint: Operation = {
 
 const schema_graph: Operation = {
   name: 'schema_graph',
-  description: 'v0.40.6.0: schema pack graph as JSON edges. Returns {nodes: [{name, primitive}], edges: [{from, verb, to}]} derived from link_types inference + frontmatter_links.',
+  mutating: false,
+  idempotent: true,
+  outputRedaction: 'no_stored_text',
+  description: 'Schema pack graph as JSON edges. Returns {nodes: [{name, primitive}], edges: [{from, verb, to}]} derived from link_types inference + frontmatter_links.',
   params: {},
   scope: 'read',
   handler: async (ctx) => {
-    const { loadActivePack } = await import('../schema-pack/load-active.ts');
-    const { loadConfig } = await import('../config.ts');
-    const cfg = loadConfig();
-    const pack = await loadActivePack({ cfg, remote: ctx.remote ?? true, sourceId: ctx.sourceId });
+    const { loadActivePackForEngine } = await import('../schema-pack/engine-resolution.ts');
+    // #4653/#7942: the DB-plane tiers, same resolution get_active_schema_pack does.
+    const pack = await loadActivePackForEngine(ctx.engine, { remote: ctx.remote ?? true, sourceId: ctx.sourceId });
     const nodes = pack.manifest.page_types.map((t) => ({ name: t.name, primitive: t.primitive }));
     const edges: Array<{ from: string; verb: string; to: string }> = [];
     for (const lt of pack.manifest.link_types) {
@@ -163,16 +189,18 @@ const schema_graph: Operation = {
 
 const schema_explain_type: Operation = {
   name: 'schema_explain_type',
-  description: 'v0.40.6.0: resolved settings for a single page_type in the active pack. Returns {pack, type, primitive, path_prefixes, aliases, extractable, expert_routing}.',
+  mutating: false,
+  idempotent: true,
+  outputRedaction: 'no_stored_text',
+  description: 'Resolved settings for a single page_type in the active pack. Returns {pack, type, primitive, path_prefixes, aliases, extractable, expert_routing}.',
   params: {
     type: { type: 'string', required: true, description: 'Page type name to explain' },
   },
   scope: 'read',
   handler: async (ctx, p) => {
-    const { loadActivePack } = await import('../schema-pack/load-active.ts');
-    const { loadConfig } = await import('../config.ts');
-    const cfg = loadConfig();
-    const pack = await loadActivePack({ cfg, remote: ctx.remote ?? true, sourceId: ctx.sourceId });
+    const { loadActivePackForEngine } = await import('../schema-pack/engine-resolution.ts');
+    // #4653/#7942: the DB-plane tiers, same resolution get_active_schema_pack does.
+    const pack = await loadActivePackForEngine(ctx.engine, { remote: ctx.remote ?? true, sourceId: ctx.sourceId });
     const found = pack.manifest.page_types.find((t) => t.name === p.type);
     if (!found) return { error: 'type_not_found', type: p.type as string, pack: pack.manifest.name };
     return { schema_version: 1, pack: pack.manifest.name, type: found };
@@ -181,42 +209,34 @@ const schema_explain_type: Operation = {
 
 const schema_review_orphans: Operation = {
   name: 'schema_review_orphans',
-  description: 'v0.40.6.0: list pages with no active-pack type match. Returns {orphan_count, orphans: [{slug, source_id}]}.',
+  mutating: false,
+  idempotent: true,
+  outputRedaction: 'no_stored_text',
+  description: 'List pages with no active-pack type match. Returns {orphan_count, orphans: [{slug, source_id}]}.',
   params: {
     limit: { type: 'number', description: 'Max orphans to return (default 100)' },
   },
   scope: 'read',
   handler: async (ctx, p) => {
     const limit = Math.max(1, Math.min(10000, (p.limit as number) ?? 100));
-    const scope = sourceScopeOpts(ctx);
-    let where = `WHERE deleted_at IS NULL AND (type IS NULL OR type = '')`;
-    const params: unknown[] = [];
-    if (scope.sourceIds && scope.sourceIds.length > 0) {
-      where += ` AND source_id = ANY($1::text[])`;
-      params.push(scope.sourceIds);
-    } else if (scope.sourceId) {
-      where += ` AND source_id = $1`;
-      params.push(scope.sourceId);
-    }
+    const { loadActivePackBestEffort } = await import('../schema-pack/best-effort.ts');
+    const { findTypeOrphans } = await import('../schema-pack/review.ts');
+    const { isMissingSchemaObject } = await import('../utils.ts');
+    const pack = await loadActivePackBestEffort(ctx);
     try {
-      const rows = await ctx.engine.executeRaw<{ slug: string; source_id: string }>(
-        `SELECT slug, COALESCE(source_id, 'default') AS source_id FROM pages ${where} ORDER BY source_id, slug LIMIT ${limit}`,
-        params,
-      );
-      return {
-        schema_version: 1,
-        orphan_count: rows.length,
-        orphans: rows.map((r) => ({ slug: r.slug, source_id: r.source_id })),
-      };
-    } catch {
-      return { schema_version: 1, orphan_count: 0, orphans: [] };
+      return { schema_version: 1, ...await findTypeOrphans(ctx.engine, pack?.manifest ?? null, await readPolicyOpts(ctx), limit) };
+    } catch (err) {
+      if (isMissingSchemaObject(err, 'table', 'pages')) return { schema_version: 1, orphan_count: 0, orphans: [], undeclared_types: [], pack: pack?.manifest.name ?? null, truncated: false };
+      throw err;
     }
   },
 };
 
 const schema_apply_mutations: Operation = {
   name: 'schema_apply_mutations',
-  description: 'v0.40.7.0: batched schema pack mutation. ATOMIC: every mutation is validated against an in-memory manifest first, and the pack file is written to disk at most once, after the FULL batch has proven valid — so a failure at any point leaves the pack file byte-identical to its pre-batch state (never a partial write). Audit log records one batch_id. Admin scope; NOT localOnly so remote agents (your OpenClaw, etc.) can author packs over normal MCP. Mutation shape per ApplyMutationsRequest type — supports add_type / remove_type / update_type / add_alias / remove_alias / add_prefix / remove_prefix / add_link_type / remove_link_type / set_extractable / set_expert_routing.',
+  idempotent: false,
+  outputRedaction: 'no_stored_text',
+  description: 'Batched schema pack mutation. ATOMIC: every mutation is validated against an in-memory manifest first, and the pack file is written to disk at most once, after the FULL batch has proven valid — so a failure at any point leaves the pack file byte-identical to its pre-batch state (never a partial write). Audit log records one batch_id. Admin scope; NOT localOnly so remote agents (your OpenClaw, etc.) can author packs over normal MCP. Mutation shape per ApplyMutationsRequest type — supports add_type / remove_type / update_type / add_alias / remove_alias / add_prefix / remove_prefix / add_link_type / remove_link_type / set_extractable / set_expert_routing.',
   params: {
     pack: { type: 'string', required: true, description: 'Pack to mutate (must not be bundled)' },
     mutations: {
@@ -285,7 +305,9 @@ const schema_apply_mutations: Operation = {
 
 const reload_schema_pack: Operation = {
   name: 'reload_schema_pack',
-  description: 'v0.40.6.0: flush the in-process schema pack cache so the next loadActivePack re-reads from disk. Cascades through extends-chain (codex C6). Admin scope; NOT localOnly. Returns {invalidated: string[]}.',
+  idempotent: true,
+  outputRedaction: 'no_stored_text',
+  description: 'Flush the in-process schema pack cache so the next loadActivePack re-reads from disk. Cascades through the extends chain. Admin scope; NOT localOnly. Returns {invalidated: string[]}.',
   params: {
     pack: { type: 'string', description: 'Pack name to invalidate (omit to flush all)' },
   },

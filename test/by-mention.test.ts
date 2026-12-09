@@ -23,6 +23,8 @@
  *   15. Determinism across 10 calls
  *   16. Self-link guard (D13)
  *   17. Cross-source guard
+ *   17b. Cross-source guard lifts under allowCrossSource
+ *   17c. Own-source same-name twin outranks the cross-source twin
  *   18. Hardcoded type filter (meeting NOT in gazetteer)
  *   19. Min-length + ignore-list interaction
  *   20. Code-block + token interaction
@@ -83,6 +85,21 @@ function gazetteerFromEntries(entries: Omit<GazetteerEntry, 'tokens'>[]): Gazett
 // ============================================================
 
 describe('findMentionedEntities — pure cases', () => {
+  test('text inside HTML comments is never a mention: a gbrain fence marker does not link a page titled gbrain (#6740)', () => {
+    const g = gazetteerFromEntries([
+      { slug: 'projects/gbrain', source_id: 'default', title: 'gbrain' },
+      { slug: 'companies/acme', source_id: 'default', title: 'Acme Example' },
+    ]);
+    const body = '## Facts\n<!--- gbrain:facts:begin -->\n| claim |\n<!--- gbrain:facts:end -->\n<!-- Acme Example owns this -->\nNotes.';
+    expect(findMentionedEntities(body, g, { fromSlug: 'notes/n1', fromSourceId: 'default' })).toEqual([]);
+    const prose = '<!-- Acme Example --> We shipped gbrain with Acme Example.';
+    const mentions = findMentionedEntities(prose, g, { fromSlug: 'notes/n1', fromSourceId: 'default' });
+    expect(mentions.map(m => [m.slug, m.offset])).toEqual([
+      ['projects/gbrain', prose.indexOf('gbrain')],
+      ['companies/acme', prose.lastIndexOf('Acme Example')],
+    ]);
+  });
+
   test('1. single-token title match', () => {
     const g = gazetteerFromEntries([
       { slug: 'companies/acme', source_id: 'default', title: 'Acme' },
@@ -244,6 +261,97 @@ describe('findMentionedEntities — pure cases', () => {
     expect(mentions).toEqual([]);
   });
 
+  test('17b. cross-source guard lifts under allowCrossSource — mention carries the entity\'s own source_id', () => {
+    const g = gazetteerFromEntries([
+      { slug: 'companies/acme', source_id: 'team-b', title: 'Acme' },
+    ]);
+    const opts = { fromSlug: 'writing/post-1', fromSourceId: 'team-a' };
+    expect(findMentionedEntities('We met Acme today.', g, opts)).toEqual([]);
+    const mentions = findMentionedEntities('We met Acme today.', g, { ...opts, allowCrossSource: true });
+    expect(mentions).toHaveLength(1);
+    expect(mentions[0]!.slug).toBe('companies/acme');
+    expect(mentions[0]!.source_id).toBe('team-b');
+  });
+
+  test('17c. same-name twin in the scanning page\'s own source outranks the cross-source twin', () => {
+    // Bucket order is length-only, so the foreign twin sits first: without the
+    // own-source preference the guard drops the mention (allowCrossSource off)
+    // or links the foreign page (allowCrossSource on).
+    const g = gazetteerFromEntries([
+      { slug: 'companies/acme', source_id: 'team-b', title: 'Acme' },
+      { slug: 'companies/acme-local', source_id: 'team-a', title: 'Acme' },
+    ]);
+    for (const allowCrossSource of [false, true]) {
+      const mentions = findMentionedEntities('We met Acme today.', g, {
+        fromSlug: 'writing/post-1', fromSourceId: 'team-a', allowCrossSource,
+      });
+      expect(mentions).toHaveLength(1);
+      expect(mentions[0]!.slug).toBe('companies/acme-local');
+      expect(mentions[0]!.source_id).toBe('team-a');
+    }
+  });
+
+  // Slug uniqueness is (source_id, slug): with the cross-source guard lifted,
+  // a foreign page that merely shares the scanning page's slug is a real
+  // target, not a self-link.
+  test('17d. allowCrossSource — foreign namesakes of the scanning page are not self-links', () => {
+    const g = gazetteerFromEntries([
+      { slug: 'entities/shared', source_id: 'team-b', title: 'Beta Entity' },
+      { slug: 'entities/shared', source_id: 'team-c', title: 'Gamma Entity' },
+    ]);
+    const mentions = findMentionedEntities('Beta Entity met Gamma Entity.', g, {
+      fromSlug: 'entities/shared', fromSourceId: 'team-a', allowCrossSource: true,
+    });
+    expect(mentions.map(({ source_id, slug }) => [source_id, slug])).toEqual([
+      ['team-b', 'entities/shared'],
+      ['team-c', 'entities/shared'],
+    ]);
+  });
+
+  // #6158 / #4845: a connector renders its contacts as near-empty person pages in its own source. With
+  // cross_source on, a mention in that source binds to the canonical twin elsewhere, not the stub; with it
+  // off the own-source posture is unchanged; two foreign twins (no same-slug one) keep the stub (honest tie).
+  test('17f. a connector contact stub yields to the one canonical twin under allowCrossSource only', () => {
+    const g = gazetteerFromEntries([
+      { slug: 'people/dana-example', source_id: 'gmail-a', title: 'Dana Example', connector_stub: true },
+      { slug: 'people/dana-example', source_id: 'workspace', title: 'Dana Example' },
+    ]);
+    const opts = { fromSlug: 'emails/2026/08/thread-1', fromSourceId: 'gmail-a' };
+    expect(findMentionedEntities('Call with Dana Example.', g, opts)).toEqual([expect.objectContaining({ slug: 'people/dana-example', source_id: 'gmail-a' })]);
+    expect(findMentionedEntities('Call with Dana Example.', g, { ...opts, allowCrossSource: true }))
+      .toEqual([expect.objectContaining({ slug: 'people/dana-example', source_id: 'workspace' })]);
+    const tie = gazetteerFromEntries([
+      { slug: 'people/dana-example', source_id: 'gmail-a', title: 'Dana Example', connector_stub: true },
+      { slug: 'people/dana-e', source_id: 'workspace', title: 'Dana Example' },
+      { slug: 'people/dana-example-2', source_id: 'notes', title: 'Dana Example' },
+    ]);
+    expect(findMentionedEntities('Call with Dana Example.', tie, { ...opts, allowCrossSource: true }))
+      .toEqual([expect.objectContaining({ slug: 'people/dana-example', source_id: 'gmail-a' })]);
+    // A third source's page mentioning the name binds to the canonical twin, not the stub the bucket sorts first.
+    expect(findMentionedEntities('Call with Dana Example.', g, { fromSlug: 'notes/x', fromSourceId: 'notes', allowCrossSource: true }))
+      .toEqual([expect.objectContaining({ slug: 'people/dana-example', source_id: 'workspace' })]);
+    const stubOnly = gazetteerFromEntries([
+      { slug: 'people/dana-example', source_id: 'gmail-a', title: 'Dana Example', connector_stub: true },
+      { slug: 'people/dana-example', source_id: 'gmail-b', title: 'Dana Example', connector_stub: true },
+    ]);
+    expect(findMentionedEntities('Call with Dana Example.', stubOnly, { ...opts, allowCrossSource: true }))
+      .toEqual([expect.objectContaining({ slug: 'people/dana-example', source_id: 'gmail-a' })]);
+  });
+
+  test('17e. allowCrossSource — first-mention dedup keys on (source_id, slug), not bare slug', () => {
+    const g = gazetteerFromEntries([
+      { slug: 'entities/shared', source_id: 'team-b', title: 'Beta Entity' },
+      { slug: 'entities/shared', source_id: 'team-c', title: 'Gamma Entity' },
+    ]);
+    const mentions = findMentionedEntities('Beta Entity met Gamma Entity.', g, {
+      fromSlug: 'writing/post-1', fromSourceId: 'team-a', allowCrossSource: true,
+    });
+    expect(mentions.map(({ source_id, slug }) => [source_id, slug])).toEqual([
+      ['team-b', 'entities/shared'],
+      ['team-c', 'entities/shared'],
+    ]);
+  });
+
   test('20. code-block + token interaction — body text outside block linked, inside skipped', () => {
     const g = gazetteerFromEntries([
       { slug: 'companies/acme', source_id: 'default', title: 'Acme' },
@@ -263,37 +371,37 @@ describe('findMentionedEntities — pure cases', () => {
 // ============================================================
 
 describe('findMentionedEntities — CJK cases', () => {
-  test('CJK single-name match — "纳瓦尔" in body → matched', () => {
+  test('CJK single-name match — "艾例丝" in body → matched', () => {
     const g = gazetteerFromEntries([
-      { slug: 'people/naval', source_id: 'default', title: '纳瓦尔' },
+      { slug: 'people/alice-example', source_id: 'default', title: '艾例丝' },
     ]);
-    const mentions = findMentionedEntities('我最近读了纳瓦尔的书。', g, {
+    const mentions = findMentionedEntities('我最近读了艾例丝的书。', g, {
       fromSlug: 'writing/post-1', fromSourceId: 'default',
     });
     expect(mentions).toHaveLength(1);
-    expect(mentions[0]!.slug).toBe('people/naval');
-    expect(mentions[0]!.name).toBe('纳瓦尔');
+    expect(mentions[0]!.slug).toBe('people/alice-example');
+    expect(mentions[0]!.name).toBe('艾例丝');
   });
 
   test('CJK multi-name — two different CJK entities in one body', () => {
     const g = gazetteerFromEntries([
-      { slug: 'people/naval', source_id: 'default', title: '纳瓦尔' },
-      { slug: 'people/shuang-xuetao', source_id: 'default', title: '双雪涛' },
+      { slug: 'people/alice-example', source_id: 'default', title: '艾例丝' },
+      { slug: 'people/bob-example', source_id: 'default', title: '鲍例布' },
     ]);
-    const mentions = findMentionedEntities('纳瓦尔和双雪涛都是作家。', g, {
+    const mentions = findMentionedEntities('艾例丝和鲍例布都是作家。', g, {
       fromSlug: 'writing/post-1', fromSourceId: 'default',
     });
     expect(mentions).toHaveLength(2);
     const slugs = mentions.map(m => m.slug);
-    expect(slugs).toContain('people/naval');
-    expect(slugs).toContain('people/shuang-xuetao');
+    expect(slugs).toContain('people/alice-example');
+    expect(slugs).toContain('people/bob-example');
   });
 
   test('CJK first-mention-only — repeated name → single link', () => {
     const g = gazetteerFromEntries([
-      { slug: 'people/naval', source_id: 'default', title: '纳瓦尔' },
+      { slug: 'people/alice-example', source_id: 'default', title: '艾例丝' },
     ]);
-    const mentions = findMentionedEntities('纳瓦尔说过。然后纳瓦尔又说过。', g, {
+    const mentions = findMentionedEntities('艾例丝说过。然后艾例丝又说过。', g, {
       fromSlug: 'writing/post-1', fromSourceId: 'default',
     });
     expect(mentions).toHaveLength(1);
@@ -301,19 +409,19 @@ describe('findMentionedEntities — CJK cases', () => {
 
   test('CJK self-link guard — entity page mentioning itself is skipped', () => {
     const g = gazetteerFromEntries([
-      { slug: 'people/naval', source_id: 'default', title: '纳瓦尔' },
+      { slug: 'people/alice-example', source_id: 'default', title: '艾例丝' },
     ]);
-    const mentions = findMentionedEntities('纳瓦尔是一位投资人。', g, {
-      fromSlug: 'people/naval', fromSourceId: 'default',
+    const mentions = findMentionedEntities('艾例丝是一位投资人。', g, {
+      fromSlug: 'people/alice-example', fromSourceId: 'default',
     });
     expect(mentions).toEqual([]);
   });
 
   test('CJK cross-source guard — entity in different source skipped', () => {
     const g = gazetteerFromEntries([
-      { slug: 'people/naval', source_id: 'team-b', title: '纳瓦尔' },
+      { slug: 'people/alice-example', source_id: 'team-b', title: '艾例丝' },
     ]);
-    const mentions = findMentionedEntities('纳瓦尔写了这本书。', g, {
+    const mentions = findMentionedEntities('艾例丝写了这本书。', g, {
       fromSlug: 'writing/post-1', fromSourceId: 'team-a',
     });
     expect(mentions).toEqual([]);
@@ -321,10 +429,10 @@ describe('findMentionedEntities — CJK cases', () => {
 
   test('CJK code-block stripping — CJK name inside ``` is skipped, outside matched', () => {
     const g = gazetteerFromEntries([
-      { slug: 'people/naval', source_id: 'default', title: '纳瓦尔' },
+      { slug: 'people/alice-example', source_id: 'default', title: '艾例丝' },
     ]);
-    // "纳瓦尔" only appears inside code block → should be skipped.
-    const body = '```\n纳瓦尔\n```\n只有代码块里面有。';
+    // "艾例丝" only appears inside code block → should be skipped.
+    const body = '```\n艾例丝\n```\n只有代码块里面有。';
     const mentions = findMentionedEntities(body, g, {
       fromSlug: 'writing/post-1', fromSourceId: 'default',
     });
@@ -333,10 +441,10 @@ describe('findMentionedEntities — CJK cases', () => {
 
   test('CJK determinism — same output across 10 calls', () => {
     const g = gazetteerFromEntries([
-      { slug: 'people/naval', source_id: 'default', title: '纳瓦尔' },
-      { slug: 'people/shuang-xuetao', source_id: 'default', title: '双雪涛' },
+      { slug: 'people/alice-example', source_id: 'default', title: '艾例丝' },
+      { slug: 'people/bob-example', source_id: 'default', title: '鲍例布' },
     ]);
-    const body = '纳瓦尔和双雪涛。纳瓦尔再说一次。';
+    const body = '艾例丝和鲍例布。艾例丝再说一次。';
     const refs = new Set<string>();
     for (let i = 0; i < 10; i++) {
       const mentions = findMentionedEntities(body, g, {
@@ -349,21 +457,21 @@ describe('findMentionedEntities — CJK cases', () => {
 
   test('CJK mixed body — CJK entity matched in body with ASCII around it', () => {
     const g = gazetteerFromEntries([
-      { slug: 'people/naval', source_id: 'default', title: '纳瓦尔' },
+      { slug: 'people/alice-example', source_id: 'default', title: '艾例丝' },
       { slug: 'companies/acme', source_id: 'default', title: 'Acme' },
     ]);
-    const mentions = findMentionedEntities('Acme was founded by 纳瓦尔 in 2020.', g, {
+    const mentions = findMentionedEntities('Acme was founded by 艾例丝 in 2020.', g, {
       fromSlug: 'writing/post-1', fromSourceId: 'default',
     });
     expect(mentions).toHaveLength(2);
     const slugs = mentions.map(m => m.slug);
-    expect(slugs).toContain('people/naval');
+    expect(slugs).toContain('people/alice-example');
     expect(slugs).toContain('companies/acme');
   });
 
   test('CJK empty gazetteer — no false positives', () => {
     const g: Gazetteer = new Map();
-    const mentions = findMentionedEntities('纳瓦尔和双雪涛。', g, {
+    const mentions = findMentionedEntities('艾例丝和鲍例布。', g, {
       fromSlug: 'writing/post-1', fromSourceId: 'default',
     });
     expect(mentions).toEqual([]);
@@ -371,7 +479,7 @@ describe('findMentionedEntities — CJK cases', () => {
 
   test('CJK empty text → empty result', () => {
     const g = gazetteerFromEntries([
-      { slug: 'people/naval', source_id: 'default', title: '纳瓦尔' },
+      { slug: 'people/alice-example', source_id: 'default', title: '艾例丝' },
     ]);
     const mentions = findMentionedEntities('', g, {
       fromSlug: 'writing/post-1', fromSourceId: 'default',
@@ -590,8 +698,8 @@ describe('tokenizer boundaries — marks and non-ASCII numerics', () => {
     expect(tokenizeForScan('㐀㐁').map(t => t.text)).toEqual(['㐀㐁']);
     expect(tokenizeTitle('㐀㐁')).toEqual(['㐀㐁']);
     // In-scope CJK is untouched: still char-level.
-    expect(tokenizeTitle('纳瓦尔')).toEqual(['纳', '瓦', '尔']);
-    expect(tokenizeForScan('纳瓦尔说').map(t => t.text)).toEqual(['纳', '瓦', '尔', '说']);
+    expect(tokenizeTitle('艾例丝')).toEqual(['艾', '例', '丝']);
+    expect(tokenizeForScan('艾例丝说').map(t => t.text)).toEqual(['艾', '例', '丝', '说']);
   });
 });
 
@@ -612,40 +720,107 @@ describe('buildGazetteer — engine integration', () => {
     expect(g.has('ai')).toBe(false);
   });
 
-  test('8. ignore-list at build — "Apple" suppressed when no companies/apple page', async () => {
-    // Seed a different entity page named "Apple" — but importantly NO
-    // companies/apple slug exists. Wait — actually the ignore-list keys
-    // on TITLE not slug. So even a non-companies slug with title="Apple"
-    // would be in the gazetteer because `existingTitles.has("Apple")` is true.
-    // The ignore list only fires when NO row has title="Apple". To exercise
-    // suppression: seed no entity with title="Apple" — duh, then there's
-    // nothing in the gazetteer for Apple anyway. The ignore-list rule is
-    // only meaningful if a HYPOTHETICAL entity named "Apple" would otherwise
-    // appear; in practice, the ignore-list short-circuits ANY row whose
-    // title is in the ignore set AND whose title isn't in existingTitles.
-    // For a deterministic test: seed one entity with title="Apple" and
-    // verify it IS in the gazetteer (per CK12 inverse rule); seed another
-    // run with no Apple entity and verify the ignore-list doesn't add one.
-    // Both behaviors covered by the existingTitles vs ignore_set logic.
+  test('8. ignore-list at build — "Apple" suppressed even when companies/apple exists (GST-5451)', async () => {
     await engine.putPage('people/alice', {
       type: 'person', title: 'Alice Example', compiled_truth: 'b', timeline: '', frontmatter: {},
     });
-    const g = await buildGazetteer(engine);
-    // No Apple entity seeded → 'apple' not a gazetteer key (trivially).
-    expect(g.has('apple')).toBe(false);
-    // Alice IS in gazetteer.
-    expect(g.has('alice')).toBe(true);
-  });
-
-  test('9. ignore-list inverse — title "Apple" matches when companies/apple exists (CK12)', async () => {
     await engine.putPage('companies/apple', {
       type: 'company', title: 'Apple', compiled_truth: 'b', timeline: '', frontmatter: {},
     });
     const g = await buildGazetteer(engine);
-    // existingTitles has "Apple" so the ignore-list does NOT suppress;
-    // gazetteer presence wins per CK12 rule.
-    expect(g.has('apple')).toBe(true);
-    expect(g.get('apple')![0]!.slug).toBe('companies/apple');
+    expect(g.has('apple')).toBe(false);
+    expect(g.has('alice')).toBe(true);
+  });
+
+  test('9. ignore-list opt-in — title "Apple" matches only when explicitly allowed via mentions.allow', async () => {
+    await engine.putPage('companies/apple', {
+      type: 'company', title: 'Apple', compiled_truth: 'b', timeline: '', frontmatter: {},
+    });
+    expect((await buildGazetteer(engine)).has('apple')).toBe(false);
+    await engine.setConfig('mentions.allow', 'Apple');
+    try {
+      const g = await buildGazetteer(engine);
+      expect(g.has('apple')).toBe(true);
+      expect(g.get('apple')![0]!.slug).toBe('companies/apple');
+    } finally {
+      await engine.unsetConfig('mentions.allow');
+    }
+  });
+
+  test('#6158: a page carrying google_contact_id builds a connector_stub entry; a hand-written page does not', async () => {
+    await engine.executeRaw(`INSERT INTO sources (id, name, config) VALUES ('gmail-a', 'gmail-a', '{"kind":"google"}'::jsonb) ON CONFLICT (id) DO NOTHING`);
+    await engine.putPage('people/dana-example', { type: 'person', title: 'Dana Example', compiled_truth: 'Profile.', timeline: '', frontmatter: {} });
+    await engine.putPage('people/dana-example', { type: 'person', title: 'Dana Example', compiled_truth: 'Contact: dana@example.com.', timeline: '',
+      frontmatter: { google_contact_id: 'people/c1' } }, { sourceId: 'gmail-a' });
+    const g = await buildGazetteer(engine);
+    const bucket = g.get('dana')!.filter((e) => e.origin === 'title');
+    expect(bucket.find((e) => e.source_id === 'gmail-a')?.connector_stub).toBe(true);
+    expect(bucket.find((e) => e.source_id === 'default')?.connector_stub).toBeUndefined();
+  });
+
+  test('alias entries (v0.46.15, #3801): page_aliases become gazetteer entries', async () => {
+    await engine.putPage('people/saoirse-x', {
+      type: 'person', title: 'Saoirse Example', compiled_truth: 'b', timeline: '', frontmatter: {},
+    });
+    await engine.setPageAliases('people/saoirse-x', 'default', ['saoirse']);
+    const g = await buildGazetteer(engine);
+    const bucket = g.get('saoirse');
+    expect(bucket).toBeDefined();
+    expect(bucket!.some((e) => e.slug === 'people/saoirse-x')).toBe(true);
+  });
+
+  test('REGRESSION (v0.46.15, GST-5451): ignore-list rejects both TITLE and ALIAS entries case-insensitively unless opted in', async () => {
+    await engine.putPage('companies/apple', {
+      type: 'company', title: 'Apple', compiled_truth: 'b', timeline: '', frontmatter: {},
+    });
+    await engine.putPage('people/annie-p', {
+      type: 'person', title: 'Annie P Example', compiled_truth: 'b', timeline: '', frontmatter: {},
+    });
+    await engine.setPageAliases('people/annie-p', 'default', ['apple']);
+    const g = await buildGazetteer(engine);
+    const bucket = g.get('apple') ?? [];
+    expect(bucket.some((e) => e.slug === 'companies/apple')).toBe(false);
+    expect(bucket.some((e) => e.slug === 'people/annie-p')).toBe(false);
+  });
+
+  test('alias entries: ambiguous alias (two slugs, same source) is skipped', async () => {
+    await engine.putPage('people/sable-one', {
+      type: 'person', title: 'Sable One Example', compiled_truth: 'b', timeline: '', frontmatter: {},
+    });
+    await engine.putPage('people/sable-two', {
+      type: 'person', title: 'Sable Two Example', compiled_truth: 'b', timeline: '', frontmatter: {},
+    });
+    await engine.setPageAliases('people/sable-one', 'default', ['sable']);
+    await engine.setPageAliases('people/sable-two', 'default', ['sable']);
+    const g = await buildGazetteer(engine);
+    // Title entries ("Sable One Example" etc.) legitimately share the key —
+    // the ALIAS-shaped entries (single-token) must be absent.
+    expect((g.get('sable') ?? []).filter((e) => e.tokens.length === 1)).toHaveLength(0);
+  });
+
+  test('alias entries: alias colliding with an existing page TITLE in the same source is skipped', async () => {
+    await engine.putPage('companies/acme-corp', {
+      type: 'company', title: 'Acme', compiled_truth: 'b', timeline: '', frontmatter: {},
+    });
+    await engine.putPage('people/andy-c', {
+      type: 'person', title: 'Andy C Example', compiled_truth: 'b', timeline: '', frontmatter: {},
+    });
+    await engine.setPageAliases('people/andy-c', 'default', ['acme']);
+    const g = await buildGazetteer(engine);
+    const bucket = g.get('acme') ?? [];
+    expect(bucket.some((e) => e.slug === 'companies/acme-corp')).toBe(true);
+    expect(bucket.some((e) => e.slug === 'people/andy-c')).toBe(false);
+  });
+
+  test('alias entries: sub-MIN_NAME_LENGTH aliases are skipped', async () => {
+    await engine.putPage('people/jt-example', {
+      type: 'person', title: 'JT Example Person', compiled_truth: 'b', timeline: '', frontmatter: {},
+    });
+    await engine.setPageAliases('people/jt-example', 'default', ['jt']);
+    const g = await buildGazetteer(engine);
+    // The multi-token TITLE entry may share the key; the single-token alias
+    // entry ('jt' < MIN_NAME_LENGTH) must be absent.
+    expect((g.get('jt') ?? []).filter((e) => e.tokens.length === 1)).toHaveLength(0);
   });
 
   test('13. all entity pages soft-deleted → empty gazetteer', async () => {
@@ -684,17 +859,19 @@ describe('buildGazetteer — engine integration', () => {
     expect(g.has('box')).toBe(false);
   });
 
-  test('extraIgnore — user-supplied additional ignore tokens', async () => {
+  test('operator levers for a title the CK12 rule keeps: mentions.exclude_slugs (the removed extraIgnore never applied to titles)', async () => {
     await engine.putPage('people/john', {
       type: 'person', title: 'John', compiled_truth: 'b', timeline: '', frontmatter: {},
     });
-    // No companies/john exists, so adding John to extraIgnore should suppress.
     const g1 = await buildGazetteer(engine);
-    expect(g1.has('john')).toBe(true); // baseline: in gazetteer
-    const g2 = await buildGazetteer(engine, { extraIgnore: ['John'] });
-    // But title "John" IS the entity title — existingTitles.has('John') is true.
-    // Per CK12 rule, gazetteer presence wins → John IS still in.
-    expect(g2.has('john')).toBe(true);
+    expect(g1.has('john')).toBe(true); // baseline: a user-created page's title is in the gazetteer
+    await engine.setConfig('mentions.exclude_slugs', 'people/john');
+    try {
+      const g2 = await buildGazetteer(engine);
+      expect(g2.has('john')).toBe(false);
+    } finally {
+      await engine.unsetConfig('mentions.exclude_slugs');
+    }
   });
 
   test('LINKABLE_ENTITY_TYPES exposes the hardcoded contract', () => {
@@ -705,16 +882,16 @@ describe('buildGazetteer — engine integration', () => {
 
   // CJK — engine-backed tests
   test('CJK entity with 2-char title enters gazetteer with char-level tokens', async () => {
-    await engine.putPage('people/naval', {
-      type: 'person', title: '纳瓦尔', compiled_truth: 'b', timeline: '', frontmatter: {},
+    await engine.putPage('people/alice-example', {
+      type: 'person', title: '艾例丝', compiled_truth: 'b', timeline: '', frontmatter: {},
     });
     const g = await buildGazetteer(engine);
-    // "纳瓦尔" tokenized as ["纳","瓦","尔"] → key is "纳"
-    expect(g.has('纳')).toBe(true);
-    const bucket = g.get('纳')!;
+    // "艾例丝" tokenized as ["艾","例","丝"] → key is "艾"
+    expect(g.has('艾')).toBe(true);
+    const bucket = g.get('艾')!;
     expect(bucket.length).toBe(1);
-    expect(bucket[0]!.tokens).toEqual(['纳', '瓦', '尔']);
-    expect(bucket[0]!.slug).toBe('people/naval');
+    expect(bucket[0]!.tokens).toEqual(['艾', '例', '丝']);
+    expect(bucket[0]!.slug).toBe('people/alice-example');
   });
 
   test('CJK single-char title (cjkCharCount < 2) excluded from gazetteer', async () => {

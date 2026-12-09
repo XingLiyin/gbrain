@@ -36,6 +36,14 @@ function makeEngine(counter: { reconnects: number }): BrainEngine {
   return {
     kind: 'postgres',
     reconnect: async () => { counter.reconnects += 1; },
+    executeRaw: async (sql: string) => {
+      if (sql.trim() === 'SELECT 1') return [];
+      // These reconnect fixtures contain no unresolved legacy work. Keep the
+      // real startup authority check, and reject unrelated unexpected queries.
+      if (sql.includes('SELECT id, submission_authority FROM minion_jobs') &&
+          sql.includes('submission_authority IS DISTINCT FROM')) return [];
+      throw new Error('Unexpected SQL in worker reconnect fixture');
+    },
   } as unknown as BrainEngine;
 }
 
@@ -72,6 +80,7 @@ describe('stall-detection interval reconnect (#1720 gap 1)', () => {
     setQueue(worker, {
       ensureSchema: async () => {},
       promoteDelayed: async () => [],
+      hasOverdueWatchdogSuspect: async () => false,
       claim: async () => {
         claims += 1;
         // Stop once the first stall tick fully ran (or bail out after a bound
@@ -121,6 +130,7 @@ describe('failJob failure-recording resilience (#1720 gap 2)', () => {
       name: 'explode',
       queue: 'default',
       data: {},
+      submission_authority: { version: 1, kind: 'application' },
       status: 'active',
       attempts_made: 2,
       attempts_started: 3,
@@ -140,6 +150,7 @@ describe('failJob failure-recording resilience (#1720 gap 2)', () => {
     setQueue(worker, {
       ensureSchema: async () => {},
       promoteDelayed: async () => [],
+      hasOverdueWatchdogSuspect: async () => false,
       handleStalled: async () => ({ requeued: [], dead: [] }),
       handleTimeouts: async () => [],
       handleWallClockTimeouts: async () => [],

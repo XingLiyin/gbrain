@@ -27,33 +27,64 @@
  * keeping the last 5 snapshots. `bootstrap status` + doctor read them.
  */
 
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { createHash } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
-import { join } from 'node:path';
+import { managedPersistenceEnabled } from '../persistence/ownership.ts';
+import { managedFilesystemRootFor } from '../persistence/filesystem-guard.ts';
+import { submitPageMutation } from '../persistence/page-mutations.ts';
+import { unpurgePage } from '../persistence/page-purge.ts';
+import { withCoordinatedWrite } from '../persistence/context.ts';
+import { pendingReceiptOf, pollCommand, resolveCliWriteWaitMs, WRITE_WAIT_ENV } from '../persistence/write-wait.ts';
+import { maintenanceAttribution } from '../persistence/attribution.ts';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { execFileSync } from '../spawn.ts';
+import { join, relative, resolve } from 'node:path';
 
 import type { BrainEngine } from '../engine.ts';
+import { lacksRawSql } from '../engine-capabilities.ts';
+import { REVISION_BACKFILL_PENDING } from '../page-state/types.ts';
 import { operations, type Operation, type OperationContext } from '../operations.ts';
+import {
+  isProbeMarkdown,
+  PROBE_CONTENT,
+  PROBE_ENTITY_CONTENT,
+  PROBE_PROOF,
+  probeHashesFor,
+  VERIFY_MAGIC_TOKEN,
+  VERIFY_PROBE_ENTITY_SLUG,
+  VERIFY_PROBE_SLUG,
+} from './verify-probe.ts';
 import { loadConfigFileOnly, type GBrainConfig } from '../config.ts';
 import { detectExecutionEnvironment } from '../execution-env.ts';
 import { resolveGbrainHome } from '../gbrain-home.ts';
-import { realpathOrResolve } from '../path-confine.ts';
+import { isHostAbsolutePath, isWriteTargetContained, realpathOrResolve } from '../path-confine.ts';
 import { runMaintenanceSweep } from '../sweep.ts';
+import { resolvePageWriteTarget } from '../write-through.ts';
 import { detectCapabilities, renderCapabilityReport, type CapabilityReport } from '../capability.ts';
-import { loadWorkspaceAllowlist, matchesGlob, scanFiles, type SecretFinding } from '../secret-scan.ts';
-import { PUSH_DENY_GLOBS, verifyRemotePrivacy, readPushStatuses, summarizePushStatuses } from '../workspace-push.ts';
+import { loadWorkspaceAllowlist, matchesGlob, SCAN_ALLOW_FILENAME, scanFiles, type SecretFinding } from '../secret-scan.ts';
+import { scanAllowProblems } from '../git/range-secret-scan.ts';
+import {
+  PUSH_DENY_GLOBS, SECRET_SCAN_REFUSAL_DOCS, verifyRemotePrivacy, readPushStatuses, summarizePushStatuses,
+} from '../workspace-push.ts';
+import { shellQuote } from '../mcp-registration.ts';
+import { OWNERSHIP_MARKER_GLOBS } from '../persistence/root-metadata.ts';
 import { FACTS_DEFAULT_VISIBILITY_KEY } from '../facts/visibility.ts';
 import { byteFloors } from './render.ts';
+import { CLAUDE_HOOK_EVENTS, claudeUserSettingsPath } from './host-specs.ts';
+import { groupsCarryGbrainHook } from './hooks.ts';
 import { BOOTSTRAP_TEMPLATES, loadQuestionBank } from './assets.ts';
 import { readManifest, writeManifest } from './format.ts';
 import { status as interviewStatus } from './interview.ts';
 import { gitOriginUrl, hooksInstalled } from './status.ts';
+import { resolveSourceId } from '../source-resolver.ts';
+import { auditWritebackContract } from './contract.ts';
 import {
   ensureIpcSecret,
   resolveSocketPath,
+  socketHasLiveListener,
   startResolveIpcServer,
 } from '../context/resolve-ipc.ts';
 import { assembleTurnContext } from '../context/turn-context.ts';
+import { gitChildEnv } from '../git-env.ts';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -91,14 +122,14 @@ export interface VerifyOpts {
   sweepBudgetMs?: number;
   /** Skip the hooks IPC smoke (tests that don't stage a settings file). */
   skipHooksSmoke?: boolean;
+  /** Allow DB-only roundtrip when the verified source has no local_path (repo-less setup install). */
+  repoLess?: boolean;
+  /** Override probe write-through directory (`null` skips filesystem cleanup on repo-less installs). */
+  brainDir?: string | null;
   log?: (line: string) => void;
 }
 
-/** Fixed probe slugs [G13]. */
-export const VERIFY_PROBE_SLUG = 'wiki/bootstrap-verify-probe';
-export const VERIFY_PROBE_ENTITY_SLUG = 'wiki/bootstrap-verify-probe-entity';
-/** Deterministic magic-moment token the fence fact carries [CX-P0.5]. */
-export const VERIFY_MAGIC_TOKEN = 'verify-lighthouse-passphrase';
+export { isProbeMarkdown, VERIFY_MAGIC_TOKEN, VERIFY_PROBE_ENTITY_SLUG, VERIFY_PROBE_SLUG } from './verify-probe.ts';
 
 /** The three scripted first-run prompts [D3.6] — pinned by the A4 snapshot test.
  *  Exactly three (the count is copy-pinned here, in BOOTSTRAP_FOR_AGENTS.md,
@@ -121,88 +152,228 @@ function findOp(name: string): Operation {
   return op;
 }
 
-function localCtx(engine: BrainEngine, sourceId: string, log?: (l: string) => void): OperationContext {
+export function localCtx(engine: BrainEngine, sourceId: string, log?: (l: string) => void): OperationContext {
   const sink = log ?? (() => {});
+  const config = (loadConfigFileOnly() ?? { engine: 'pglite' }) as GBrainConfig;
   return {
     engine,
-    config: (loadConfigFileOnly() ?? { engine: 'pglite' }) as GBrainConfig,
+    config,
     logger: { info: sink, warn: sink, error: sink },
     dryRun: false,
     remote: false,
     sourceId,
+    writeWaitMs: resolveCliWriteWaitMs({ config }),
   };
 }
 
-// ---------------------------------------------------------------------------
-// Probe content
-// ---------------------------------------------------------------------------
+/** The roundtrip detail for a failed probe write: an admitted, still-pending write names its request and the next step. */
+export function putPageFailureDetail(error: unknown, waitMs: number | undefined): string {
+  const receipt = pendingReceiptOf(error);
+  if (!receipt) return `put_page failed: ${(error as Error).message}`;
+  return `put_page was admitted but is still pending after ${Math.round((waitMs ?? 0) / 1000)}s (request ${receipt.request_id}); `
+    + `check it with \`${pollCommand(receipt.request_id)}\`, or raise ${WRITE_WAIT_ENV} and rerun gbrain bootstrap verify`;
+}
 
-const PROBE_ENTITY_CONTENT = `---
-title: Bootstrap Verify Probe Entity
-type: concept
----
+const PROBE_FILE_MAX_BYTES = 64 * 1024;
 
-# Bootstrap Verify Probe Entity
+/** True when `filePath` is a regular file holding the verify probe of `slug`; a symlink, directory, oversized or unreadable entry is not. */
+export function isProbeMarkdownOnDisk(filePath: string, slug: string): boolean {
+  try {
+    const st = lstatSync(filePath);
+    return st.isFile() && st.size <= PROBE_FILE_MAX_BYTES && isProbeMarkdown(readFileSync(filePath, 'utf8'), slug);
+  } catch { // silent-read-ok: an entry that cannot be read is not proven a probe, so callers preserve it
+    return false;
+  }
+}
 
-Anchor page for the \`gbrain bootstrap verify\` graph-floor probe. Written and
-deleted by verify; not user content.
-`;
+/** A file or link at `path` (a dangling symlink included) that is not the probe of `slug`. A directory is neither: put_page fails on it and nothing unlinks it. */
+function nonProbeFileAt(path: string, slug: string): boolean {
+  try {
+    return !lstatSync(path).isDirectory() && !isProbeMarkdownOnDisk(path, slug);
+  } catch { // silent-read-ok: ENOENT is the answer
+    return false;
+  }
+}
 
-const PROBE_CONTENT = `---
-title: Bootstrap Verify Probe
-type: concept
----
+/** The one file a probe slug maps to on disk, or null: the source's write target, else the contained probe dir when no repo is configured. */
+async function probeFileTarget(engine: BrainEngine, slug: string, sourceId: string, probeDir: string | null): Promise<string | null> {
+  try {
+    const target = await resolvePageWriteTarget(engine, slug, sourceId, { includeDeleted: true });
+    if (target.ok) return target.filePath;
+    if (target.skipped === 'no_repo_configured' && probeDir !== null && isHostAbsolutePath(probeDir)) {
+      const candidate = join(probeDir, `${slug}.md`);
+      if (isWriteTargetContained(candidate, probeDir)) return candidate;
+    }
+  } catch { // silent-read-ok: write-target resolution failed; no unchecked filesystem path is touched
+  }
+  return null;
+}
 
-# Bootstrap Verify Probe
+/** Content proof for a stored page: the probe title of this slug plus the probe body, read back through get_page. */
+async function isVerifyProbePage(engine: BrainEngine, sourceId: string, slug: string, page: { title?: string | null }): Promise<boolean> {
+  if (page.title !== PROBE_PROOF[slug]?.title) return false;
+  try {
+    const read = (await findOp('get_page').handler(localCtx(engine, sourceId), {
+      slug, source_id: sourceId, include_content: true, include_deleted: true,
+    })) as { content?: unknown; resolved_slug?: unknown } | null;
+    return typeof read?.content === 'string' && read.resolved_slug === undefined && isProbeMarkdown(read.content, slug);
+  } catch { // silent-read-ok: a body that cannot be read is not proven a probe, so the page is preserved
+    return false;
+  }
+}
 
-Written and deleted by \`gbrain bootstrap verify\` (fixed slug, swept on every
-run). It links to [[${VERIFY_PROBE_ENTITY_SLUG}]] so the graph floor has a
-deterministic edge to extract.
+/** What put_page stored for a probe this run wrote. */
+interface ProbeWrite { revision: string; contentHash: string | null }
 
-## Facts
+/** Record a probe this run just wrote, only while the stored page is still that probe. */
+async function recordProbeWrite(engine: BrainEngine, sourceId: string, slug: string, written: Map<string, ProbeWrite>): Promise<void> {
+  try {
+    const snap = await engine.readPageSnapshot(slug, { sourceId });
+    if (snap && await isVerifyProbePage(engine, sourceId, slug, snap.page)) {
+      written.set(slug, { revision: snap.revision, contentHash: snap.page.content_hash ?? null });
+    }
+  } catch { // silent-read-ok: without a record, cleanup falls back to the content proof
+  }
+}
 
-<!--- gbrain:facts:begin -->
-| # | claim | kind | confidence | visibility | notability | valid_from | valid_until | source | context |
-|---|-------|------|------------|------------|------------|------------|-------------|--------|---------|
-| 1 | The bootstrap verify magic-moment token is ${VERIFY_MAGIC_TOKEN} | fact | 1.0 | world | low | | | bootstrap-verify | |
-<!--- gbrain:facts:end -->
-`;
+/** Is the stored page still a verify probe: the revision or content hash this run wrote, else the content proof. */
+async function stillVerifyProbe(
+  engine: BrainEngine,
+  sourceId: string,
+  slug: string,
+  snap: { revision: string; page: { title?: string | null; content_hash?: string } },
+  write?: ProbeWrite,
+): Promise<boolean> {
+  if (write && (snap.revision === write.revision || (write.contentHash !== null && snap.page.content_hash === write.contentHash))) return true;
+  return isVerifyProbePage(engine, sourceId, slug, snap.page);
+}
+
+/** Why verify must not run: a page (live or soft-deleted) or a file that is not a verify probe already occupies a fixed probe slug or its path. */
+async function findNonProbeConflict(engine: BrainEngine, ws: string, sourceId: string, brainDir?: string | null): Promise<string | null> {
+  const probeDir = brainDir === undefined ? join(ws, 'brain') : brainDir;
+  for (const slug of [VERIFY_PROBE_SLUG, VERIFY_PROBE_ENTITY_SLUG]) {
+    const snap = await engine.readPageSnapshot(slug, { sourceId, includeDeleted: true });
+    if (snap && !(await isVerifyProbePage(engine, sourceId, slug, snap.page))) {
+      return snap.page.deleted_at
+        ? `a deleted user page occupies verify probe slug '${slug}' in source '${sourceId}' — restore and move it, or purge it, before running verify`
+        : `existing user page occupies verify probe slug '${slug}' in source '${sourceId}' — rename or move it before running verify`;
+    }
+    const file = await probeFileTarget(engine, slug, sourceId, probeDir);
+    if (file && nonProbeFileAt(file, slug)) {
+      return `existing file ${file} sits where verify probe '${slug}' in source '${sourceId}' is written and is not a verify probe — move it before running verify`;
+    }
+  }
+  return null;
+}
 
 /** Remove any prior probe state [G13]: page rows (hard — verify is a trusted
  * local caller and the probe is not user content), reconciled probe facts,
  * and write-through files under brain/. Best-effort, never throws. */
-async function sweepProbeLeftovers(engine: BrainEngine, ws: string, sourceId: string): Promise<void> {
+async function sweepProbeLeftovers(engine: BrainEngine, ws: string, sourceId: string, brainDir?: string | null): Promise<void> {
+  await removeProbes(engine, ws, sourceId, brainDir);
+}
+
+/**
+ * Hard-delete probe-owned pages, their confined files, and their fence facts;
+ * returns one warning per page or file that was not removed. A stored page is
+ * deleted only while it is still a verify probe (the revision or content hash
+ * this run wrote, else the content proof), and a file only while it holds probe
+ * markdown: anything another writer put there is preserved. Never unlinks a
+ * relative or refused filesystem target.
+ */
+async function removeProbes(
+  engine: BrainEngine,
+  ws: string,
+  sourceId: string,
+  brainDir?: string | null,
+  written?: ReadonlyMap<string, ProbeWrite>,
+): Promise<string[]> {
+  const warnings: string[] = [];
+  const managed = await managedPersistenceEnabled(engine);
+  const probeDir = brainDir === undefined ? join(ws, 'brain') : brainDir;
+  const cleanedSlugs: string[] = [];
   for (const slug of [VERIFY_PROBE_SLUG, VERIFY_PROBE_ENTITY_SLUG]) {
+    let snapshot: Awaited<ReturnType<BrainEngine['readPageSnapshot']>> = null;
     try {
-      await engine.deletePage(slug, { sourceId });
-    } catch {
-      /* absent / engine without hard delete — soft path below still applies */
+      snapshot = await engine.readPageSnapshot(slug, { sourceId, includeDeleted: true });
+    } catch (e) {
+      warnings.push(`${slug}: could not verify page ownership (${(e as Error).message}); skipped delete`);
+      continue;
     }
+    if (snapshot && !(await stillVerifyProbe(engine, sourceId, slug, snapshot, written?.get(slug)))) {
+      warnings.push(`${slug}: preserved a page that is not a verify probe${written?.has(slug) ? ' (it replaced the probe during this run)' : ''}`);
+      continue;
+    }
+    const fileToUnlink = managed ? null : await probeFileTarget(engine, slug, sourceId, probeDir);
+    let deleteReqId: string | undefined;
+    let preserved = false;
     try {
-      rmSync(join(ws, 'brain', `${slug}.md`), { force: true });
-    } catch {
-      /* best effort */
+      if (managed && snapshot) {
+        deleteReqId = randomUUID();
+        await submitPageMutation(localCtx(engine, sourceId), { operation: 'delete_page', params: {
+          slug, source_id: sourceId, purge: true, expected_revision: snapshot.revision, request_id: deleteReqId } });
+      } else if (!managed && snapshot) {
+        if (lacksRawSql(engine)) {
+          warnings.push(`${slug}: engine lacks conditional delete; skipped unmanaged probe delete`);
+          preserved = true;
+        } else {
+          const rev = snapshot.revision === REVISION_BACKFILL_PENDING ? null : snapshot.revision;
+          const deleted = await engine.executeRaw<{ id: number }>(
+            `DELETE FROM pages WHERE slug = $1 AND source_id = $2 AND (($3::text IS NOT NULL AND knowledge_revision::text = $3) OR ($3::text IS NULL AND knowledge_revision IS NULL AND content_hash IS NOT DISTINCT FROM $4)) RETURNING id`,
+            [slug, sourceId, rev, snapshot.page.content_hash ?? null],
+          );
+          if (deleted.length === 0) {
+            let stillPresent = true;
+            try {
+              stillPresent = (await engine.readPageSnapshot(slug, { sourceId, includeDeleted: true })) !== null;
+            } catch { // silent-read-ok: unreadable post-delete snapshot fails closed and preserves facts/file
+              stillPresent = true;
+            }
+            if (stillPresent) {
+              warnings.push(`${slug}: preserved page that changed before delete`);
+              preserved = true;
+            }
+          }
+        }
+      }
+    } catch (e) {
+      warnings.push(`${slug}: ${(e as Error).message}`);
+      preserved = true;
     }
+    if (preserved) continue;
+    cleanedSlugs.push(slug);
+    try {
+      const contentHashes = probeHashesFor(slug, snapshot?.page.content_hash);
+      await unpurgePage(localCtx(engine, sourceId), { slug, source_id: sourceId }, { ...(deleteReqId ? { requestId: deleteReqId } : {}), contentHashes });
+    } catch { /* page_purges may not exist on a pre-migration brain — doctor_green names that */ }
+    if (!fileToUnlink) continue;
+    if (nonProbeFileAt(fileToUnlink, slug)) {
+      warnings.push(`${slug}: preserved ${fileToUnlink}, which is not a verify probe file`);
+      continue;
+    }
+    try { rmSync(fileToUnlink, { force: true }); } catch { /* best effort */ }
   }
-  try {
-    // Scope the delete to the EXACT probe page(s) this run wrote (via the
-    // v51 fence column source_markdown_slug), NEVER a `fact LIKE %token%`
-    // substring match — a user fact that merely mentions the token string
-    // must survive verify's cleanup [G13].
-    await engine.executeRaw(
-      `DELETE FROM facts WHERE source_id = $1 AND source_markdown_slug IN ($2, $3)`,
-      [sourceId, VERIFY_PROBE_SLUG, VERIFY_PROBE_ENTITY_SLUG],
-    );
-  } catch {
-    /* facts table may not exist on a pre-migration brain — doctor_green names that */
+  if (cleanedSlugs.length > 0 && !lacksRawSql(engine)) {
+    try {
+      const sql = `DELETE FROM facts WHERE source_id = $1 AND source_markdown_slug IN (${cleanedSlugs.map((_, i) => `$${i + 2}`).join(', ')})`;
+      const params = [sourceId, ...cleanedSlugs];
+      const runDelete = (db: Pick<BrainEngine, 'executeRaw'>) => db.executeRaw(sql, params);
+      if (managed) {
+        const attribution = await maintenanceAttribution(engine);
+        await engine.transaction(tx => withCoordinatedWrite(tx, [sourceId], () => runDelete(tx), attribution));
+      } else {
+        await runDelete(engine);
+      }
+    } catch { /* facts table may not exist on a pre-migration brain — doctor_green names that */ }
   }
+  return warnings;
 }
 
 // ---------------------------------------------------------------------------
 // Individual checks (each returns a VerifyCheck; never throws)
 // ---------------------------------------------------------------------------
 
-async function checkDoctorGreen(engine: BrainEngine): Promise<VerifyCheck> {
+export async function checkDoctorGreen(engine: BrainEngine): Promise<VerifyCheck> {
   const id = 'doctor_green';
   try {
     // The cheapest existing health probe: config round-trip + schema probe.
@@ -228,12 +399,12 @@ function checkTokenSweep(ws: string): VerifyCheck {
       return { id, ok: true, warn: true, detail: 'template clone (initialized:false) — placeholder tokens are expected; render before verifying for real' };
     }
     const offenders: string[] = [];
-    for (const t of BOOTSTRAP_TEMPLATES) {
-      const p = join(ws, t.dest);
+    for (const dest of BOOTSTRAP_TEMPLATES.flatMap((t) => (t.openclawDest ? [t.dest, t.openclawDest] : [t.dest]))) {
+      const p = join(ws, dest);
       if (!existsSync(p)) continue;
       const raw = readFileSync(p, 'utf8');
       const tokens = [...raw.matchAll(TOKEN_RE)].map((m) => m[1]);
-      if (tokens.length > 0) offenders.push(`${t.dest} (${[...new Set(tokens)].join(', ')})`);
+      if (tokens.length > 0) offenders.push(`${dest} (${[...new Set(tokens)].join(', ')})`);
     }
     if (offenders.length > 0) {
       return { id, ok: false, detail: `unresolved {{TOKEN}}s in rendered files: ${offenders.join('; ')} — finish the interview and re-run render` };
@@ -270,11 +441,27 @@ function checkByteFloors(ws: string): VerifyCheck {
   }
 }
 
+/** A healthy retrieval surface without a same-turn write-back contract is a
+ * one-way memory: useful now, stale later. Fresh bootstrap renders this gate;
+ * the check catches pre-bootstrap/custom workspaces and points at the
+ * additive repair command rather than overwriting their AGENTS.md. */
+export function checkWritebackContract(ws: string): VerifyCheck {
+  const audit = auditWritebackContract(ws);
+  return audit.ok
+    ? { id: 'writeback_contract', ok: true, detail: audit.detail }
+    : {
+        id: 'writeback_contract',
+        ok: false,
+        detail: `${audit.detail}. Fix: run \`gbrain bootstrap contract --repair\` from the workspace (or pass --workspace explicitly).`,
+      };
+}
+
 /** Tracked files via git; falls back to the rendered file set + state/ when
  * the workspace is not (yet) a git repo. */
 function trackedWorkspaceFiles(ws: string): { files: string[]; via: 'git' | 'fallback' } {
   try {
     const out = execFileSync('git', ['-C', ws, 'ls-files', '--cached', '--others', '--exclude-standard', '-z'], {
+      env: gitChildEnv(),
       stdio: ['ignore', 'pipe', 'ignore'],
       timeout: 15_000,
       maxBuffer: 16 * 1024 * 1024,
@@ -285,8 +472,8 @@ function trackedWorkspaceFiles(ws: string): { files: string[]; via: 'git' | 'fal
     /* not a repo — fallback below */
   }
   const files: string[] = [];
-  for (const t of BOOTSTRAP_TEMPLATES) {
-    if (existsSync(join(ws, t.dest))) files.push(t.dest);
+  for (const dest of BOOTSTRAP_TEMPLATES.flatMap((t) => (t.openclawDest ? [t.dest, t.openclawDest] : [t.dest]))) {
+    if (existsSync(join(ws, dest))) files.push(dest);
   }
   if (existsSync(join(ws, 'state', 'interview.json'))) files.push(join('state', 'interview.json'));
   return { files, via: 'fallback' };
@@ -297,27 +484,51 @@ function checkSecretScan(ws: string): VerifyCheck {
   try {
     const { files, via } = trackedWorkspaceFiles(ws);
     const allowlist = loadWorkspaceAllowlist(ws);
+    const allowed: string[] = [];
     const findings: SecretFinding[] = scanFiles(files.map((f) => join(ws, f)), {
       allowlist,
       workspaceRoot: ws,
+      onAllowed: (hit) => allowed.push(`${relative(ws, hit.file)}:${hit.line} [${hit.pattern}] by ${hit.entry}`),
     });
+    const allowedNote = allowed.length ? `; ${allowed.length} hit(s) allowed by ${SCAN_ALLOW_FILENAME} rule lines: ${allowed.slice(0, 5).join('; ')}${allowed.length > 5 ? '; …' : ''}` : '';
     if (findings.length > 0) {
-      const sample = findings.slice(0, 5).map((f) => `${f.file}:${f.line} [${f.pattern}] ${f.fingerprint}`).join('; ');
-      return { id, ok: false, detail: `${findings.length} secret-scan finding(s): ${sample}${findings.length > 5 ? '; …' : ''} — fix, or allowlist a false positive in .gbrain-scan-allow` };
+      const sample = findings.slice(0, 5).map((f) => {
+        const { since } = f as SecretFinding & { since?: string };
+        return `${f.file}:${f.line} [${f.pattern}${since ? ` since gbrain v${since.replace(/^v/, '')}` : ''}] ${f.fingerprint}`;
+      }).join('; ');
+      return {
+        id, ok: false,
+        detail: `${findings.length} secret-scan finding(s): ${sample}${findings.length > 5 ? '; …' : ''} — ` +
+          'remove a real credential first; allowlist only a reviewed false positive by appending its fingerprint to ' +
+          `${shellQuote(resolve(ws, SCAN_ALLOW_FILENAME))} (${SECRET_SCAN_REFUSAL_DOCS})` +
+          scanAllowProblems(allowlist).map((p) => `; ${SCAN_ALLOW_FILENAME} line ${p.entry}: ${p.problem}`).join(''),
+      };
     }
-    return { id, ok: true, detail: `no secrets in ${files.length} ${via === 'git' ? 'tracked' : 'workspace'} file(s)` };
+    return { id, ok: true, detail: `no secrets in ${files.length} ${via === 'git' ? 'tracked' : 'workspace'} file(s)${allowedNote}` };
   } catch (e) {
     return { id, ok: false, detail: `secret scan failed: ${(e as Error).message}` };
   }
 }
 
-function checkDenyGlobs(ws: string): VerifyCheck {
+const OWNERSHIP_DENY_GLOBS: readonly string[] = [...OWNERSHIP_MARKER_GLOBS, '.gbrain-bootstrap.lock/**'];
+
+export function checkDenyGlobs(ws: string): VerifyCheck {
   const id = 'deny_globs';
   try {
     const { files, via } = trackedWorkspaceFiles(ws);
     const matches = files.filter((f) => PUSH_DENY_GLOBS.some((g) => matchesGlob(g, f)));
     if (via === 'git' && matches.length > 0) {
-      return { id, ok: false, detail: `deny-glob matches among candidate files: ${matches.slice(0, 10).join(', ')} — remove from the index (git rm --cached) before any push` };
+      // #5186: an ownership marker or bootstrap lock that is merely on disk (a root
+      // stamped before the exclude rule, a concurrent run's lock) is not a finding:
+      // `sources push` excludes it. One in the INDEX is, with `git rm --cached` as the fix.
+      const indexed = new Set(execFileSync('git', ['-C', ws, 'ls-files', '--cached', '-z'], {
+        stdio: ['ignore', 'pipe', 'ignore'], timeout: 15_000, maxBuffer: 16 * 1024 * 1024, env: gitChildEnv(),
+      }).toString().split('\0').filter((f) => f.length > 0));
+      const findings = matches.filter((f) => indexed.has(f) || !OWNERSHIP_DENY_GLOBS.some((g) => matchesGlob(g, f)));
+      if (findings.length > 0) {
+        return { id, ok: false, detail: `deny-glob matches among candidate files: ${findings.slice(0, 10).join(', ')} — remove from the index (git rm --cached) before any push` };
+      }
+      return { id, ok: true, detail: `no tracked files match the push deny list; ${matches.length} untracked ownership marker/lock file(s) stay out of every push (${matches.slice(0, 5).join(', ')})` };
     }
     return { id, ok: true, detail: via === 'git' ? 'no tracked files match the push deny list' : 'not a git repo yet — deny-glob backstop applies at push time' };
   } catch (e) {
@@ -334,6 +545,7 @@ function checkMcpJsonHygiene(ws: string): VerifyCheck {
     if (!existsSync(join(ws, '.mcp.json'))) return { id, ok: true, detail: 'no .mcp.json in the workspace' };
     try {
       execFileSync('git', ['-C', ws, 'ls-files', '--error-unmatch', '.mcp.json'], {
+        env: gitChildEnv(),
         stdio: 'ignore', timeout: 5_000,
       });
     } catch {
@@ -351,29 +563,48 @@ function checkMcpJsonHygiene(ws: string): VerifyCheck {
   }
 }
 
-/** [D12 upgrade-path guard]: an event carried by BOTH hook files double-fires
- * every turn (possible when the committed carrier arrives via git pull onto a
- * machine whose local file predates the dedupe-aware writers). Warn-only. */
-function checkHookCarrierOverlap(ws: string): VerifyCheck {
+/** [D12 upgrade-path guard, #4585]: an event carried by MORE THAN ONE hook
+ * carrier double-fires every turn — Claude Code merges hook scopes, so the
+ * carriers compared are ALL the files that can inject a gbrain hook for this
+ * workspace: user-scope settings.json (what `bootstrap harness` writes) plus
+ * workspace-scope .claude/settings.json and .claude/settings.local.json
+ * (what `bootstrap hooks` writes). Same-scope overlap arises when the
+ * committed carrier arrives via git pull onto a machine whose local file
+ * predates the dedupe-aware writers; cross-scope overlap arises when both
+ * installers ran on the same box. Warn-only. Exported for tests
+ * (userSettingsPath injectable). */
+export function checkHookCarrierOverlap(
+  ws: string,
+  userSettingsPath = claudeUserSettingsPath(),
+): VerifyCheck {
   const id = 'hook_carrier_overlap';
   try {
-    const events = (['SessionStart', 'UserPromptSubmit', 'Stop', 'SessionEnd'] as const).filter((event) => {
-      const has = (rel: string): boolean => {
+    const carriers: Array<{ label: string; path: string }> = [
+      { label: 'user-scope settings.json', path: userSettingsPath },
+      { label: '.claude/settings.json', path: join(ws, '.claude', 'settings.json') },
+      { label: '.claude/settings.local.json', path: join(ws, '.claude', 'settings.local.json') },
+    ];
+    const overlaps: string[] = [];
+    for (const event of CLAUDE_HOOK_EVENTS) {
+      const hits = carriers.filter(({ path }) => {
         try {
-          const parsed = JSON.parse(readFileSync(join(ws, rel), 'utf8')) as { hooks?: Record<string, unknown> };
+          const parsed = JSON.parse(readFileSync(path, 'utf8')) as { hooks?: Record<string, unknown> };
           const groups = parsed?.hooks?.[event];
-          return Array.isArray(groups) && JSON.stringify(groups).includes('"_gbrain"');
+          return groupsCarryGbrainHook(groups, event);
         } catch {
           return false;
         }
-      };
-      return has(join('.claude', 'settings.json')) && has(join('.claude', 'settings.local.json'));
-    });
-    if (events.length === 0) return { id, ok: true, detail: 'no event fires from both hook carriers' };
+      });
+      if (hits.length >= 2) overlaps.push(`${event} (${hits.map((h) => h.label).join(' + ')})`);
+    }
+    if (overlaps.length === 0) return { id, ok: true, detail: 'no event fires from more than one hook carrier' };
     return {
       id,
       ok: true, // warn-only self-repair channel
-      detail: `WARN: ${events.join(', ')} fire from BOTH .claude/settings.json and settings.local.json (double-fire) — run \`gbrain bootstrap hooks --repair\` to dedupe`,
+      detail:
+        `WARN: double-fire — ${overlaps.join('; ')} carry a gbrain hook in more than one carrier. ` +
+        'Workspace-scope duplication: run `gbrain bootstrap hooks --repair`. ' +
+        'User-scope + workspace overlap: remove one installer\'s wiring (`gbrain bootstrap harness --remove` or `gbrain bootstrap uninstall`), then re-run the one you keep.',
     };
   } catch (e) {
     return { id, ok: true, detail: `carrier overlap probe failed (${(e as Error).message})` };
@@ -444,6 +675,7 @@ async function ensureDefaultVisibilityPosture(engine: BrainEngine): Promise<Veri
         ok: true,
         detail:
           `facts default visibility: world (set by bootstrap verify — was unset). ` +
+          `Governs extraction-path writes only — \`remember\` defaults to world either way, except from a member-bound credential, whose saves stay private on its member page; pass \`visibility\` per call to keep a remembered fact private. ` +
           `Flip with \`gbrain config set ${FACTS_DEFAULT_VISIBILITY_KEY} private\` if less-trusted surfaces will read this brain.`,
       };
     }
@@ -452,10 +684,104 @@ async function ensureDefaultVisibilityPosture(engine: BrainEngine): Promise<Veri
       ok: true,
       detail:
         `facts default visibility: ${existing.trim()} (explicit operator value — untouched). ` +
+        `Governs extraction-path writes only — \`remember\` defaults to world either way, except from a member-bound credential, whose saves stay private on its member page; pass \`visibility\` per call to keep a remembered fact private. ` +
         `Flip with \`gbrain config set ${FACTS_DEFAULT_VISIBILITY_KEY} <world|private>\`.`,
     };
   } catch (e) {
     return { id, ok: true, warn: true, detail: `could not read/set ${FACTS_DEFAULT_VISIBILITY_KEY}: ${(e as Error).message}` };
+  }
+}
+
+/**
+ * #4287 — ACTIVE embedding-plane probe. A verify that passes its roundtrip
+ * keyless-style while the configured embedder and the schema column disagree
+ * certifies a brain on which every keyed write fails ("expected N dimensions,
+ * not M"). Config numbers can lie about what the runtime emits (the observed
+ * split emitted the compiled-in default, a width no config plane named), so
+ * in keyed mode this embeds ONE short probe string through the same
+ * document-side path put_page uses and compares the RETURNED width to the
+ * actual `content_chunks.embedding` column width. Keyless installs pass (no
+ * active plane exists — writes store no vectors by design); a transient probe
+ * failure WARNs (the roundtrip owns hard put failures); a confirmed width
+ * mismatch is a named FAIL with the recovery command.
+ */
+export async function checkEmbeddingPlane(
+  engine: BrainEngine,
+  caps: CapabilityReport,
+): Promise<VerifyCheck> {
+  const id = 'embedding_plane';
+  // S2: resolve the registry-ACTIVE write column FIRST — comparing the
+  // embedder to the literal legacy `embedding` column false-FAILs a healthy
+  // brain whose registry routes writes elsewhere (e.g. a 1024d Voyage
+  // column). An unresolvable registry row is itself a genuine FAIL: every
+  // chunk write throws the resolver error until the config row is fixed.
+  let activeColName: string;
+  try {
+    const { resolveActiveEmbeddingColumnFromEngine } = await import('../search/embedding-column.ts');
+    activeColName = (await resolveActiveEmbeddingColumnFromEngine(engine)).name;
+  } catch (e) {
+    return {
+      id,
+      ok: false,
+      detail:
+        `the configured embedding column cannot be resolved (${(e as Error).message}) — every chunk ` +
+        `write fails until the registry row is fixed. Inspect \`gbrain config get search_embedding_column\` ` +
+        `and \`gbrain config get embedding_columns\`.`,
+    };
+  }
+  const colLabel = `content_chunks.${activeColName}`;
+  let colDims: number | null = null;
+  let colExists = false;
+  try {
+    const { readContentChunksColumnDim } = await import('../embedding-dim-check.ts');
+    const col = await readContentChunksColumnDim(engine, activeColName);
+    colDims = col.dims;
+    colExists = col.exists;
+  } catch (e) {
+    return { id, ok: true, warn: true, detail: `embedding column width probe failed (${colLabel}): ${(e as Error).message}` };
+  }
+  if (!caps.embeddings.available) {
+    return {
+      id,
+      ok: true,
+      detail: `keyless — no embedding provider configured; writes store no vectors (active column ${colLabel}: ${colExists ? `${colDims ?? '?'}d` : 'absent'})`,
+    };
+  }
+  if (!colExists) {
+    return {
+      id,
+      ok: false,
+      detail: `embeddings are configured but the active ${colLabel} column is ABSENT — every embedding write fails. Run \`gbrain migrate embeddings --status\` to diagnose, then \`gbrain migrate embeddings --to <provider:model>\` to (re)build it.`,
+    };
+  }
+  try {
+    // Same document-side embed path put_page uses (import-file.ts embedBatch),
+    // lazy so keyless verifies never load the gateway.
+    const { embedBatch, getEmbeddingModelName } = await import('../embedding.ts');
+    const vecs = await embedBatch(['gbrain bootstrap verify embedding-plane probe']);
+    const got = vecs[0]?.length ?? 0;
+    let model = 'unknown';
+    try { model = getEmbeddingModelName(); } catch { /* label only */ }
+    if (colDims !== null && got !== colDims) {
+      return {
+        id,
+        ok: false,
+        detail:
+          `EMBEDDING PLANE SPLIT: the runtime embedder (${model}) returns ${got}d vectors but ` +
+          `${colLabel} is ${colDims}d — every embedding write fails ("expected ${colDims} ` +
+          `dimensions, not ${got}") and nothing is stored. Fix: gbrain migrate embeddings --to <provider:model> ` +
+          `--dim ${got} (or correct embedding_model/embedding_dimensions to match the column).`,
+      };
+    }
+    return {
+      id,
+      ok: true,
+      detail: `active plane verified end-to-end: ${model} emits ${got}d = ${colLabel} ${colDims ?? got}d`,
+    };
+  } catch (e) {
+    // A dead/misconfigured provider surfaces in the roundtrip put; this check
+    // only certifies plane AGREEMENT, so degrade to a warning here.
+    return { id, ok: true, warn: true, detail: `live embed probe failed (${(e as Error).message}) — cannot verify the active embedding plane end-to-end` };
   }
 }
 
@@ -478,7 +804,7 @@ function checkMcpSurface(): VerifyCheck {
           `--surface full) or \`gbrain config set mcp_surface full\`.`,
       };
     }
-    return { id, ok: true, detail: `mcp_surface: ${surface ?? 'full (default)'} — full op surface for registrations` };
+    return { id, ok: true, detail: `mcp_surface: ${surface ?? 'full (default)'} — ${surface === 'core' ? 'core memory op surface' : 'full op surface'} for registrations` };
   } catch (e) {
     return { id, ok: true, warn: true, detail: `mcp_surface config unreadable: ${(e as Error).message}` };
   }
@@ -498,6 +824,27 @@ function checkMcpSurface(): VerifyCheck {
 export function deriveWorkspaceSourceId(ws: string): string {
   const hash = createHash('sha256').update(realpathOrResolve(ws)).digest('hex').slice(0, 8);
   return `workspace-${hash}`;
+}
+
+/**
+ * Resolve the source id a verify run should exercise (#4328). An initialized
+ * manifest is authoritative (that's the id hooks/attach/status all follow).
+ * An UNINITIALIZED workspace has no manifest to consult — the old hardcoded
+ * 'workspace' fallback pointed the probe writes at a source no one ever
+ * registered, so put_page died on its sources FK. Instead, run the standard
+ * source-resolution chain rooted at the workspace (registered local_path →
+ * brain default → seeded 'default'), which always lands on a real source.
+ * Any resolver surprise degrades to 'default' (seeded by migration) rather
+ * than failing verify before it can print a report.
+ */
+export async function resolveVerifySourceId(engine: BrainEngine, ws: string): Promise<string> {
+  const state = readManifest(ws);
+  if (state.state === 'initialized') return state.manifest.source_id;
+  try {
+    return await resolveSourceId(engine, null, ws);
+  } catch {
+    return 'default';
+  }
 }
 
 /**
@@ -559,7 +906,7 @@ interface RoundtripOutcome {
 /** The G1/CX2-5 core: put_page (real op, remote:false) → committed file under
  * brain/ → sweep → graph floor via link tables → get_page → search → magic
  * moment (keyless fence fact) → delete probes. */
-async function runRoundtrip(
+export async function runRoundtrip(
   engine: BrainEngine,
   ws: string,
   sourceId: string,
@@ -571,140 +918,149 @@ async function runRoundtrip(
   const getPage = findOp('get_page');
   const queryOp = findOp('query');
 
-  await sweepProbeLeftovers(engine, ws, sourceId);
+  const conflict = await findNonProbeConflict(engine, ws, sourceId, opts.brainDir);
+  if (conflict) {
+    checks.push({ id: 'roundtrip', ok: false, detail: conflict });
+    return { checks };
+  }
 
-  // 1. Write both probe pages through the REAL op handler [G1].
-  let writeThroughDetail = '';
+  await sweepProbeLeftovers(engine, ws, sourceId, opts.brainDir);
+
+  const written = new Map<string, ProbeWrite>();
   try {
-    await putPage.handler(ctx, { slug: VERIFY_PROBE_ENTITY_SLUG, content: PROBE_ENTITY_CONTENT });
-    const res = (await putPage.handler(ctx, { slug: VERIFY_PROBE_SLUG, content: PROBE_CONTENT })) as {
-      write_through?: { written: boolean; path?: string; skipped?: string; error?: string };
-    };
-    const wt = res.write_through;
-    const expectedFile = join(ws, 'brain', `${VERIFY_PROBE_SLUG}.md`);
-    if (wt?.written && wt.path && existsSync(wt.path)) {
-      writeThroughDetail = `file materialized at ${wt.path}`;
-      checks.push({ id: 'roundtrip', ok: true, detail: `put_page landed in DB and ${writeThroughDetail}` });
-    } else if (existsSync(expectedFile)) {
-      checks.push({ id: 'roundtrip', ok: true, detail: `put_page landed in DB and file materialized at ${expectedFile}` });
-    } else {
-      // [G1] A green verify with an empty repo is impossible: name the
-      // write-through problem explicitly.
-      const why = wt?.skipped ?? wt?.error ?? 'write-through reported nothing';
-      checks.push({
-        id: 'roundtrip',
-        ok: false,
-        detail:
-          `put_page wrote the DB but NO file appeared under brain/ (write-through: ${why}). ` +
-          `The workspace source must be registered with its brain/ dir as local_path ` +
-          `(gbrain sources add ${sourceId} --path ${join(ws, 'brain')}) or agent writes never reach the repo.`,
-      });
+    // 1. Write both probe pages through the REAL op handler [G1].
+    let writeThroughDetail = '';
+    try {
+      await putPage.handler(ctx, { slug: VERIFY_PROBE_ENTITY_SLUG, content: PROBE_ENTITY_CONTENT });
+      await recordProbeWrite(engine, sourceId, VERIFY_PROBE_ENTITY_SLUG, written);
+      const res = (await putPage.handler(ctx, { slug: VERIFY_PROBE_SLUG, content: PROBE_CONTENT })) as {
+        write_through?: { written: boolean; path?: string; skipped?: string; error?: string };
+      };
+      await recordProbeWrite(engine, sourceId, VERIFY_PROBE_SLUG, written);
+      const wt = res.write_through;
+      let expectedFile = opts.brainDir === null ? null : join(opts.brainDir ?? join(ws, 'brain'), `${VERIFY_PROBE_SLUG}.md`);
+      if (wt?.written && !wt.path && !expectedFile) {
+        try {
+          const target = await resolvePageWriteTarget(engine, VERIFY_PROBE_SLUG, sourceId);
+          if (target.ok) expectedFile = target.filePath;
+        } catch { // silent-read-ok: target lookup after put_page is advisory; falls through to standard checks
+        }
+      }
+      if (wt?.written && wt.path && existsSync(wt.path)) {
+        writeThroughDetail = `file materialized at ${wt.path}`;
+        checks.push({ id: 'roundtrip', ok: true, detail: `put_page landed in DB and ${writeThroughDetail}` });
+      } else if (expectedFile && existsSync(expectedFile)) {
+        checks.push({ id: 'roundtrip', ok: true, detail: `put_page landed in DB and file materialized at ${expectedFile}` });
+      } else if (wt?.skipped === 'disabled_by_config') {
+        checks.push({
+          id: 'roundtrip',
+          ok: true,
+          warn: true,
+          detail:
+            `put_page landed in DB; no file under brain/ because sync.write_through is disabled by config — ` +
+            `agent writes stay DB-only (run \`gbrain config set sync.write_through true\` to materialize repo files)`,
+        });
+      } else if (opts.repoLess && wt?.skipped === 'no_repo_configured') {
+        checks.push({ id: 'roundtrip', ok: true, detail: `put_page landed in DB (repo-less source '${sourceId}')` });
+      } else {
+        const why = wt?.skipped ?? wt?.error ?? 'write-through reported nothing';
+        const hintDir = opts.brainDir ?? join(ws, 'brain');
+        checks.push({
+          id: 'roundtrip',
+          ok: false,
+          detail:
+            `put_page wrote the DB but NO file materialized (write-through: ${why}). ` +
+            `Ensure the source local_path or sync.repo_path points at an existing directory ` +
+            `(gbrain sources add ${sourceId} --path ${hintDir}) or agent writes never reach disk.`,
+        });
+        return { checks };
+      }
+    } catch (e) {
+      checks.push({ id: 'roundtrip', ok: false, detail: putPageFailureDetail(e, ctx.writeWaitMs) });
       return { checks };
     }
-  } catch (e) {
-    checks.push({ id: 'roundtrip', ok: false, detail: `put_page failed: ${(e as Error).message}` });
-    return { checks };
-  }
 
-  // 2. Sweep — the `gbrain sweep --once` equivalent, run in-process because
-  // verify's caller holds the engine [CX2-5].
-  const caps = opts.capabilities ?? detectCapabilities();
-  try {
-    const report = await runMaintenanceSweep(engine, {
-      sourceId,
-      budgetMs: opts.sweepBudgetMs ?? 20_000,
-      capabilities: caps,
-      log: opts.log,
-    });
-    opts.log?.(`[verify] sweep: facts=${report.factsReconciled} links=${report.linksExtracted} timeline=${report.timelineExtracted}`);
-  } catch (e) {
-    checks.push({ id: 'graph_floor', ok: false, detail: `maintenance sweep failed: ${(e as Error).message}` });
-    return { checks };
-  }
-
-  // 3. Graph floor: ≥1 extracted edge, answered through the link tables.
-  try {
-    const links = await engine.getLinks(VERIFY_PROBE_SLUG, { sourceId });
-    const edge = links.find((l) => l.to_slug === VERIFY_PROBE_ENTITY_SLUG);
-    const backlinks = await engine.getBacklinks(VERIFY_PROBE_ENTITY_SLUG, { sourceId });
-    const back = backlinks.find((l) => l.from_slug === VERIFY_PROBE_SLUG);
-    if (edge && back) {
-      checks.push({ id: 'graph_floor', ok: true, detail: `entity link extracted and the edge-only query answers (probe → entity, ${links.length} outbound / ${backlinks.length} inbound)` });
-    } else {
-      checks.push({ id: 'graph_floor', ok: false, detail: `expected probe→entity edge missing after sweep (outbound: ${links.length}, inbound: ${backlinks.length}) — link extraction is not compounding the graph` });
-    }
-  } catch (e) {
-    checks.push({ id: 'graph_floor', ok: false, detail: `edge query failed: ${(e as Error).message}` });
-  }
-
-  // 4. get_page + search recall.
-  try {
-    await getPage.handler(ctx, { slug: VERIFY_PROBE_SLUG });
-  } catch (e) {
-    checks.push({ id: 'roundtrip', ok: false, detail: `get_page read-back failed: ${(e as Error).message}` });
-  }
-  try {
-    const result = await queryOp.handler(ctx, {
-      query: 'bootstrap verify probe lighthouse',
-      limit: 10,
-      expand: false,
-    });
-    const found = JSON.stringify(result).includes(VERIFY_PROBE_SLUG);
-    if (!found) {
-      checks.push({ id: 'roundtrip', ok: false, detail: `search did not return the probe page (${caps.search} search) — retrieval round-trip broken` });
-    }
-  } catch (e) {
-    checks.push({ id: 'roundtrip', ok: false, detail: `search failed: ${(e as Error).message}` });
-  }
-
-  // 5. Magic moment [CX-P0.5]: the fence fact reconciled by the ZERO-LLM
-  // sweep pass, read back at visibility='world' (what the harness can read).
-  try {
-    const rows = await engine.executeRaw<{ fact: string }>(
-      `SELECT fact FROM facts WHERE source_id = $1 AND visibility = 'world' AND fact LIKE $2 LIMIT 1`,
-      [sourceId, `%${VERIFY_MAGIC_TOKEN}%`],
-    );
-    if (rows.length > 0) {
-      checks.push({ id: 'magic_moment', ok: true, detail: `fence-written fact recalled at visibility=world (keyless path: ${caps.mode === 'keyless' ? 'yes' : 'keyed install, same zero-LLM pass'})` });
-    } else {
-      checks.push({ id: 'magic_moment', ok: false, detail: 'the ## Facts fence fact never reached the facts index — keyless memory (agent-authored fences) is broken; check the sweep fence pass' });
-    }
-  } catch (e) {
-    checks.push({ id: 'magic_moment', ok: false, detail: `facts read-back failed: ${(e as Error).message}` });
-  }
-
-  // 6. Delete the probes [G13] — failure is a WARNING, never a verify fail.
-  // HARD delete via the engine primitive (same as sweepProbeLeftovers): the
-  // probe is not user content and verify is a trusted local caller. The
-  // delete_page OP is a v0.26.5 SOFT delete (sets deleted_at, row stays in
-  // pages until the 72h purge) — using it here left two probe tombstones in
-  // the user's brain after every verify run, visible to include_deleted
-  // readers and pinned as residue by the Postgres e2e cleanup assertion.
-  const deleteWarnings: string[] = [];
-  for (const slug of [VERIFY_PROBE_SLUG, VERIFY_PROBE_ENTITY_SLUG]) {
+    // 2. Sweep — the `gbrain sweep --once` equivalent, run in-process because
+    // verify's caller holds the engine [CX2-5]. #6786: passes 1 and 2 only.
+    // The probes never need the corpus pass, and verify's engine runs without
+    // the gateway extraction would use: every pending transcript came back
+    // chat_unavailable and was marked ingested with zero facts.
+    const caps = opts.capabilities ?? detectCapabilities();
     try {
-      await engine.deletePage(slug, { sourceId });
+      const report = await runMaintenanceSweep(engine, {
+        sourceId,
+        budgetMs: opts.sweepBudgetMs ?? 20_000,
+        corpus: false,
+        log: opts.log,
+      });
+      opts.log?.(`[verify] sweep: facts=${report.factsReconciled} links=${report.linksExtracted} timeline=${report.timelineExtracted}`);
     } catch (e) {
-      deleteWarnings.push(`${slug}: ${(e as Error).message}`);
+      checks.push({ id: 'graph_floor', ok: false, detail: `maintenance sweep failed: ${(e as Error).message}` });
+      return { checks };
+    }
+
+    // 3. Graph floor: ≥1 extracted edge, answered through the link tables.
+    try {
+      const links = await engine.getLinks(VERIFY_PROBE_SLUG, { sourceId });
+      const edge = links.find((l) => l.to_slug === VERIFY_PROBE_ENTITY_SLUG);
+      const backlinks = await engine.getBacklinks(VERIFY_PROBE_ENTITY_SLUG, { sourceId });
+      const back = backlinks.find((l) => l.from_slug === VERIFY_PROBE_SLUG);
+      if (edge && back) {
+        checks.push({ id: 'graph_floor', ok: true, detail: `entity link extracted and the edge-only query answers (probe → entity, ${links.length} outbound / ${backlinks.length} inbound)` });
+      } else {
+        checks.push({ id: 'graph_floor', ok: false, detail: `expected probe→entity edge missing after sweep (outbound: ${links.length}, inbound: ${backlinks.length}) — link extraction is not compounding the graph` });
+      }
+    } catch (e) {
+      checks.push({ id: 'graph_floor', ok: false, detail: `edge query failed: ${(e as Error).message}` });
+    }
+
+    // 4. get_page + search recall.
+    try {
+      await getPage.handler(ctx, { slug: VERIFY_PROBE_SLUG });
+    } catch (e) {
+      checks.push({ id: 'roundtrip', ok: false, detail: `get_page read-back failed: ${(e as Error).message}` });
     }
     try {
-      rmSync(join(ws, 'brain', `${slug}.md`), { force: true });
-    } catch {
-      /* best effort */
+      const result = await queryOp.handler(ctx, {
+        query: 'bootstrap verify probe lighthouse',
+        limit: 10,
+        expand: false,
+      });
+      const found = JSON.stringify(result).includes(VERIFY_PROBE_SLUG);
+      if (!found) {
+        checks.push({ id: 'roundtrip', ok: false, detail: `search did not return the probe page (${caps.search} search) — retrieval round-trip broken` });
+      }
+    } catch (e) {
+      checks.push({ id: 'roundtrip', ok: false, detail: `search failed: ${(e as Error).message}` });
     }
-  }
-  try {
-    // Exact-identity delete (see sweepProbeLeftovers): only facts whose fence
-    // lives on a probe page, never a token substring match over user facts.
-    await engine.executeRaw(
-      `DELETE FROM facts WHERE source_id = $1 AND source_markdown_slug IN ($2, $3)`,
-      [sourceId, VERIFY_PROBE_SLUG, VERIFY_PROBE_ENTITY_SLUG],
-    );
-  } catch {
-    /* best effort */
-  }
-  if (deleteWarnings.length > 0) {
-    checks.push({ id: 'probe_cleanup', ok: false, warn: true, detail: `probe deletion incomplete: ${deleteWarnings.join('; ')}` });
+
+    // 5. Magic moment [CX-P0.5]: the fence fact reconciled by the ZERO-LLM
+    // sweep pass, read back at visibility='world' (what the harness can read).
+    try {
+      const rows = await engine.executeRaw<{ fact: string }>(
+        `SELECT fact FROM facts WHERE source_id = $1 AND visibility = 'world' AND fact LIKE $2 LIMIT 1`,
+        [sourceId, `%${VERIFY_MAGIC_TOKEN}%`],
+      );
+      if (rows.length > 0) {
+        checks.push({ id: 'magic_moment', ok: true, detail: `fence-written fact recalled at visibility=world (keyless path: ${caps.mode === 'keyless' ? 'yes' : 'keyed install, same zero-LLM pass'})` });
+      } else {
+        checks.push({ id: 'magic_moment', ok: false, detail: 'the ## Facts fence fact never reached the facts index — keyless memory (agent-authored fences) is broken; check the sweep fence pass' });
+      }
+    } catch (e) {
+      checks.push({ id: 'magic_moment', ok: false, detail: `facts read-back failed: ${(e as Error).message}` });
+    }
+  } finally {
+    // 6. Delete the probes [G13] — failure is a WARNING, never a verify fail.
+    // HARD delete via the engine primitive (same as sweepProbeLeftovers): the
+    // probe is not user content and verify is a trusted local caller. The
+    // delete_page OP is a v0.26.5 SOFT delete (sets deleted_at, row stays in
+    // pages until the 72h purge) — using it here left two probe tombstones in
+    // the user's brain after every verify run, visible to include_deleted
+    // readers and pinned as residue by the Postgres e2e cleanup assertion.
+    const deleteWarnings = await removeProbes(engine, ws, sourceId, opts.brainDir, written);
+    if (deleteWarnings.length > 0) {
+      checks.push({ id: 'probe_cleanup', ok: false, warn: true, detail: `probe deletion incomplete: ${deleteWarnings.join('; ')}` });
+    }
   }
 
   return { checks };
@@ -736,26 +1092,43 @@ async function checkHooksSmoke(engine: BrainEngine, ws: string, sourceId: string
   }
   let server: { close: () => void } | null = null;
   const prevSource = process.env.GBRAIN_SOURCE;
+  const socketPath = resolveSocketPath(dataDir);
+  // #4474: prefer the REAL socket. Pre-fix the smoke ALWAYS started its own
+  // in-process IPC server, so it manufactured the exact condition it was
+  // testing — a serve posture that never binds IPC (the old `serve --http`)
+  // still passed verify while every production hook degraded to no_serve.
+  // A LIVE socket now means "a live serve is the provider; exercise IT";
+  // only when nothing listens do we self-provide (plumbing-only smoke) and
+  // say so honestly in the result. Probed, not existsSync'd: a socket file a
+  // dead serve left behind must not read as a live provider (the smoke would
+  // "exercise" a listener that isn't there and fail as no_serve).
+  const liveSocket = await socketHasLiveListener(socketPath);
   try {
-    const secret = ensureIpcSecret(dataDir);
-    server = await startResolveIpcServer(
-      resolveSocketPath(dataDir),
-      {
-        resolve: async () => null,
-        turn_context: (req) =>
-          assembleTurnContext(engine, {
-            sourceId,
-            window: req.window,
-            ...(req.priorContextText !== undefined ? { priorContextText: req.priorContextText } : {}),
-            ...(req.sessionId !== undefined ? { sessionId: req.sessionId } : {}),
-            ...(req.maxBytes !== undefined ? { maxBytes: req.maxBytes } : {}),
-          }),
-      },
-      { secret, boundSourceId: sourceId },
-    );
-    if (!server) {
-      return { id, ok: true, warn: true, detail: 'could not bind the IPC socket (a live serve owns it?) — smoke skipped; the live serve itself is the IPC provider' };
+    if (!liveSocket) {
+      const secret = ensureIpcSecret(dataDir);
+      server = await startResolveIpcServer(
+        socketPath,
+        {
+          resolve: async () => null,
+          turn_context: (req) =>
+            assembleTurnContext(engine, {
+              sourceId,
+              window: req.window,
+              ...(req.priorContextText !== undefined ? { priorContextText: req.priorContextText } : {}),
+              ...(req.sessionId !== undefined ? { sessionId: req.sessionId } : {}),
+              ...(req.maxBytes !== undefined ? { maxBytes: req.maxBytes } : {}),
+            }),
+        },
+        { secret, boundSourceId: sourceId },
+      );
+      if (!server) {
+        return { id, ok: true, warn: true, detail: 'could not bind the IPC socket (a live serve owns it?) — smoke skipped; the live serve itself is the IPC provider' };
+      }
     }
+    // Provenance suffix for every outcome below: which listener answered.
+    const via = liveSocket
+      ? 'via the live serve’s IPC socket'
+      : `via a verify-owned IPC server (no live serve socket at ${socketPath} — hooks stay degraded (no_serve) until a running \`gbrain serve\` binds it)`;
     process.env.GBRAIN_SOURCE = sourceId;
     // USER_PROMPT_DEADLINE_MS is the hook's own budget — the smoke compares
     // against the same constant it enforces (no drifting hardcoded copy).
@@ -768,6 +1141,7 @@ async function checkHooksSmoke(engine: BrainEngine, ws: string, sourceId: string
         out += s;
       },
       cwd: ws,
+      turnRule: null,
     });
     const elapsed = Date.now() - t0;
     if (code !== 0) return { id, ok: false, detail: `hook exited ${code} (must fail open with exit 0)` };
@@ -775,22 +1149,26 @@ async function checkHooksSmoke(engine: BrainEngine, ws: string, sourceId: string
       if (elapsed >= USER_PROMPT_DEADLINE_MS) {
         // [A7] Real latency is a non-gating benchmark — the hard deadline
         // assertion lives in the hook tests against an injected slow-IPC stub.
-        return { id, ok: true, warn: true, detail: `context block delivered but in ${elapsed}ms (over the ${USER_PROMPT_DEADLINE_MS}ms budget on this box) — watch hook latency` };
+        return { id, ok: true, warn: true, detail: `context block delivered but in ${elapsed}ms (over the ${USER_PROMPT_DEADLINE_MS}ms budget on this box) ${via} — watch hook latency` };
       }
-      return { id, ok: true, detail: `context block delivered in ${elapsed}ms (${out.trim().length} chars)` };
+      // #4474: a self-provided listener is a plumbing-only pass — production
+      // hooks still need a live serve to bind the socket, so it WARNS.
+      return liveSocket
+        ? { id, ok: true, detail: `context block delivered in ${elapsed}ms (${out.trim().length} chars) ${via}` }
+        : { id, ok: true, warn: true, detail: `context block delivered in ${elapsed}ms (${out.trim().length} chars) ${via}` };
     }
     // Empty stdout must be a DOCUMENTED degradation — read the heartbeat it wrote.
     const tail = await readHeartbeatTail(1);
     const reason = tail[tail.length - 1]?.reason ?? 'empty_block';
     if (reason === 'empty_block' || reason === 'empty_window') {
-      return { id, ok: true, warn: true, detail: `empty context block in ${elapsed}ms (documented degradation: ${reason}) — plumbing works, brain has nothing to volunteer yet` };
+      return { id, ok: true, warn: true, detail: `empty context block in ${elapsed}ms (documented degradation: ${reason}) ${via} — plumbing works, brain has nothing to volunteer yet` };
     }
     if (reason === 'deadline' || reason === 'ipc_unavailable' || reason === 'server_budget') {
       // [A7] Latency-shaped degradations don't gate verify (slow CI box ≠
       // broken install); the reason is named so a human can judge.
-      return { id, ok: true, warn: true, detail: `hook degraded on latency (${reason}) in ${elapsed}ms — non-gating; re-run on an idle machine if it persists` };
+      return { id, ok: true, warn: true, detail: `hook degraded on latency (${reason}) in ${elapsed}ms ${via} — non-gating; re-run on an idle machine if it persists` };
     }
-    return { id, ok: false, detail: `hook degraded (${reason}) in ${elapsed}ms — stdin→IPC→stdout plumbing is not healthy` };
+    return { id, ok: false, detail: `hook degraded (${reason}) in ${elapsed}ms ${via} — stdin→IPC→stdout plumbing is not healthy` };
   } catch (e) {
     return { id, ok: false, detail: `hooks smoke failed: ${(e as Error).message}` };
   } finally {
@@ -804,13 +1182,24 @@ async function checkHooksSmoke(engine: BrainEngine, ws: string, sourceId: string
   }
 }
 
-function checkPushProbe(ws: string): VerifyCheck {
+export function checkPushProbe(ws: string): VerifyCheck {
   const id = 'push_probe';
   try {
     // Read through the shared per-root reader [D8/D13] — a v0.45.8+ push
     // writes push-status-<roothash>.json, not the legacy single file, so the
     // old direct read reported "no push recorded" on every fresh install.
     const entries = readPushStatuses();
+    const origin = gitOriginUrl(ws);
+    // #5606: where a push is expected (an origin or a recorded push), a managed
+    // canonical worktree is pushed by the persistence owner's Git effect;
+    // sources push is refused there, so never recommend it. A local-only
+    // managed workspace stays local-only below.
+    const managed = (entries.length > 0 || origin) ? managedFilesystemRootFor(ws) : null;
+    if (managed) {
+      const source = managed.sourceId ?? '<source>';
+      return { id, ok: true, detail: `managed canonical worktree${managed.sourceId ? ` (source ${managed.sourceId})` : ''} — page writes are committed and pushed by the persistence owner's Git effect, not by sources push; `
+        + `check \`gbrain sources writer status ${source} --json\` (git_durability) and enable with \`gbrain sources writer git-durability ${source} --enable --dry-run\` if it is off` };
+    }
     if (entries.length > 0) {
       const { failing } = summarizePushStatuses(entries);
       if (failing.length > 0) {
@@ -821,7 +1210,6 @@ function checkPushProbe(ws: string): VerifyCheck {
       const ok = entries.find((e) => e.ok === true);
       return { id, ok: true, detail: `last workspace push succeeded (${ok?.ts ?? 'unknown time'})` };
     }
-    const origin = gitOriginUrl(ws);
     if (origin) return { id, ok: true, warn: true, detail: 'origin exists but no push recorded yet — run `gbrain sources push` once to prove the persistence path' };
     return { id, ok: true, detail: 'local-only mode — no push expected' };
   } catch (e) {
@@ -922,6 +1310,7 @@ export async function verifyWorkspace(
   checks.push(await checkDoctorGreen(engine));
   const engineHealthy = checks.find((c) => c.id === 'doctor_green')?.ok === true;
 
+  let sourceRegistered = true;
   if (engineHealthy) {
     // Transient-engine work while we hold the engine (before/independent of
     // host registration): the CX-P1.1 visibility posture and the source-id
@@ -930,10 +1319,22 @@ export async function verifyWorkspace(
     const collision = await resolveSourceIdCollision(engine, ws);
     if (collision.sourceId !== null) sourceId = collision.sourceId;
     if (collision.check !== null) checks.push(collision.check);
+    // #4328 — registration probe. Probe writes against an UNREGISTERED source
+    // die on their sources FK with a raw constraint error that names nothing a
+    // user can act on. Detect the gap up front so the roundtrip/hooks-smoke
+    // report the one command that fixes it instead. Probe failure fails OPEN
+    // (the roundtrip owns surfacing real engine errors).
+    try {
+      const rows = await engine.executeRaw<{ one: number }>(`SELECT 1 AS one FROM sources WHERE id = $1`, [sourceId]);
+      sourceRegistered = rows.length > 0;
+    } catch {
+      sourceRegistered = true;
+    }
   }
 
   checks.push(checkTokenSweep(ws));
   checks.push(checkByteFloors(ws));
+  checks.push(checkWritebackContract(ws));
   checks.push(checkSecretScan(ws));
   checks.push(checkDenyGlobs(ws));
   checks.push(await checkRepoPrivacy(ws));
@@ -941,8 +1342,24 @@ export async function verifyWorkspace(
   checks.push(checkMcpJsonHygiene(ws));
   checks.push(checkHookCarrierOverlap(ws));
 
-  // Round-trip family only makes sense on a reachable engine.
-  if (engineHealthy) {
+  // Round-trip family only makes sense on a reachable engine. The
+  // embedding-plane check (#4287) runs FIRST so a plane split gets its named
+  // diagnosis before the roundtrip's put surfaces the raw dimension error —
+  // and so a keyless-passing roundtrip can never certify a brain whose keyed
+  // writes all fail.
+  if (engineHealthy && !sourceRegistered) {
+    checks.push(await checkEmbeddingPlane(engine, caps));
+    // #4328 — a put against the unregistered source would only surface the
+    // raw FK constraint text. Name the actual gap + the one-command fix.
+    checks.push({
+      id: 'roundtrip',
+      ok: false,
+      detail:
+        `skipped — source '${sourceId}' is not registered in this brain, so probe writes cannot land. ` +
+        `Register it (gbrain sources add ${sourceId} --path ${join(ws, 'brain')}) and re-run \`gbrain bootstrap verify\`.`,
+    });
+  } else if (engineHealthy) {
+    checks.push(await checkEmbeddingPlane(engine, caps));
     const rt = await runRoundtrip(engine, ws, sourceId, { ...opts, capabilities: caps });
     checks.push(...rt.checks);
   } else {
@@ -954,6 +1371,10 @@ export async function verifyWorkspace(
 
   if (opts.skipHooksSmoke) {
     checks.push({ id: 'hooks_smoke', ok: true, detail: 'skipped by caller' });
+  } else if (!sourceRegistered) {
+    // #4328 — the smoke binds GBRAIN_SOURCE to the workspace source; against
+    // an unregistered id it can only rediscover the roundtrip's finding.
+    checks.push({ id: 'hooks_smoke', ok: true, detail: `skipped — source '${sourceId}' is not registered (see roundtrip)` });
   } else {
     checks.push(await checkHooksSmoke(engine, ws, sourceId));
   }
@@ -1000,9 +1421,10 @@ export async function verifyWorkspace(
 /**
  * The post-tour hand-off block [OOBE]: the two things a fresh user must walk
  * away UNDERSTANDING, in priority order —
- *   1. OWNERSHIP: the brain is markdown in a repo THEY own (or local-only,
- *      with the one command that gives it a durable home). Ownership is the
- *      trust story; say the URL, say what owning it means.
+ *   1. OWNERSHIP: identity files and committed Markdown pages are in a repo
+ *      THEY own (or remain local-only). Database-only memory needs a separate
+ *      complete backup; deleting the repo does not erase every memory copy.
+ *      Say the URL and explain both the ownership and backup boundaries.
  *   2. THE ONE NEXT ACTION: run the cold-start skill. An empty brain is a
  *      database; every flagship skill (book-mirror, briefings, meeting prep)
  *      only becomes magical once the brain holds the user's real life —
@@ -1015,15 +1437,17 @@ export function buildHandoff(ws: string): string[] {
   const origin = gitOriginUrl(ws);
   const ownership = origin
     ? [
-        `What you own: every memory your agent keeps is a markdown file in YOUR private repo — ${origin}.`,
-        'Read it any time, take it to a second machine (`gbrain bootstrap attach`), or delete it and the brain is gone. It is yours.',
+        `What you own: your agent's identity files and committed Markdown pages are in YOUR private repo — ${origin}.`,
+        'Read those files any time, or clone the workspace on another machine and run `gbrain bootstrap attach`.',
       ]
     : [
-        'What you own: your agent\'s memory is markdown on this machine only (no remote yet).',
-        'Run `gbrain bootstrap repo` any time to give it a private GitHub home you own — readable, portable, deletable.',
+        'What you own: your agent\'s files and database remain on this machine (no remote yet).',
+        'Run `gbrain bootstrap repo` any time to keep the workspace files in your own private GitHub repo.',
       ];
   return [
     ...ownership,
+    'Facts, corrections, jobs, and accounting can exist only in the database; a Git clone is not a complete memory backup.',
+    'Back up and restore the full database separately. Deleting the repository does not erase database records, history, source material, or backups.',
     '',
     'Fill it next: an empty brain is a database; a filled one is a memory.',
     'Ask your agent to run the cold-start skill — it imports your real life',

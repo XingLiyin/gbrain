@@ -4,9 +4,11 @@
 # stage 1:Bun 编译独立 Linux 二进制
 FROM oven/bun:1 AS build
 WORKDIR /src
+COPY package.json bun.lock ./
+RUN bun install --frozen-lockfile --ignore-scripts
 COPY . .
-RUN bun install --frozen-lockfile \
- && bun build --compile --outfile /out/gbrain src/cli.ts
+RUN bun build --compile --bytecode --format=esm --no-compile-autoload-bunfig \
+      --outfile /out/gbrain src/cli.ts src/core/skills/resolver/hook-worker.ts
 
 # stage 2:运行时(debian + openssh + git + gitolite3)
 FROM debian:bookworm-slim

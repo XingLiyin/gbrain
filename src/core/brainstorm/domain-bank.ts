@@ -23,10 +23,10 @@
  *      fall back to LLM-invented domains — that undercuts the brain-native
  *      thesis.
  *
- * Prefix enumeration cached in the `config` table with 1h TTL (D3 +
- * codex round 2 #7 — source-scoped). Cache miss does a full
- * `SELECT DISTINCT substring(slug from '^[^/]+/[^/]+') FROM pages` (~100-500ms
- * on 30K-page brains); 99%+ of brainstorm calls hit the cache.
+ * Prefix enumeration cached in the process with 1h TTL (D3 + codex round 2
+ * #7 — source-scoped; #7838 moved it out of the `config` table). Cache miss
+ * does a full `SELECT DISTINCT substring(slug from '^[^/]+/[^/]+') FROM pages`
+ * (~100-500ms on 30K-page brains), once per process and scope.
  *
  * Far-page content sanitized via INJECTION_PATTERNS from `think/sanitize.ts`
  * — same trust boundary as takes content (v0.28.8).
@@ -40,6 +40,8 @@
 import type { BrainEngine } from '../engine.ts';
 import type { DomainBankRow } from '../types.ts';
 import { INJECTION_PATTERNS } from '../think/sanitize.ts';
+import { isHardExcludedSlug, resolveHardExcludes } from '../search/source-boost.ts';
+import { buildHardExcludeClause } from '../search/sql-ranking.ts';
 
 /** Default 1-hour TTL for the prefix-enumeration cache (D3). */
 export const PREFIX_CACHE_TTL_MS = 60 * 60 * 1000;
@@ -135,64 +137,46 @@ interface PrefixCacheEntry {
   cached_at: number;
 }
 
-function prefixCacheKey(sourceId: string | undefined): string {
-  // Source-scoped per codex round 2 #7. Federated/mounted brains MUST use
-  // the per-source key to avoid serving prefixes from a foreign source.
-  return `brainstorm.domain_bank.prefixes:${sourceId ?? 'default'}`;
+/**
+ * Per engine and source scope, in this process (#7838). Not the `config`
+ * table: every command reads that table whole, so a large brain's prefix list
+ * there travelled with every call. The scope is every field enumeration
+ * honors, so a federated `sourceIds` call never shares the unscoped entry.
+ */
+let prefixCache = new WeakMap<BrainEngine, Map<string, PrefixCacheEntry>>();
+
+/** Test-only: forget every cached prefix list. */
+export function _resetPrefixCacheForTests(): void {
+  prefixCache = new WeakMap();
 }
 
 /**
- * Read + validate the cached prefix list for `sourceId`. Returns null on
- * cache miss, expired entry, parse failure, or invalid shape.
+ * The prefix list for this scope, from the process cache or enumerated. A
+ * miss also removes the row versions before #7838 cached in `config`.
  */
-async function readPrefixCache(
+async function cachedPrefixes(
   engine: BrainEngine,
-  sourceId: string | undefined,
+  opts: { sourceId?: string; sourceIds?: string[]; hardExcludes?: string[] },
   ttlMs: number
-): Promise<string[] | null> {
-  let raw: string | null;
+): Promise<string[]> {
+  const hardExcludes = opts.hardExcludes ?? resolveHardExcludes();
+  const scope = JSON.stringify([
+    opts.sourceIds ? [...opts.sourceIds].sort() : null,
+    opts.sourceId ?? null,
+    [...hardExcludes].sort(),
+  ]);
+  let entries = prefixCache.get(engine);
+  if (!entries) prefixCache.set(engine, entries = new Map());
+  const hit = entries.get(scope);
+  if (hit && Date.now() - hit.cached_at <= ttlMs) return hit.prefixes;
+  const prefixes = await enumeratePrefixes(engine, { ...opts, hardExcludes });
+  entries.set(scope, { prefixes, cached_at: Date.now() });
   try {
-    raw = await engine.getConfig(prefixCacheKey(sourceId));
+    await engine.unsetConfig(`brainstorm.domain_bank.prefixes:${opts.sourceId ?? 'default'}`);
   } catch {
-    return null;
+    // Best effort: the old row is only dead weight in the config table.
   }
-  if (!raw) return null;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return null;
-  }
-  if (
-    typeof parsed !== 'object'
-    || parsed === null
-    || !Array.isArray((parsed as PrefixCacheEntry).prefixes)
-    || typeof (parsed as PrefixCacheEntry).cached_at !== 'number'
-  ) {
-    return null;
-  }
-  const entry = parsed as PrefixCacheEntry;
-  if (Date.now() - entry.cached_at > ttlMs) return null;
-  // Type-narrow: every entry must be a string.
-  for (const p of entry.prefixes) {
-    if (typeof p !== 'string') return null;
-  }
-  return entry.prefixes;
-}
-
-async function writePrefixCache(
-  engine: BrainEngine,
-  sourceId: string | undefined,
-  prefixes: string[]
-): Promise<void> {
-  const entry: PrefixCacheEntry = { prefixes, cached_at: Date.now() };
-  try {
-    await engine.setConfig(prefixCacheKey(sourceId), JSON.stringify(entry));
-  } catch (err) {
-    // Cache-write failures are non-fatal — next call re-enumerates.
-    const msg = err instanceof Error ? err.message : String(err);
-    console.warn(`[domain-bank] prefix-cache write failed (non-fatal): ${msg}`);
-  }
+  return prefixes;
 }
 
 /**
@@ -206,15 +190,18 @@ async function writePrefixCache(
  */
 export async function enumeratePrefixes(
   engine: BrainEngine,
-  opts: { sourceId?: string; sourceIds?: string[] }
+  opts: { sourceId?: string; sourceIds?: string[]; hardExcludes?: string[] }
 ): Promise<string[]> {
   const sourceIds = opts.sourceIds ?? null;
   const sourceId = opts.sourceId ?? null;
+  const hardExcludes = opts.hardExcludes ?? resolveHardExcludes();
+  const hardExcludeClause = buildHardExcludeClause('slug', hardExcludes);
   const rows = await engine.executeRaw<{ prefix: string | null }>(
     `SELECT DISTINCT substring(slug from '^[^/]+/[^/]+') AS prefix
        FROM pages
        WHERE deleted_at IS NULL
          AND substring(slug from '^[^/]+/[^/]+') IS NOT NULL
+         ${hardExcludeClause}
          AND (
            ($1::text[] IS NOT NULL AND source_id = ANY($1::text[]))
            OR ($1::text[] IS NULL AND $2::text IS NOT NULL AND source_id = $2)
@@ -225,7 +212,7 @@ export async function enumeratePrefixes(
   );
   return rows
     .map((r) => r.prefix)
-    .filter((p): p is string => typeof p === 'string' && p.length > 0);
+    .filter((p): p is string => typeof p === 'string' && p.length > 0 && !isHardExcludedSlug(p, hardExcludes));
 }
 
 // ---------------------------------------------------------------------------
@@ -338,22 +325,14 @@ export async function fetchFar(
   }
   const ttlMs = opts.prefixCacheTtlMs ?? PREFIX_CACHE_TTL_MS;
   const embeddingColumn = opts.embeddingColumn;
+  const hardExcludes = resolveHardExcludes();
 
   // ---- Step 1: prefix enumeration (cache → DB) ----
   let allPrefixes: string[];
   if (opts.prefixListOverride) {
-    allPrefixes = opts.prefixListOverride;
+    allPrefixes = opts.prefixListOverride.filter((p) => !isHardExcludedSlug(p, hardExcludes));
   } else {
-    const cached = await readPrefixCache(engine, opts.sourceId, ttlMs);
-    if (cached) {
-      allPrefixes = cached;
-    } else {
-      allPrefixes = await enumeratePrefixes(engine, {
-        sourceId: opts.sourceId,
-        sourceIds: opts.sourceIds,
-      });
-      void writePrefixCache(engine, opts.sourceId, allPrefixes);
-    }
+    allPrefixes = await cachedPrefixes(engine, { sourceId: opts.sourceId, sourceIds: opts.sourceIds, hardExcludes }, ttlMs);
   }
   const totalPrefixes = allPrefixes.length;
 
@@ -388,33 +367,72 @@ export async function fetchFar(
   }
 
   // ---- Step 3: primary path — listPrefixSampledPages ----
-  let primaryRows: DomainBankRow[] = [];
+  // Always route through engine.listPrefixSampledPages (keeps Postgres RLS
+  // scoped-read transactions and RustEngine native parity). If a prefix's top
+  // row lands on a nested hard-excluded slug (e.g. atoms/topic/_staging/foo),
+  // add that slug to excludeSlugs and retry only the affected prefixes up to a
+  // bounded cap so active siblings still get picked without raw SQL scans.
+  const primaryRows: DomainBankRow[] = [];
   if (candidatePrefixes.length > 0) {
-    primaryRows = await engine.listPrefixSampledPages({
-      prefixes: candidatePrefixes,
-      excludeSlugs: closeSlugs,
-      staleBias: opts.staleBias,
-      staleThresholdDays: opts.staleThresholdDays,
-      sourceId: opts.sourceId,
-      sourceIds: opts.sourceIds,
-    });
+    let pendingPrefixes = candidatePrefixes;
+    const primaryExclude = new Set<string>(closeSlugs);
+    const MAX_PREFIX_RETRIES = 3;
+    for (let attempt = 0; attempt <= MAX_PREFIX_RETRIES && pendingPrefixes.length > 0; attempt++) {
+      const batch = await engine.listPrefixSampledPages({
+        prefixes: pendingPrefixes,
+        excludeSlugs: [...primaryExclude],
+        staleBias: opts.staleBias,
+        staleThresholdDays: opts.staleThresholdDays,
+        sourceId: opts.sourceId,
+        sourceIds: opts.sourceIds,
+      });
+      const retryPrefixes = new Set<string>();
+      for (const row of batch) {
+        if (isHardExcludedSlug(row.slug, hardExcludes)) {
+          primaryExclude.add(row.slug);
+          const rowPrefix = row.prefix ?? row.slug.match(/^[^/]+\/[^/]+/)?.[0] ?? null;
+          if (rowPrefix) retryPrefixes.add(rowPrefix);
+        } else {
+          primaryRows.push(row);
+        }
+      }
+      pendingPrefixes = [...retryPrefixes];
+    }
   }
 
   // ---- Step 4: fallback if primary didn't fill M ----
-  let fallbackRows: DomainBankRow[] = [];
+  // Always route through engine.listCorpusSample (RLS-scoped + RustEngine
+  // native), oversampling and retrying up to 3 bounded rounds when hard-
+  // excluded rows appear so fallback fills M without bypassing the engine API.
+  const fallbackRows: DomainBankRow[] = [];
   let usedFallback = false;
   if (primaryRows.length < m) {
     const need = m - primaryRows.length;
-    const excludeForFallback = [
+    const excludeForFallback = new Set<string>([
       ...closeSlugs,
       ...primaryRows.map((r) => r.slug),
-    ];
-    fallbackRows = await engine.listCorpusSample({
-      n: need,
-      excludeSlugs: excludeForFallback,
-      sourceId: opts.sourceId,
-      sourceIds: opts.sourceIds,
-    });
+    ]);
+    const MAX_FALLBACK_ROUNDS = 3;
+    for (let round = 0; round < MAX_FALLBACK_ROUNDS && fallbackRows.length < need; round++) {
+      const remaining = need - fallbackRows.length;
+      const fetchN = hardExcludes.length > 0
+        ? Math.min(Math.max(remaining * 4, 24), 200)
+        : remaining;
+      const batch = await engine.listCorpusSample({
+        n: fetchN,
+        excludeSlugs: [...excludeForFallback],
+        sourceId: opts.sourceId,
+        sourceIds: opts.sourceIds,
+      });
+      if (batch.length === 0) break;
+      for (const row of batch) {
+        excludeForFallback.add(row.slug);
+        if (!isHardExcludedSlug(row.slug, hardExcludes) && fallbackRows.length < need) {
+          fallbackRows.push(row);
+        }
+      }
+      if (batch.length < fetchN) break;
+    }
     usedFallback = fallbackRows.length > 0;
   }
 

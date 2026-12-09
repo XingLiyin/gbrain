@@ -13,7 +13,8 @@
  *      live backlog largely sits in dead per-run `dream-inline-*` queues no
  *      worker will ever drain), match (basename, hash16) to discovered
  *      transcripts, then:
- *        - matched below threshold      → cancel (frontier job not worth it)
+ *        - matched below the gate (threshold OR verified-segment rescue —
+ *          ONE predicate with the synthesize fan-out) → cancel
  *        - matched above, stale queue   → cancel as `converted_for_resubmit`
  *          (cancelled rows release their idempotency slot, so the next cycle
  *          re-adds them into ITS live private drain — this is what actually
@@ -35,7 +36,8 @@
  */
 
 import { basename } from 'node:path';
-import { createInterface } from 'node:readline';
+import { consentGate, engineConsentEnv } from '../core/consent-cli.ts';
+import type { Authorization } from '../core/consent.ts';
 import type { BrainEngine, DreamVerdict } from '../core/engine.ts';
 import {
   loadSynthConfig,
@@ -49,8 +51,13 @@ import {
   CHARS_PER_TOKEN,
   type TriageFileReport,
 } from '../core/cycle/synthesize.ts';
-import { discoverTranscripts } from '../core/cycle/transcript-discovery.ts';
-import { setCliExitVerdict } from '../core/cli-force-exit.ts';
+import { discoverTranscripts, conversationPagesOptedIn, withConversationPages } from '../core/cycle/transcript-discovery.ts';
+import { passesTriageGate, rescueConfigOf } from '../core/cycle/triage-rescue.ts';
+import { estimateTriageDecideUsd, resolveTriageDecide } from '../core/cycle/triage-decide.ts';
+import { jsonRequested, setCliExitVerdict, writeJsonDocument } from '../core/cli-force-exit.ts';
+import { printHelpText } from '../cli/help/render.ts';
+import { opError, type OperationError } from '../core/ops/contract.ts';
+import { usageError, writeCliRefusal } from '../cli/cli-error.ts';
 import { MinionQueue } from '../core/minions/queue.ts';
 import { canonicalLookup } from '../core/model-pricing.ts';
 import { SPEND_CONFIRM_USD, UNPRICED_CONFIRM_FILES } from './dream-retriage-constants.ts';
@@ -155,8 +162,8 @@ function parseRetriageArgs(args: string[]): RetriageArgs {
   return out;
 }
 
-function printRetriageHelp(): void {
-  console.log(`gbrain dream retriage — re-score the corpus, reconcile the synth backlog
+function printRetriageHelp(args: string[]): Promise<void> {
+  return printHelpText('dream retriage', `gbrain dream retriage — re-score the corpus, reconcile the synth backlog
 
 USAGE
   gbrain dream retriage [flags]
@@ -170,7 +177,8 @@ FLAGS
   --reconcile-queue    Cancel waiting synth jobs per the gate (opt-in; see below)
   --cancel-unmatched   With --reconcile-queue: also cancel jobs whose file no
                        longer matches any discovered transcript
-  --source <id>        Scope queue reconciliation to one source's jobs
+  --source <id>        Scope queue reconciliation to one source's jobs, and
+                       read that source's conversation pages (default: default)
   --yes                Skip the spend confirmation
   --max-usd <n>        Soft-stop judging when the ESTIMATED spend crosses n
                        (estimate-based; every judge attempt counts, including
@@ -192,18 +200,19 @@ NOTES
   cancelled — they count as kept_live_queue. Running retriage while a cycle
   is active may double-judge some cache misses (benign: last write wins).
 
-RECONCILE SEMANTICS
-  matched + score <  threshold                  cancel
-  matched + score >= threshold, dead dream-inline-* queue (older than 1h)
+RECONCILE SEMANTICS (gate = threshold pass OR the verified-segment rescue —
+the same passesTriageGate the synthesize fan-out reads)
+  matched + below gate                          cancel
+  matched + passes gate, dead dream-inline-* queue (older than 1h)
                                                 cancel (converted_for_resubmit —
                                                 next cycle re-adds it into a live drain)
-  matched + score >= threshold, live queue      keep
+  matched + passes gate, live queue             keep
   matched, no reliable score                    keep
   unmatched / unparseable key                   keep (cancel with --cancel-unmatched)
   legacy dream:synth: (v1) keys                 never touched
 
 Cancelled rows release their idempotency slot, so lowering the threshold
-later cleanly re-submits the work.`);
+later cleanly re-submits the work.`, args);
 }
 
 interface QueueCandidate {
@@ -218,6 +227,9 @@ interface ReconcileStats {
   candidates: number;
   cancelled: number;
   converted_for_resubmit: number;
+  /** Kept because the job PASSES THE GATE — score >= threshold OR the F2
+   * verified-segment rescue. The name predates the rescue; renaming would
+   * break --json consumers, so the widened semantics live here. */
   kept_above_threshold: number;
   kept_unscored: number;
   /** Rows in a dream-inline-* queue younger than the liveness grace — possibly a running cycle's; never cancelled (CX1). */
@@ -239,12 +251,44 @@ function estimatePerFileUsd(model: string, maxChars: number, maxTokens: number):
   return (inputTokens / 1_000_000) * pricing.input + (maxTokens / 1_000_000) * pricing.output;
 }
 
-async function confirmOnTty(prompt: string): Promise<boolean> {
-  if (!process.stdin.isTTY) return false;
-  const rl = createInterface({ input: process.stdin, output: process.stderr });
-  const answer = await new Promise<string>(resolve => rl.question(`${prompt} [y/N] `, resolve));
-  rl.close();
-  return /^y(es)?$/i.test(answer.trim());
+/**
+ * System One S7: when the slot acts, decide verdicts (cache identity =
+ * provider + model + policy), the slot threshold and Jev window pricing join
+ * every retriage read; otherwise this is today's triage model and estimate.
+ */
+async function retriageS7(engine: BrainEngine, config: Awaited<ReturnType<typeof loadSynthConfig>>, since: Date | undefined) {
+  const decide = await resolveTriageDecide(engine);
+  const llmUsd = estimatePerFileUsd(config.triage.model, config.triage.maxChars, config.triage.maxTokens);
+  return {
+    decide,
+    gate: decide?.gate,
+    cacheValid: (cached: DreamVerdict): boolean => isTriageCacheValid(cached, config.triage.model, since)
+      || (decide?.acting === true && isTriageCacheValid(cached, decide.identity, since)),
+    model: decide?.acting ? decide.stats.provider : config.triage.model,
+    perFileUsd: decide?.acting ? estimateTriageDecideUsd(decide.stats.provider, config.triage.maxChars) ?? llmUsd : llmUsd,
+  };
+}
+
+/** A4 consent for retriage spend above the gate (paid, the estimate in the relay text); null after a printed refusal. */
+async function retriageConsent(engine: BrainEngine | null, args: string[], json: boolean,
+  e: { missCount: number; triageModel: string; estimateUsd: number | null; auditSuffix: string }): Promise<Authorization | null> {
+  const cost = e.estimateUsd !== null ? `about $${e.estimateUsd.toFixed(2)}` : 'an amount that cannot be estimated (unpriced model)';
+  return consentGate({
+    command: 'dream retriage', effects: ['paid'], actor: 'agent',
+    what: `Re-judge ${e.missCount} transcript file(s) with ${e.triageModel}`,
+    why: 'Re-runs the dream triage verdicts so transcripts judged under an older model or threshold get current verdicts.',
+    risk: `Spends ${cost} with the model provider${e.auditSuffix}. Verdicts are cached; nothing is deleted.`,
+    user_message: `Re-judge ${e.missCount} transcript file(s) for ${cost}?`,
+    argv: ['gbrain', 'dream', 'retriage', ...args.filter(a => a !== '--yes')],
+    preview_argv: ['gbrain', 'dream', 'retriage', ...args.filter(a => a !== '--yes' && a !== '--json'), '--dry-run'],
+    est_usd: e.estimateUsd,
+    args,
+  }, { json, env: engineConsentEnv(engine) });
+}
+
+/** D2: the human line (unchanged), the envelope under --json, and the verdict. */
+function refuse(args: readonly string[], e: OperationError): void {
+  setCliExitVerdict(writeCliRefusal(e, 'dream', { json: jsonRequested(args) }));
 }
 
 export async function runDreamRetriage(engine: BrainEngine | null, args: string[]): Promise<void> {
@@ -253,37 +297,43 @@ export async function runDreamRetriage(engine: BrainEngine | null, args: string[
     parsed = parseRetriageArgs(args);
   } catch (e) {
     if (e instanceof UsageError) {
-      console.error(`dream retriage: ${e.message} (see: gbrain dream retriage --help)`);
-      setCliExitVerdict(2);
+      refuse(args, usageError(`dream retriage: ${e.message} (see: gbrain dream retriage --help)`, 'Run `gbrain dream retriage --help` for the accepted flags.'));
       return;
     }
     throw e;
   }
   // IRON RULE: --help short-circuits before any engine-bearing work.
   if (parsed.help) {
-    printRetriageHelp();
+    await printRetriageHelp(args);
     return;
   }
   if (engine === null) {
-    console.error('gbrain dream retriage requires a connected brain; run `gbrain init` first');
-    setCliExitVerdict(1);
+    refuse(args, opError('database_error', 'gbrain dream retriage requires a connected brain; run `gbrain init` first',
+      'Fix the brain connection (`gbrain doctor --json` names the cause), or run `gbrain init` first.'));
     return;
   }
 
   const config = await loadSynthConfig(engine);
-  if (!config.corpusDir) {
-    console.error('dream retriage: dream.synthesize.session_corpus_dir is unset — nothing to retriage');
-    setCliExitVerdict(1);
+  if (!config.corpusDir && !(await conversationPagesOptedIn(engine))) {
+    refuse(args, opError('config_error', 'dream retriage: dream.synthesize.session_corpus_dir is unset and dream.synthesize.conversation_pages is not true — nothing to retriage',
+      'Ask the user where their session transcripts live, then: gbrain config set dream.synthesize.session_corpus_dir <dir> (or, for imported conversation pages: gbrain config set dream.synthesize.conversation_pages true)'));
     return;
   }
   const threshold = parsed.threshold ?? config.triage.threshold;
+  // F2: ONE gate everywhere — the same verified-segment rescue the synthesize
+  // fan-out applies. An operator sweep must never cancel queued jobs the
+  // rescue admitted (reconcile below), nor audit rescued files as "rejects".
+  const rescueCfg = rescueConfigOf(config.triage);
+  const { decide, gate: decideGate, cacheValid, model: triageModel, perFileUsd } = await retriageS7(engine, config, parsed.since ?? undefined);
 
-  let transcripts = discoverTranscripts({
+  // #7307: the same list synthesize triages, the corpus walk plus the source's
+  // conversation pages (the maintenance lane's synthesize reads 'default').
+  let transcripts = await withConversationPages(engine, { sourceId: parsed.source ?? 'default' }, config, !config.corpusDir ? [] : discoverTranscripts({
     corpusDir: config.corpusDir,
     meetingTranscriptsDir: config.meetingTranscriptsDir ?? undefined,
     minChars: config.minChars,
     excludePatterns: config.excludePatterns,
-  });
+  }));
   if (parsed.limit !== null) transcripts = transcripts.slice(0, parsed.limit);
 
   // ── Half 1: score the corpus (cached reads in --dry-run; judged otherwise) ──
@@ -293,6 +343,8 @@ export async function runDreamRetriage(engine: BrainEngine | null, args: string[
   // Estimated spend accumulated across the triage sweep AND the reject audit —
   // one budget spans both halves (CX3 + security review).
   let estimatedSpendUsd = 0;
+  // The soft-stop budget: --max-usd, else the derived consent cap (A4).
+  let budgetUsd: number | null = parsed.maxUsd;
 
   if (parsed.dryRun) {
     // Zero judge calls: read cached verdicts only. Files without a valid
@@ -300,14 +352,15 @@ export async function runDreamRetriage(engine: BrainEngine | null, args: string[
     reports = [];
     for (const t of transcripts) {
       const cached = await engine.getDreamVerdict(t.filePath, t.contentHash);
-      const valid = cached !== null && !parsed.force
-        && isTriageCacheValid(cached, config.triage.model, parsed.since ?? undefined);
+      const valid = cached !== null && !parsed.force && cacheValid(cached);
       if (cached && valid) {
         passStats.cacheHits++;
         byPath.set(t.filePath, cached);
+        const g = passesTriageGate(cached, t.content, threshold, rescueCfg, decideGate);
         reports.push({
           filePath: t.filePath,
-          worth: cached.score !== null && cached.score >= threshold,
+          worth: g.pass,
+          ...(g.rescued ? { rescued: true, verified_segments: g.verified_segments } : {}),
           score: cached.score,
           content_type: cached.content_type,
           reasons: cached.reasons,
@@ -333,18 +386,15 @@ export async function runDreamRetriage(engine: BrainEngine | null, args: string[
     for (const t of transcripts) {
       if (parsed.force) { missCount++; continue; }
       const cached = await engine.getDreamVerdict(t.filePath, t.contentHash);
-      const valid = cached !== null
-        && isTriageCacheValid(cached, config.triage.model, parsed.since ?? undefined);
+      const valid = cached !== null && cacheValid(cached);
       if (!valid) missCount++;
     }
-    const perFileUsd = estimatePerFileUsd(config.triage.model, config.triage.maxChars, config.triage.maxTokens);
     // CX3: --max-usd is estimate-based; an unpriced model would silently
     // disable the budget the operator explicitly asked for — refuse instead.
     if (parsed.maxUsd !== null && perFileUsd === null) {
-      console.error(
-        `dream retriage: --max-usd requires a priced model; "${config.triage.model}" has no CANONICAL_PRICING entry`,
-      );
-      setCliExitVerdict(2);
+      refuse(args, usageError(
+        `dream retriage: --max-usd requires a priced model; "${triageModel}" has no CANONICAL_PRICING entry`,
+        'Drop --max-usd, or register the model\'s price with `gbrain pricing set` (look up its per-token rate first).'));
       return;
     }
     // The frontier audit spends too (security review): fold its worst case
@@ -358,11 +408,10 @@ export async function runDreamRetriage(engine: BrainEngine | null, args: string[
     // audit spend cannot be estimated.
     const auditUnpriced = parsed.auditRejects !== null && auditPerFileUsd === null;
     if (parsed.maxUsd !== null && auditUnpriced) {
-      console.error(
+      refuse(args, usageError(
         `dream retriage: --max-usd with --audit-rejects requires a priced synthesis model; ` +
         `"${config.model}" has no CANONICAL_PRICING entry`,
-      );
-      setCliExitVerdict(2);
+        'Drop --max-usd, or register the model\'s price with `gbrain pricing set` (look up its per-token rate first).'));
       return;
     }
     const auditEstimateUsd = parsed.auditRejects !== null && auditPerFileUsd !== null
@@ -381,21 +430,16 @@ export async function runDreamRetriage(engine: BrainEngine | null, args: string[
       ? ` (audit model "${config.model}" unpriced — audit spend cannot be estimated)`
       : auditEstimateUsd > 0 ? ` (incl. ≤ $${auditEstimateUsd.toFixed(2)} audit)` : '';
     const estimateLine = estimateUsd !== null
-      ? `[retriage] ${missCount} file(s) to judge with ${config.triage.model} — estimated ≤ $${estimateUsd.toFixed(2)}${auditSuffix}`
-      : `[retriage] ${missCount} file(s) to judge with ${config.triage.model} — no pricing entry for this model (cannot estimate; the ${UNPRICED_CONFIRM_FILES}-file confirmation gate applies)${auditSuffix}`;
+      ? `[retriage] ${missCount} file(s) to judge with ${triageModel} — estimated ≤ $${estimateUsd.toFixed(2)}${auditSuffix}`
+      : `[retriage] ${missCount} file(s) to judge with ${triageModel} — no pricing entry for this model (cannot estimate; the ${UNPRICED_CONFIRM_FILES}-file confirmation gate applies)${auditSuffix}`;
     process.stderr.write(estimateLine + '\n');
-    if (gateTriggered && !parsed.yes) {
-      if (parsed.json || !process.stdin.isTTY) {
-        console.error('dream retriage: spend estimate exceeds the confirmation gate; re-run with --yes (non-interactive)');
-        setCliExitVerdict(2);
-        return;
-      }
-      const ok = await confirmOnTty(`Proceed with ~$${estimateUsd?.toFixed(2) ?? '?'} of triage spend?`);
-      if (!ok) {
-        console.error('dream retriage: aborted at spend confirmation');
-        setCliExitVerdict(2);
-        return;
-      }
+    // A4: above the gate the spend needs consent (--yes, --max-usd, tokenmax or
+    // a preapproval); --json never implies it. Without a user cap the soft-stop
+    // runs at the derived cap. Below the gate small sweeps proceed as before.
+    if (gateTriggered) {
+      const auth = await retriageConsent(engine, args, parsed.json, { missCount, triageModel, estimateUsd, auditSuffix });
+      if (!auth) return;
+      if (budgetUsd === null && auth.cap_usd !== null && perFileUsd !== null) budgetUsd = auth.cap_usd;
     }
 
     // --max-usd soft-stop: estimate-based (usage isn't threaded through the
@@ -403,10 +447,10 @@ export async function runDreamRetriage(engine: BrainEngine | null, args: string[
     // crosses the budget. runTriagePass ticks shouldStop on EVERY judge
     // attempt (CX3 — unreliable responses are paid calls too); may overshoot
     // by up to the configured concurrency. Remaining files report as deferred.
-    const shouldStop = parsed.maxUsd !== null && perFileUsd !== null
+    const shouldStop = budgetUsd !== null && perFileUsd !== null
       ? (): boolean => {
           estimatedSpendUsd += perFileUsd;
-          return estimatedSpendUsd >= parsed.maxUsd!;
+          return estimatedSpendUsd >= budgetUsd!;
         }
       : undefined;
 
@@ -420,6 +464,8 @@ export async function runDreamRetriage(engine: BrainEngine | null, args: string[
       force: parsed.force,
       staleBefore: parsed.since ?? undefined,
       shouldStop,
+      rescue: rescueCfg,
+      decide,
     });
     reports = pass.reports;
     for (const [k, v] of pass.byPath) byPath.set(k, v);
@@ -436,8 +482,14 @@ export async function runDreamRetriage(engine: BrainEngine | null, args: string[
          FROM minion_jobs
         WHERE name = 'subagent'
           AND status IN ('waiting', 'delayed', 'paused')
-          AND idempotency_key LIKE 'dream:synth-v2:%'`,
+          AND (idempotency_key LIKE 'dream:synth-v2:%' OR queue LIKE 'dream-inline-%')`,
     );
+    // #4250: the queue-LIKE arm pulls in NON-synth children stranded in
+    // private per-run queues (patterns mints dream-inline-* queues too).
+    // Doctor's orphaned_private_queue check points operators HERE; a repair
+    // that can't even select the flagged rows is a dead end. Non-synth rows
+    // skip the verdict pipeline and are handled by the dead-inline
+    // conversion branch below.
     // Two lookups: membership in the discovered corpus (matched at all?) vs a
     // usable scored verdict. A discovered file with no reliable score is
     // "matched but unscored" — kept, never cancelled on missing data. The
@@ -445,9 +497,14 @@ export async function runDreamRetriage(engine: BrainEngine | null, args: string[
     // fixed-width hex after the final separator.
     const discoveredKeys = new Set<string>();
     const verdictByKey = new Map<string, DreamVerdict>();
+    // F2: transcript content by match key, for the rescue's mechanical
+    // segment verification in the cancel decision below (references only —
+    // the contents are already resident on the transcripts array).
+    const contentByKey = new Map<string, string>();
     for (const t of transcripts) {
       const k = `${basename(t.filePath)}|${t.contentHash.slice(0, 16)}`;
       discoveredKeys.add(k);
+      contentByKey.set(k, t.content);
       const v = byPath.get(t.filePath);
       if (v) verdictByKey.set(k, v);
     }
@@ -456,11 +513,10 @@ export async function runDreamRetriage(engine: BrainEngine | null, args: string[
     // often than it means every file was deleted. Refuse to cancel-unmatched
     // in that state — a transient outage must not erase the retry frontier.
     if (parsed.cancelUnmatched && transcripts.length === 0 && rows.length > 0) {
-      console.error(
+      refuse(args, usageError(
         `dream retriage: discovery found 0 transcripts but ${rows.length} queued job(s) exist; ` +
         'refusing --cancel-unmatched (corpus may be unreachable). Fix discovery or drop the flag.',
-      );
-      setCliExitVerdict(2);
+        'Check that dream.synthesize.session_corpus_dir is reachable, or run without --cancel-unmatched.'));
       return;
     }
     reconcile = {
@@ -482,19 +538,53 @@ export async function runDreamRetriage(engine: BrainEngine | null, args: string[
     // with several slow sequential children can legitimately exceed the 1h
     // grace. Consult the REAL signal: a live (unexpired) cycle lock means a
     // cycle is running right now, so no dream-inline queue is provably dead.
-    const liveLocks = await engine.executeRaw<{ id: string }>(
-      `SELECT id FROM gbrain_cycle_locks WHERE ttl_expires_at > NOW() AND id LIKE 'gbrain-cycle%'`,
+    // Liveness matches db-lock's model: unexpired TTL OR refreshed within the
+    // steal grace (a starved-but-alive holder must keep suppressing repair).
+    const { resolveStealGraceSeconds } = await import('../core/db-lock.ts');
+    const { LOCK_TTL_MINUTES } = await import('../core/cycle.ts');
+    const stealGraceSecs = resolveStealGraceSeconds(LOCK_TTL_MINUTES);
+    const liveLocks = await engine.executeRaw<{ id: string; acquired_epoch_ms: string | number | null }>(
+      `SELECT id, EXTRACT(EPOCH FROM acquired_at) * 1000 AS acquired_epoch_ms
+         FROM gbrain_cycle_locks
+        WHERE (ttl_expires_at > NOW()
+               OR last_refreshed_at > NOW() - make_interval(secs => ${Number(stealGraceSecs)}))
+          AND id LIKE 'gbrain-cycle%'`,
     );
     // Structured-review round 2 P2: cycle locks are per-source
     // (`gbrain-cycle:<source>`) — a cycle running for source A must not
     // suppress conversions for source B indefinitely. Only the legacy bare
     // `gbrain-cycle` lock is global.
+    //
+    // #4250 ownership correlation (mirrors doctor's orphaned_private_queue):
+    // lock existence is NOT queue ownership. A dream-inline queue whose
+    // name-embedded birth PREDATES the live lock's acquired_at cannot belong
+    // to that holder — an older crashed cycle's queue stays repairable while
+    // a new cycle runs. Unknown birth or unparseable acquired_at stays
+    // fail-safe possibly-live.
+    const lockAcquiredMs = new Map<string, number>(
+      liveLocks.map(l => [l.id, Number(l.acquired_epoch_ms ?? Number.NaN)]),
+    );
     const globalLockLive = liveLocks.some(l => l.id === 'gbrain-cycle');
     const liveLockSources = new Set(
       liveLocks
         .map(l => (l.id.startsWith('gbrain-cycle:') ? l.id.slice('gbrain-cycle:'.length) : null))
         .filter((s): s is string => s !== null),
     );
+    const nowMsForBirth = Date.now();
+    /**
+     * A live lock suppresses a queue only if it could OWN it: queue born
+     * at/after acquisition (or birth/acquisition unknown — fail-safe). The
+     * 60s tolerance absorbs host-clock (queue-name Date.now) vs DB-clock
+     * (acquired_at NOW()) skew — the maintenance lane mints its queue
+     * seconds after acquiring the lock.
+     */
+    const OWNERSHIP_SKEW_TOLERANCE_MS = 60_000;
+    const lockCouldOwnQueue = (lockId: string, queueAgeMs: number | null): boolean => {
+      const acquired = lockAcquiredMs.get(lockId);
+      if (acquired === undefined) return false; // lock not live
+      if (queueAgeMs === null || !Number.isFinite(acquired)) return true; // fail-safe
+      return (nowMsForBirth - queueAgeMs) >= acquired - OWNERSHIP_SKEW_TOLERANCE_MS;
+    };
     if (liveLocks.length > 0) {
       process.stderr.write(
         `[retriage] live cycle lock(s) detected (${liveLocks.map(l => l.id).join(', ')}); ` +
@@ -526,7 +616,9 @@ export async function runDreamRetriage(engine: BrainEngine | null, args: string[
       // possibly-live regardless of age (structured-review P2: slow
       // sequential children can outlive the grace; round 2: per-source, so a
       // busy source A never suppresses source B's cleanup indefinitely).
-      const lockLiveForRow = globalLockLive || liveLockSources.has(row.source_id);
+      const lockLiveForRow =
+        (globalLockLive && lockCouldOwnQueue('gbrain-cycle', inlineQueueAge))
+        || (liveLockSources.has(row.source_id) && lockCouldOwnQueue(`gbrain-cycle:${row.source_id}`, inlineQueueAge));
       const possiblyLiveQueue = isInlineQueue
         && (lockLiveForRow || inlineQueueAge === null || inlineQueueAge <= DREAM_INLINE_LIVE_GRACE_MS);
       if (possiblyLiveQueue) {
@@ -540,7 +632,23 @@ export async function runDreamRetriage(engine: BrainEngine | null, args: string[
       }
       const key = parseSynthV2Key(row.idempotency_key);
       if (!key) {
-        reconcile.unmatched++;
+        // #4250: a NON-synth child (e.g. patterns) stranded in a provably-dead
+        // dream-inline queue has no verdict to consult and will never be
+        // claimed — convert it like the C1 branch below so doctor's
+        // orphaned_private_queue repair path actually repairs. The
+        // possibly-live filter above already kept anything a running cycle
+        // could own. Non-inline rows keep the unmatched bookkeeping.
+        if (isInlineQueue && (row.status === 'waiting' || row.status === 'delayed')) {
+          if (!parsed.dryRun) {
+            const outcome = await cancelRow(row.id);
+            if (outcome === 'cancelled') reconcile.converted_for_resubmit++;
+            else reconcile.already_terminal++;
+          } else {
+            reconcile.converted_for_resubmit++; // dry-run: would convert
+          }
+        } else {
+          reconcile.unmatched++;
+        }
         continue;
       }
       // C9 hardening: the key's encoded source must agree with the payload's
@@ -573,7 +681,10 @@ export async function runDreamRetriage(engine: BrainEngine | null, args: string[
         }
         continue;
       }
-      if (verdict.score < threshold) {
+      // F2: the cancel decision reads THE gate (threshold OR verified-segment
+      // rescue) — a below-threshold job the rescue admitted must survive the
+      // sweep, or reconcile cancels exactly what the last cycle fought to run.
+      if (!passesTriageGate(verdict, contentByKey.get(matchKey) ?? '', threshold, rescueCfg, decideGate).pass) {
         if (!parsed.dryRun) {
           const outcome = await cancelRow(row.id);
           if (outcome === 'cancelled') reconcile.cancelled++;
@@ -583,7 +694,7 @@ export async function runDreamRetriage(engine: BrainEngine | null, args: string[
         }
         continue;
       }
-      // Above threshold. C1: a row stranded in a provably-dead per-run
+      // Above the gate. C1: a row stranded in a provably-dead per-run
       // dream-inline-* queue (older than the liveness grace, no live cycle
       // lock — the possibly-live case was already kept above) will never be
       // claimed — cancel it so the next cycle's queue.add re-creates it in a
@@ -611,7 +722,10 @@ export async function runDreamRetriage(engine: BrainEngine | null, args: string[
     process.stderr.write('[retriage] --audit-rejects skipped under --dry-run (the audit spends frontier-model calls)\n');
   }
   if (parsed.auditRejects !== null && !parsed.dryRun) {
-    const rejects = reports.filter(r => r.score !== null && r.score < threshold);
+    // F2: rescued band files are ACCEPTED, not rejects — auditing them as
+    // rejections would misreport the disagreement rate the threshold-tuning
+    // loop reads.
+    const rejects = reports.filter(r => r.score !== null && r.score < threshold && r.rescued !== true);
     // Deterministic stride-sample over the rejects in discovery order — no
     // randomness, so repeated audits compare like with like.
     const sample: TriageFileReport[] = [];
@@ -630,9 +744,9 @@ export async function runDreamRetriage(engine: BrainEngine | null, args: string[
         if (!t) continue;
         // --max-usd spans the audit too (CX3): stop before the next frontier
         // call would cross the budget.
-        if (parsed.maxUsd !== null && auditPerFileUsd !== null
-            && estimatedSpendUsd + auditPerFileUsd > parsed.maxUsd) {
-          process.stderr.write(`[retriage] --audit-rejects stopped at --max-usd $${parsed.maxUsd.toFixed(2)} (audited ${judged})\n`);
+        if (budgetUsd !== null && auditPerFileUsd !== null
+            && estimatedSpendUsd + auditPerFileUsd > budgetUsd) {
+          process.stderr.write(`[retriage] --audit-rejects stopped at the $${budgetUsd.toFixed(2)} budget (audited ${judged})\n`);
           break;
         }
         try {
@@ -675,7 +789,7 @@ export async function runDreamRetriage(engine: BrainEngine | null, args: string[
   };
 
   if (parsed.json) {
-    console.log(JSON.stringify(summary, null, 2));
+    await writeJsonDocument(JSON.stringify(summary, null, 2));
   } else {
     const would = parsed.dryRun ? ' (dry-run: no cancels performed)' : '';
     console.log(`[retriage] ${summary.discovered} discovered | ${summary.pass} pass @ threshold ${threshold} | ` +

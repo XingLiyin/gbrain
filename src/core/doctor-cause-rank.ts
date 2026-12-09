@@ -28,18 +28,25 @@ import {
   OPS_CHECK_NAMES,
   META_CHECK_NAMES,
 } from './doctor-categories.ts';
+import { HYGIENE_CHECK_NAMES, P0_CHECK_NAMES, type CheckPriority } from './doctor-priority.ts';
+import type { RenderedAction } from './agent-output.ts';
 
 /** Minimal structural shape of a doctor Check that ranking needs. */
 export interface RankableCheck {
   name: string;
   status: 'ok' | 'warn' | 'fail';
   message: string;
+  priority?: CheckPriority;
   details?: Record<string, unknown>;
+  /** Agent contract v1: the check's rendered fix, when it has one. */
+  fix?: unknown;
 }
 
 export interface RankedIssue {
   name: string;
   status: 'warn' | 'fail';
+  /** Check priority (`p0` or `hygiene`), matching the check's own priority in `checks[]`. */
+  priority: CheckPriority;
   /**
    * Coarse sort bucket. `root` = a designated root-cause check; `symptom` =
    * everything else (NOT a proof that it's a downstream effect — just "not on
@@ -53,6 +60,12 @@ export interface RankedIssue {
   downstream_of?: string;
   /** One-line fix. Prefers `details.fix_hint`; falls back to the check message. */
   fix: string;
+  /**
+   * Agent contract v1: the check's structured fix (RenderedAction: `next`,
+   * `command`/`argv`, `consent`, `verify`). Additive sibling of the legacy
+   * `fix` string, which keeps its type.
+   */
+  action?: RenderedAction;
 }
 
 /**
@@ -94,8 +107,18 @@ const DOWNSTREAM_EDGES: Readonly<Record<string, string>> = {
   supervisor: 'worker_oom_loop',
 };
 
+function isRenderedAction(v: unknown): v is RenderedAction {
+  return !!v && typeof v === 'object' && typeof (v as RenderedAction).next === 'string';
+}
+
 function tierOf(name: string): 'root' | 'symptom' {
   return ROOT_CAUSE_CHECKS.has(name) ? 'root' : 'symptom';
+}
+
+function priorityOf(name: string): CheckPriority {
+  if (P0_CHECK_NAMES.has(name)) return 'p0';
+  if (HYGIENE_CHECK_NAMES.has(name)) return 'hygiene';
+  return 'p0';
 }
 
 /**
@@ -115,9 +138,11 @@ export function rankIssues(checks: RankableCheck[]): RankedIssue[] {
     return {
       name: c.name,
       status: c.status as 'warn' | 'fail',
+      priority: c.priority ?? priorityOf(c.name),
       tier: tierOf(c.name),
       ...(downstream_of ? { downstream_of } : {}),
       fix,
+      ...(isRenderedAction(c.fix) ? { action: c.fix } : {}),
     };
   });
 

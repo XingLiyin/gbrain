@@ -18,6 +18,7 @@ import {
   getBrainHotMemoryMeta,
   __resetHotMemoryCacheForTests,
 } from '../src/core/facts/meta-hook.ts';
+import { asOwner } from './helpers/owner-tier.ts';
 
 let engine: PGLiteEngine;
 
@@ -25,14 +26,14 @@ beforeAll(async () => {
   engine = new PGLiteEngine();
   await engine.connect({});
   await engine.initSchema();
-  await engine.insertFact(
+  await asOwner(engine, tx => tx.insertFact(
     { fact: 'world fact', kind: 'fact', entity_slug: 'meta-test', visibility: 'world', source: 'test' },
     { source_id: 'default' },
-  );
-  await engine.insertFact(
+  ));
+  await asOwner(engine, tx => tx.insertFact(
     { fact: 'private fact', kind: 'fact', entity_slug: 'meta-test', visibility: 'private', source: 'test' },
     { source_id: 'default' },
-  );
+  ));
 });
 
 afterAll(async () => {
@@ -54,11 +55,19 @@ describe('_meta injection on dispatch', () => {
     expect(r._meta?.brain_hot_memory).toBeDefined();
   });
 
-  test('remote=true filters to world-only facts', async () => {
+  test('remote=true omits _meta.brain_hot_memory by default and filters to world-only facts when opted in', async () => {
+    const lean = await dispatchToolCall(engine, 'get_stats', {}, {
+      remote: true,
+      sourceId: 'default',
+      metaHook: getBrainHotMemoryMeta,
+    });
+    expect(lean.isError).toBeFalsy();
+    expect(lean._meta?.brain_hot_memory).toBeUndefined();
     const r = await dispatchToolCall(engine, 'get_stats', {}, {
       remote: true,
       sourceId: 'default',
       metaHook: getBrainHotMemoryMeta,
+      includeMeta: true,
     });
     expect(r.isError).toBeFalsy();
     const bhm = r._meta?.brain_hot_memory as { facts: { fact: string }[] } | undefined;

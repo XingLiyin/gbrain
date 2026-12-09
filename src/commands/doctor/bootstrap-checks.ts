@@ -5,14 +5,18 @@
  */
 import { join } from 'path';
 import { existsSync } from 'fs';
-import { execFileSync } from 'child_process';
+import { localProbe } from './local-probe.ts';
 import type { BrainEngine } from '../../core/engine.ts';
 import { LATEST_VERSION } from '../../core/migrate.ts';
 // Agent-bootstrap doctor group (plan B2/B4/ENG-4 + one-live-serve note).
-import { readHarnessReceiptState, readReceipt } from '../../core/bootstrap/format.ts';
+import { readHarnessReceiptState, readReceipt, type HarnessReceipt } from '../../core/bootstrap/format.ts';
 import { probeLivePgliteHolder, resolveBrainDataDir } from '../../core/bootstrap/uninstall.ts';
 import { readRunbookStamp, hooksInstalled, listVerifyRuns } from '../../core/bootstrap/status.ts';
 import { resolveGbrainHome } from '../../core/gbrain-home.ts';
+import { isManagedFilesystemPath } from '../../core/persistence/filesystem-guard.ts';
+import { withoutPhysicalRootMetadata } from '../../core/persistence/root-metadata.ts';
+import { agentFix } from './check-fix.ts';
+import type { PushStatusEntry } from '../../core/workspace-push.ts';
 import { VERSION as GBRAIN_BINARY_VERSION } from '../../version.ts';
 import type { Check } from '../doctor.ts';
 
@@ -24,8 +28,84 @@ import type { Check } from '../doctor.ts';
  * `gbrain bootstrap` get ZERO checks from this group. Every probe is
  * fail-soft: a broken telemetry file degrades to a warn, never a throw.
  */
-export async function bootstrapDoctorChecks(engine: BrainEngine | null): Promise<Check[]> {
+/** #5878: warn when a shared-skills receipt epoch differs from this brain's membership row; true when it pushed. */
+async function pushSupersededEnrollmentCheck(checks: Check[], engine: BrainEngine | null, hr: HarnessReceipt): Promise<boolean> {
+  if (!engine) return false;
+  const { supersededEnrollments, SKILLS_REFRESH_COMMAND, SKILLS_EPOCH_DOCS } = await import('../../core/bootstrap/harness-skills.ts');
+  const superseded = await supersededEnrollments(engine, hr).catch(() => []);
+  if (superseded.length === 0) return false;
+  checks.push({
+    name: 'bootstrap_harness_health',
+    status: 'warn',
+    message: `shared skills enrollment superseded: ${superseded.map(e => `${e.host} receipt epoch ${e.local_epoch}, server epoch ${e.server_epoch}${e.active ? '' : ' (inactive)'}`).join('; ')} ` +
+      `— sessions get membership_inactive. Fix: ${SKILLS_REFRESH_COMMAND} (${SKILLS_EPOCH_DOCS}).`,
+    details: { code: 'shared_skills_epoch_superseded', fix: SKILLS_REFRESH_COMMAND, docs: SKILLS_EPOCH_DOCS, enrollments: superseded },
+  });
+  return true;
+}
+
+/** #8990: `git -C <cwd> ...` stdout, or null on failure or past its 10 s bound (clipped to the entry deadline). */
+type GitProbe = (cwd: string, ...args: string[]) => Promise<string | null>;
+
+function gitProbe(entryDeadlineAt: number | undefined): GitProbe {
+  return (cwd, ...args) => localProbe(entryDeadlineAt, 'git', ['-C', cwd, ...args], { ownTimeoutMs: 10_000, windowsShell: false });
+}
+
+/** #5063: commits on the workspace's named branch that origin/<branch> lacks, counted whatever the push age (0 when unknown). */
+async function commitsAheadOfOrigin(git: GitProbe, ws: string, branch: string): Promise<number> {
+  if (!branch) return 0;
+  return parseInt((await git(ws, 'rev-list', '--count', `origin/${branch}..HEAD`))?.trim() ?? '', 10) || 0;
+}
+
+/**
+ * #5371: one bootstrap_push_health finding. A managed canonical worktree
+ * refuses legacy bulk push, so there the remedy is the managed writer's
+ * read-only status probe; severity never changes, and an unmanaged root keeps
+ * `unmanagedRemedy`.
+ */
+function pushHealthCheck(root: string | null | undefined, status: 'warn' | 'fail', finding: string, unmanagedRemedy: string): Check {
+  if (!root || !isManagedFilesystemPath(root)) return { name: 'bootstrap_push_health', status, message: `${finding}${unmanagedRemedy}` };
+  return {
+    name: 'bootstrap_push_health', status,
+    message: `${finding} — ${root} is a managed canonical worktree, where legacy bulk push is not available. Inspect the managed writer with \`gbrain sources writer status --probe --json\`; changes must be written through gbrain (put_page or capture), direct file edits here are not published.`,
+    fix: agentFix(['gbrain', 'sources', 'writer', 'status', '--probe', '--json'],
+      'A managed canonical worktree is published by its persistence owner, not by a workspace push; the probe shows whether that owner is running and publishing, and changes nothing.',
+      'bootstrap_push_health'),
+  };
+}
+
+/** #6083: a tree with nothing uncommitted (ownership metadata aside) on a named branch, 0 commits ahead of a configured origin. */
+async function treeMatchesOrigin(git: GitProbe, root: string): Promise<boolean> {
+  if ((await git(root, 'remote', 'get-url', 'origin')) === null) return false;
+  const branch = (await git(root, 'branch', '--show-current'))?.trim();
+  if (!branch) return false;
+  const status = await git(root, 'status', '--porcelain');
+  if (status === null || withoutPhysicalRootMetadata(status.trim()) !== '') return false;
+  return (await git(root, 'rev-list', '--count', `origin/${branch}..HEAD`))?.trim() === '0';
+}
+
+/**
+ * #6083: the recorded push failure finding. A failure whose tree now matches
+ * its origin is superseded (nothing is unpushed, and on a managed worktree
+ * nothing ever clears a refusal record); the first live failure decides.
+ */
+async function recordedPushFailureCheck(git: GitProbe, failing: PushStatusEntry[], ws: string | null): Promise<Check> {
+  const live: PushStatusEntry[] = [];
+  for (const s of failing) if (!s.repoRoot || !(await treeMatchesOrigin(git, s.repoRoot))) live.push(s);
+  if (live.length === 0) {
+    return { name: 'bootstrap_push_health', status: 'ok',
+      message: `last recorded push failed for ${failing.map((s) => s.repoRoot).join(', ')} (${failing[0]!.ts ?? 'unknown'}), but the tree matches its origin branch with nothing uncommitted; nothing to push` };
+  }
+  const s = live[0]!;
+  const target = s.repoRoot ?? ws ?? undefined;
+  const rest = live.length > 1 ? ` [+${live.length - 1} more workspace(s)]` : '';
+  return pushHealthCheck(target, 'warn', `last workspace push FAILED${target ? ` for ${target}` : ''} (${s.ts ?? 'unknown'}): ${s.reason ?? 'unknown'}${rest}`,
+    ` — run \`gbrain sources push${target ? ` --path ${target}` : ''}\``);
+}
+
+export async function bootstrapDoctorChecks(engine: BrainEngine | null, entryDeadlineAt?: number): Promise<Check[]> {
   const checks: Check[] = [];
+  const git = gitProbe(entryDeadlineAt);
   let home: string;
   try {
     home = resolveGbrainHome();
@@ -42,33 +122,13 @@ export async function bootstrapDoctorChecks(engine: BrainEngine | null): Promise
   // sole owner. "Enabled" is a CONFIG signal, not a health signal — the row
   // says so. Fail-soft like every probe in this group.
   try {
-    const {
-      codexPluginProvidesName,
-      claudePluginProvidesName,
-      codexAnyRegistrationExists,
-      claudeAnyRegistrationExists,
-    } = await import('../../core/bootstrap/harness.ts');
-    const { codexConfigPath, claudeUserSettingsPath, claudeUserMcpConfigPath } = await import('../../core/bootstrap/host-specs.ts');
-    const claudeUserMcpConfig = claudeUserMcpConfigPath();
-    const lanes: Array<{ harness: string; plugin: string; dup: boolean; disambiguate: string }> = [];
-    const codexPlugin = codexPluginProvidesName(codexConfigPath(), 'gbrain');
-    if (codexPlugin) {
-      lanes.push({
-        harness: 'codex',
-        plugin: codexPlugin,
-        dup: codexAnyRegistrationExists(codexConfigPath(), 'gbrain'),
-        disambiguate: 'keep one owner: `codex mcp remove gbrain` (drop the hand-wired entry) or `codex plugin remove gbrain@gbrain` (drop the plugin)',
-      });
-    }
-    const claudePlugin = claudePluginProvidesName(claudeUserSettingsPath(), 'gbrain');
-    if (claudePlugin) {
-      lanes.push({
-        harness: 'claude-code',
-        plugin: claudePlugin,
-        dup: claudeAnyRegistrationExists(claudeUserMcpConfig, 'gbrain', process.cwd()),
-        disambiguate: 'keep one owner: `claude mcp remove gbrain` (drop the hand-wired entry) or disable the plugin in Claude Code',
-      });
-    }
+    const { enabledPluginLanes, codexAnyRegistrationExists, claudeAnyRegistrationExists } = await import('../../core/bootstrap/plugin-lanes.ts');
+    const { codexConfigPath, claudeUserMcpConfigPath } = await import('../../core/bootstrap/host-specs.ts');
+    const lanes = enabledPluginLanes('gbrain').map((lane) => lane.harness === 'codex'
+      ? { ...lane, dup: codexAnyRegistrationExists(codexConfigPath(), 'gbrain'),
+          disambiguate: 'keep one owner: `codex mcp remove gbrain` (drop the hand-wired entry) or `codex plugin remove gbrain@gbrain` (drop the plugin)' }
+      : { ...lane, dup: claudeAnyRegistrationExists(claudeUserMcpConfigPath(), 'gbrain', process.cwd()),
+          disambiguate: 'keep one owner: `claude mcp remove gbrain` (drop the hand-wired entry) or disable the plugin in Claude Code' });
     for (const lane of lanes) {
       checks.push(
         lane.dup
@@ -93,7 +153,7 @@ export async function bootstrapDoctorChecks(engine: BrainEngine | null): Promise
 
   const receipt = readReceipt(home);
   // One reader for every push-status surface [D8]; per-root files [D13].
-  const { readPushStatuses, pushStatusFilesExist } = await import('../../core/workspace-push.ts');
+  const { readPushStatuses, pushStatusFilesExist, pushStatusForWorkspace, pushStatusRecordCounts } = await import('../../core/workspace-push.ts');
   const pushStatuses = readPushStatuses();
   const statusFilesOnDisk = pushStatusFilesExist();
   const heartbeatFile = join(home, 'integrations', 'hooks', 'heartbeat.jsonl');
@@ -116,6 +176,8 @@ export async function bootstrapDoctorChecks(engine: BrainEngine | null): Promise
   // --status`'s job; doctor stays offline-cheap.
   if (harnessState.state === 'ok') {
     const hr = harnessState.receipt;
+    const { cleanupDoctorMessage, harnessCleanupReport, tokenStatesWith } = await import('../../core/bootstrap/harness-cleanup.ts');
+    let cleanup: Awaited<ReturnType<typeof harnessCleanupReport>> = [];
     const failed = hr.targets.filter((t) => t.state === 'failed');
     const pending = hr.targets.filter((t) => t.state === 'pending');
     if (failed.length > 0 || pending.length > 0) {
@@ -126,11 +188,13 @@ export async function bootstrapDoctorChecks(engine: BrainEngine | null): Promise
           `harness wiring incomplete: ${failed.length} failed / ${pending.length} pending target(s)` +
           ` — re-run \`gbrain bootstrap harness\` to converge (details: gbrain bootstrap harness --status).`,
       });
-    } else if (hr.token.previous_ids && hr.token.previous_ids.length > 0) {
+    } else if ((cleanup = await harnessCleanupReport(hr, ids => engine ? tokenStatesWith(engine, ids) : Promise.resolve({}))).length > 0) {
+      // #6743: per id, a revoked credential awaiting enrollment cleanup reads apart from an active one (leave before revoke).
       checks.push({
         name: 'bootstrap_harness_health',
         status: 'fail',
-        message: `${hr.token.previous_ids.length} previous harness token(s) were never revoked (ids ${hr.token.previous_ids.join(', ')}) — re-run \`gbrain bootstrap harness\`, or run \`gbrain auth revoke\` with the id flag per id.`,
+        message: cleanupDoctorMessage(cleanup),
+        details: { code: 'bootstrap_cleanup_pending', cleanup },
       });
     } else if (hr.targets.length === 0 && hr.token.minted && hr.token.id !== undefined) {
       // Half-removed state: a remove under a live PGLite serve strips every
@@ -143,7 +207,7 @@ export async function bootstrapDoctorChecks(engine: BrainEngine | null): Promise
         status: 'fail',
         message: `harness removal pending: host wiring removed but the minted token (id ${hr.token.id}) is not yet revoked — stop the serve and re-run \`gbrain bootstrap harness\` with the remove flag, or run \`gbrain auth revoke\` with the id flag.`,
       });
-    } else {
+    } else if (!(await pushSupersededEnrollmentCheck(checks, engine, hr))) {
       try {
         const base = hr.url.replace(/\/mcp$/, '');
         const res = await fetch(`${base}/health`, { signal: AbortSignal.timeout(3000) });
@@ -169,6 +233,8 @@ export async function bootstrapDoctorChecks(engine: BrainEngine | null): Promise
         });
       }
     }
+    const { harnessHookCarrierChecks } = await import('./harness-hook-checks.ts');
+    checks.push(...harnessHookCarrierChecks(hr));
   } else if (harnessState.state !== 'absent') {
     checks.push({
       name: 'bootstrap_harness_health',
@@ -201,10 +267,21 @@ export async function bootstrapDoctorChecks(engine: BrainEngine | null): Promise
           message: `${failures}/${tail.length} recent hook invocations hard-failed. Watch it; hooks fail open so sessions still work.`,
         });
       } else {
+        // Degraded entries are designed fallbacks, but a window that is
+        // MOSTLY one degrade reason is a standing misconfiguration hiding
+        // behind "healthy" — name the top reason so it is at least visible.
+        const degradedReasons = tail.filter((e) => e.outcome === 'degraded' && e.reason).map((e) => e.reason as string);
+        let topClause = '';
+        if (degradedReasons.length > 0) {
+          const counts = new Map<string, number>();
+          for (const r of degradedReasons) counts.set(r, (counts.get(r) ?? 0) + 1);
+          const [topReason, topN] = [...counts.entries()].sort((a, b) => b[1] - a[1])[0]!;
+          topClause = `; ${degradedReasons.length}/${tail.length} degraded (top: ${topReason} x${topN})`;
+        }
         checks.push({
           name: 'bootstrap_hooks_heartbeat',
           status: 'ok',
-          message: `hook heartbeat healthy (${failures}/${tail.length} hard failures in the trailing window)`,
+          message: `hook heartbeat healthy (${failures}/${tail.length} hard failures in the trailing window${topClause})`,
         });
       }
     }
@@ -221,43 +298,110 @@ export async function bootstrapDoctorChecks(engine: BrainEngine | null): Promise
       const { PUSH_STALE_MS } = await import('../hook.ts'); // hook.ts owns the threshold (single source)
       const failing = pushStatuses.filter((s) => s.ok === false);
       if (failing.length > 0) {
-        const s = failing[0]!;
-        const target = s.repoRoot ?? ws ?? undefined;
-        const rest = failing.length > 1 ? ` [+${failing.length - 1} more workspace(s)]` : '';
-        checks.push({
-          name: 'bootstrap_push_health',
-          status: 'warn',
-          message: `last workspace push FAILED${target ? ` for ${target}` : ''} (${s.ts ?? 'unknown'}): ${s.reason ?? 'unknown'}${rest} — run \`gbrain sources push${target ? ` --path ${target}` : ''}\``,
-        });
+        checks.push(await recordedPushFailureCheck(git, failing, ws));
       } else {
         const stamps = pushStatuses.map((s) => Date.parse(s.ts ?? '')).filter((t) => Number.isFinite(t));
         const stalest = stamps.length > 0 ? Math.min(...stamps) : NaN;
         const staleIso = Number.isFinite(stalest) ? new Date(stalest).toISOString() : 'unknown';
         const stale = Number.isFinite(stalest) && Date.now() - stalest > PUSH_STALE_MS;
-        let dirty = false;
+        // Can the staleness verdict be safely attributed to `ws` — the only
+        // workspace this check actually probes? Only when there's exactly
+        // ONE tracked push-status target, and it's either legacy-shaped (no
+        // repoRoot field) or explicitly `ws` itself. With multiple targets,
+        // "clean" on `ws` says nothing about whichever OTHER root is
+        // actually the stale one — per-root files [D13]: the WORST entry
+        // decides, so an ambiguous multi-root stale must never be
+        // downgraded to ok on the strength of a different root's clean tree.
+        const targetMatchesWs =
+          pushStatuses.length === 1 && (pushStatuses[0]!.repoRoot === undefined || pushStatuses[0]!.repoRoot === ws);
+        // `dirty` also covers commits ahead of origin (a clean working tree
+        // with committed-but-unpushed commits is still unpushed work) — the
+        // same two-dimensional definition `treeNeedsPush` uses for the
+        // per-turn push [hook.ts]. `known` distinguishes "verified clean"
+        // from "couldn't verify" (no receipt/workspace, or the git probe
+        // itself failed): unverified must NOT be treated as clean below.
+        let dirty = false, known = false, ahead = 0;
         if (ws) {
-          try {
-            dirty = execFileSync('git', ['-C', ws, 'status', '--porcelain'], {
-              stdio: ['ignore', 'pipe', 'ignore'], timeout: 10_000,
-            }).toString().trim() !== '';
-          } catch { dirty = false; }
+          const statusRaw = await git(ws, 'status', '--porcelain');
+          const branch = statusRaw === null ? null : (await git(ws, 'branch', '--show-current'))?.trim() ?? null;
+          if (statusRaw !== null && branch !== null) {
+            const statusOut = withoutPhysicalRootMetadata(statusRaw);
+            ahead = await commitsAheadOfOrigin(git, ws, branch);
+            if (statusOut.trim() !== '') {
+              dirty = true;
+              known = true;
+            } else if (branch) {
+              // origin/<branch> doesn't resolve — e.g. never pushed. Any
+              // local commit on top of an empty tree still counts as
+              // needing a push (this fallback only applies to a NAMED
+              // branch with no upstream; see the detached-HEAD branch
+              // below for why the same trick is unsafe there). Mirrors
+              // treeNeedsPush's [hook.ts] existing "never pushed" fallback
+              // as-is: a topic branch already fully contained in another
+              // remote branch (e.g. origin/main) but never itself fetched
+              // as origin/<branch> can over-report as dirty here — an
+              // inherited, pre-existing edge case, left as a false FAIL
+              // rather than a false OK, which is the safer direction for
+              // this specific check.
+              const countOut = (await git(ws, 'rev-list', '--count', `origin/${branch}..HEAD`)) ?? (await git(ws, 'rev-list', '--count', 'HEAD'));
+              if (countOut !== null) {
+                dirty = (parseInt(countOut.trim(), 10) || 0) > 0;
+                known = true;
+              }
+            } else {
+              // Detached HEAD: `rev-list --count HEAD` counts ALL history
+              // reachable from HEAD, not just unpushed commits, so it is
+              // NOT a safe "never pushed" fallback here (unlike the named-
+              // branch case above) — it would flag any non-trivial repo as
+              // dirty even when HEAD is already contained by origin. If
+              // `@{u}` doesn't resolve, tree state is simply unverifiable.
+              const aheadOut = await git(ws, 'rev-list', '--count', '@{u}..HEAD');
+              if (aheadOut !== null) {
+                dirty = (parseInt(aheadOut.trim(), 10) || 0) > 0;
+                known = true;
+              }
+            }
+          }
         }
-        if (stale && dirty) {
+        if (dirty && ws && Date.now() - Date.parse(pushStatusForWorkspace(pushStatuses, ws)?.ts ?? '') > PUSH_STALE_MS) { // #5432: this root's own receipt
+          checks.push(pushHealthCheck(ws, 'fail', `last successful push ${pushStatusForWorkspace(pushStatuses, ws)?.ts} (>48h) with a DIRTY workspace tree — recent agent memory is unpushed [B4]`,
+            `. Run \`gbrain sources push --path ${ws}\`.`));
+        } else if (stale && !targetMatchesWs) {
+          // Multiple tracked push targets (or the one target names a
+          // different repoRoot than `ws`) — the stale entry can't be
+          // attributed to the workspace just probed, so a clean `ws` proves
+          // nothing about the actually-stale root. Stay warn, same as the
+          // pre-this-fix behavior for every stale case.
           checks.push({
             name: 'bootstrap_push_health',
-            status: 'fail',
-            message: `last successful push ${staleIso} (>48h) with a DIRTY workspace tree — recent agent memory is unpushed [B4]. Run \`gbrain sources push --path ${ws}\`.`,
+            status: 'warn',
+            message: `last successful push ${staleIso} (>48h ago) across ${pushStatuses.length} tracked workspace(s) — can't attribute the stale entry to a single tree; check each with \`gbrain sources status\``,
           });
+        } else if (stale && known) {
+          // Stale push + VERIFIED clean tree (no local changes, not ahead of
+          // origin) is benign: nothing to push, no action needed. The dirty
+          // case above (fail) and the unverified/ambiguous cases (warn) are
+          // the states that name a real fix.
+          checks.push({ name: 'bootstrap_push_health', status: 'ok', message: `no push activity since ${staleIso}; tree confirmed clean, nothing to push` });
         } else if (stale) {
-          checks.push({ name: 'bootstrap_push_health', status: 'warn', message: `last successful push ${staleIso} (>48h ago); tree clean — likely just idle` });
+          checks.push(ws
+            ? pushHealthCheck(ws, 'warn', `last successful push ${staleIso} (>48h ago); workspace tree state unverified (the git probe failed)`,
+              ` — check ${ws} manually, or run \`gbrain sources push --path ${ws}\` to be safe`)
+            : { name: 'bootstrap_push_health', status: 'warn', message: `last successful push ${staleIso} (>48h ago); workspace tree state unverified (no bootstrap receipt on this machine names a workspace to check) — check the workspace manually` });
         } else {
-          checks.push({ name: 'bootstrap_push_health', status: 'ok', message: `last push ok (${staleIso})` });
+          // #5063: a recent successful push of something never certifies a tree that is still ahead.
+          checks.push(ahead > 0 ? pushHealthCheck(ws, 'warn', `last push ok (${staleIso}), but ${ws} has ${ahead} commit(s) not on origin — recent agent memory is unpushed`, `. Run \`gbrain sources push --path ${ws}\`.`)
+            : { name: 'bootstrap_push_health', status: 'ok', message: `last push ok (${staleIso})` });
         }
       }
     } else if (statusFilesOnDisk) {
       // Files exist but none parsed — the tolerant reader skips corrupt
       // records; doctor must not let that read as "no news is good news".
-      checks.push({ name: 'bootstrap_push_health', status: 'warn', message: 'push status unreadable' });
+      // #7377: records kept for workspaces that no longer exist are history.
+      const counts = pushStatusRecordCounts();
+      checks.push(counts.unreadable === 0 && counts.gone > 0
+        ? { name: 'bootstrap_push_health', status: 'ok', message: `push status is kept only for ${counts.gone} workspace(s) that no longer exist; no tracked workspace to check` }
+        : { name: 'bootstrap_push_health', status: 'warn', message: 'push status unreadable' });
     }
   } catch {
     checks.push({ name: 'bootstrap_push_health', status: 'warn', message: 'push status unreadable' });
@@ -336,7 +480,7 @@ export async function bootstrapDoctorChecks(engine: BrainEngine | null): Promise
   try {
     const dataDir = resolveBrainDataDir(home);
     const holder = probeLivePgliteHolder(dataDir);
-    if (holder) {
+    if (holder && !holder.isSelf) {
       checks.push({
         name: 'bootstrap_serve_lock',
         status: holder.serve ? 'ok' : 'warn',

@@ -75,6 +75,23 @@ describe('checkPackUpgradeAvailable', () => {
     });
   });
 
+  it('#6196: a managed brain gets an honest info row and no apply remediation it cannot run', async () => {
+    await withEnv({ GBRAIN_HOME: emptyHome(), GBRAIN_SCHEMA_PACK: undefined }, async () => {
+      await engine.executeRaw('UPDATE persistence_brain SET enabled=true WHERE singleton=1');
+      try {
+        const result = await checkPackUpgradeAvailable(engine);
+        expect(result.check.status).toBe('ok');
+        expect(result.check.severity).toBe('info');
+        expect(result.check.message).toContain('gbrain-base-v2');
+        expect(result.check.message).toContain('managed brain');
+        expect(result.remediations).toEqual([]);
+        expect(result.check.fix?.argv).toEqual(['gbrain', 'onboard', '--check', '--explain']);
+      } finally {
+        await engine.executeRaw('UPDATE persistence_brain SET enabled=false WHERE singleton=1');
+      }
+    });
+  });
+
   it('honors file-plane schema_pack when DB config is unset', async () => {
     const home = mkdtempSync(join(tmpdir(), 'gbrain-pack-upgrade-'));
     const configDir = join(home, '.gbrain');
@@ -134,6 +151,54 @@ describe('checkTypeProliferation (D16 pack-aware ratio)', () => {
   });
 });
 
+describe('checkTypeProliferation per-source packs (#6289)', () => {
+  async function seedSource(sourceId: string, types: string[]) {
+    await engine.executeRaw('INSERT INTO sources(id,name) VALUES($1,$1) ON CONFLICT DO NOTHING', [sourceId]);
+    for (const [i, type] of types.entries()) {
+      await engine.putPage(`${sourceId}-p${i}`, { title: `${sourceId}-p${i}`, type: type as never, compiled_truth: 'body', timeline: '', frontmatter: {} }, { sourceId });
+    }
+  }
+  const env = { GBRAIN_HOME: emptyHome(), GBRAIN_SCHEMA_PACK: undefined };
+
+  it('grades each source against its own pack', async () => {
+    await engine.setConfig('schema_pack', 'gbrain-base-v2');
+    await engine.setConfig('schema_pack.source.side-example', 'gbrain-everything');
+    await withEnv(env, async () => {
+      const { loadActivePack } = await import('../src/core/schema-pack/load-active.ts');
+      const everything = await loadActivePack({ cfg: null, remote: false, dbConfig: 'gbrain-everything' });
+      await seedPages(['note']);
+      await seedSource('side-example', everything.manifest.page_types.map(t => t.name));
+      const result = await checkTypeProliferation(engine);
+      expect(result.check.status).toBe('ok');
+    });
+  });
+
+  it('a source over its pack threshold warns naming the source, pack and undeclared labels', async () => {
+    await engine.setConfig('schema_pack', 'gbrain-base-v2');
+    await withEnv(env, async () => {
+      const { loadActivePack } = await import('../src/core/schema-pack/load-active.ts');
+      const declared = (await loadActivePack({ cfg: null, remote: false, dbConfig: 'gbrain-base-v2' })).manifest.page_types.length;
+      await seedSource('side-example', Array.from({ length: declared + 6 }, (_, i) => `custom-type-${String(i).padStart(2, '0')}`));
+      const result = await checkTypeProliferation(engine);
+      expect(result.check.status).toBe('warn');
+      expect(result.check.message).toContain('source side-example');
+      expect(result.check.message).toContain('pack gbrain-base-v2');
+      expect(result.check.message).toContain('undeclared: custom-type-00');
+    });
+  });
+
+  it('a source whose pack does not resolve warns "not verified", never ok', async () => {
+    await engine.setConfig('schema_pack.source.side-example', 'no-such-pack-example');
+    await withEnv(env, async () => {
+      await seedSource('side-example', ['note']);
+      const result = await checkTypeProliferation(engine);
+      expect(result.check.status).toBe('warn');
+      expect(result.check.message).toContain('Not verified');
+      expect(result.check.message).toContain('side-example');
+    });
+  });
+});
+
 describe('checkDanglingAliases (F12 source-scoped JOIN)', () => {
   it('returns ok when no aliases exist', async () => {
     const result = await checkDanglingAliases(engine);
@@ -156,6 +221,63 @@ describe('checkDanglingAliases (F12 source-scoped JOIN)', () => {
     const result = await checkDanglingAliases(engine);
     expect(result.check.status).toBe('warn');
     expect(result.check.message).toContain('1 alias rows');
+    expect(result.check.message).toContain('1 slug redirects');
+    expect(result.check.message).toContain('0 free-text page aliases');
+  });
+
+  it('warns when a free-text alias points at a missing page', async () => {
+    await engine.executeRaw(
+      `INSERT INTO page_aliases (source_id, alias_norm, slug)
+       VALUES ('default', 'alice example', 'people/alice-example')`,
+    );
+    const result = await checkDanglingAliases(engine);
+    expect(result.check.status).toBe('warn');
+    expect(result.check.message).toContain('1 alias rows');
+    expect(result.check.message).toContain('0 slug redirects');
+    expect(result.check.message).toContain('1 free-text page aliases');
+  });
+
+  it('returns ok when a free-text alias points at an active page', async () => {
+    await seedPages(['note']);
+    await engine.executeRaw(
+      `INSERT INTO page_aliases (source_id, alias_norm, slug)
+       VALUES ('default', 'page zero', 'p0')`,
+    );
+    const result = await checkDanglingAliases(engine);
+    expect(result.check.status).toBe('ok');
+  });
+
+  it('reports ok/info with no repair fix when a free-text alias points only at a soft-deleted page', async () => {
+    await seedPages(['note']);
+    await engine.executeRaw(
+      `INSERT INTO page_aliases (source_id, alias_norm, slug)
+       VALUES ('default', 'old page', 'p0')`,
+    );
+    await engine.softDeletePage('p0', { sourceId: 'default' });
+    const result = await checkDanglingAliases(engine);
+    expect(result.check.status).toBe('ok');
+    expect(result.check.severity).toBe('info');
+    expect(result.check.fix).toBeUndefined();
+    expect(result.check.message).toContain('1 free-text page aliases');
+    expect(result.check.message).toContain('soft-deleted');
+  });
+
+  it('does not let another source satisfy a free-text alias target', async () => {
+    await engine.executeRaw(
+      `INSERT INTO sources (id, name) VALUES ('alt', 'alt') ON CONFLICT DO NOTHING`,
+    );
+    await engine.putPage('shared-page', {
+      title: 'shared', type: 'note' as never,
+      compiled_truth: 'body that is long enough to pass any min-length guards in the codebase',
+      timeline: '', frontmatter: {}, source_path: 'shared-page.md',
+    }, { sourceId: 'alt' });
+    await engine.executeRaw(
+      `INSERT INTO page_aliases (source_id, alias_norm, slug)
+       VALUES ('default', 'shared', 'shared-page')`,
+    );
+    const result = await checkDanglingAliases(engine);
+    expect(result.check.status).toBe('warn');
+    expect(result.check.message).toContain('1 free-text page aliases');
   });
 
   it('does NOT false-positive across sources (F12 regression)', async () => {

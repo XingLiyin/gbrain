@@ -56,6 +56,11 @@ mock.module('../../src/core/embedding.ts', () => ({
     const effectiveNoEmbed = opts.v2Enabled && !opts.serialFlag && !opts.noEmbed ? true : opts.noEmbed;
     return effectiveNoEmbed ? 'deferred' : 'inline';
   },
+  // wave-G PGLite backfill-admission hardening added this worker-capability-
+  // aware sibling of willEmbedSynchronously; sync-embed-backfill.ts imports it
+  // statically, so the mock must carry it (mirror of the real pure fn).
+  resolveWorkerBackedSyncEmbedMode: (opts: { deferEligible: boolean; noEmbed: boolean }) =>
+    opts.deferEligible || opts.noEmbed ? 'deferred' : 'inline',
   shouldBlockSync: (costUsd: number, floorUsd: number, mode: string, posture: 'gated' | 'tokenmax' = 'gated') =>
     posture === 'tokenmax' ? false : mode === 'inline' && costUsd > floorUsd,
 }));
@@ -125,6 +130,9 @@ const EXPECTED_PHASES: CyclePhase[] = [
   'lint',
   'backlinks',
   'sync',
+  'fence_repair',                // #6188 — fence repair (global maintenance lane)
+  'content_repair',              // #6377 — the rest of the content-repair lane (slug conflicts)
+  'unindexed_files',             // #6865 — committed files with no page and no hold, scheduled for a re-screen
   'synthesize',
   'extract',
   'extract_facts',               // v0.32.2 — reconcile fence → DB facts index
@@ -137,14 +145,22 @@ const EXPECTED_PHASES: CyclePhase[] = [
   'propose_takes',              // v0.36.1.0 — hindsight calibration wave
   'grade_takes',                // v0.36.1.0
   'calibration_profile',        // v0.36.1.0
+  'edge_contradictions',        // temporal typed edges (proposals by default)
+  'claim_conflicts',             // GBRA-216 keyless typed-claim conflicts (default propose)
+  'synthesize_people',           // #9906 people-candidate labels (default OFF)
   'drift',                       // #2653 — drift detection (default OFF, report-only)
+  'standing_questions',          // C4 pinned questions (no pins = skipped)
+  'chronicle',                   // #5876 — Life Chronicle events (default ON)
+  'facts_drain',                 // GBRA-40 Lane D — automatic facts drain (PGLite)
   'conversation_facts_backfill', // v0.41.11.0 — opt-in conversation backfill
   'enrich_thin',                 // v0.41.39 (#1700) — brain-internal stub enrichment (default OFF)
   'skillopt',                    // v0.42.0.0 — self-evolving skills (default OFF)
   'embed',
   'orphans',
   'schema-suggest',              // v0.39.0.0 — passive schema-suggest after orphans
+  'learning_derive',             // nightly learning PR 1 — ledger pointers for what the cycle learned
   'purge',                       // v0.26.5
+  'bookkeeping_gc',              // GBRA-438: the GC that used to ride inside purge
 ];
 
 describe('E2E full cycle phase order', () => {

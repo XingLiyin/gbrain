@@ -2,7 +2,7 @@
  * types.ts — the transcript-adapter seam (cathedral-4).
  *
  * One contract for every dead-log format gbrain can import: coding-harness
- * session logs (Claude Code, Codex, OpenClaw, Hermes) and consumer chat
+ * session logs (Claude Code, Codex, OpenClaw, Hermes, Grok) and consumer chat
  * exports (ChatGPT, Claude.ai). Each adapter is a leaf module in this
  * directory; the registry in detect.ts is the only place formats are
  * enumerated. Every adapter carries a DATED SPEC_TARGET (the
@@ -21,6 +21,7 @@
  */
 
 import { createHash } from 'crypto';
+import type { SpeakerOwnerBasis } from '../identity/speaker-owner.ts';
 import type { HostSpecTarget } from '../bootstrap/host-specs.ts';
 import { slugifySegment } from '../sync.ts';
 
@@ -29,6 +30,7 @@ export type TranscriptFormat =
   | 'codex'
   | 'openclaw'
   | 'hermes'
+  | 'grok'
   | 'chatgpt'
   | 'claude-export';
 
@@ -55,6 +57,11 @@ export interface TranscriptSessionMeta {
    * pre-stringified JSON string (the postgres.js double-encode trap).
    */
   raw?: Record<string, unknown>;
+  /**
+   * GST-3216: set only when the source itself shows the user-role turns are the brain owner's own (an interactive
+   * top-level session, the owner's own account export), with the signal it rests on. Unset means speaker-unknown.
+   */
+  ownerBasis?: SpeakerOwnerBasis;
 }
 
 export interface ParsedSession {
@@ -66,7 +73,7 @@ export interface ParsedSession {
 /**
  * Per-file diagnostics: the AsyncGenerator RETURN value. `sessions` counts
  * yields; `zeroSessionsReason` makes an empty file explain itself (the
- * parser-drift signal is `bytesRead > 0 && sessions === 0`).
+ * parser-drift signal is `bytesRead > 0 && sessions === 0 && !expectedEmpty`).
  */
 export interface FileDiagnostics {
   bytesRead: number;
@@ -74,10 +81,34 @@ export interface FileDiagnostics {
   truncated: boolean;
   sessions: number;
   zeroSessionsReason?: string;
+  /** First per-session parse failure when a multi-session store yielded valid sessions around a bad row. */
+  partialError?: string;
+  /**
+   * File was understood and simply has no importable text turns (a grok
+   * session that is only system + tool/reasoning traffic). Not host-format
+   * drift — ingest must not freeze the watermark.
+   */
+  expectedEmpty?: boolean;
+  /**
+   * E-N4: the file yielded assistant turns but not one user turn. The usual
+   * cause is a host format change the parser no longer recognizes (#5163), so
+   * ingest reports it as drift and holds the watermark.
+   */
+  userTurnsMissing?: boolean;
+  /**
+   * #6741: a Codex sub-agent rollout with assistant turns and no user turn. Its
+   * task arrives as injected context by design, so it is understood, not drift,
+   * and does not hold the watermark.
+   */
+  subagentRollout?: boolean;
 }
 
 export interface ParseSessionsOpts {
-  /** Per-format byte budget; adapters REJECT (not truncate) monolithic JSON over budget. */
+  /**
+   * Per-format byte budget. Most adapters REJECT a monolithic file over budget
+   * rather than truncating it; codex instead degrades to a bounded head+tail
+   * read, so an over-budget rollout still imports.
+   */
   maxBytes?: number;
 }
 
@@ -107,6 +138,7 @@ const SLUG_DIRS: Record<TranscriptFormat, string> = {
   codex: 'conversations/sessions',
   openclaw: 'conversations/sessions',
   hermes: 'conversations/sessions',
+  grok: 'conversations/sessions',
   chatgpt: 'conversations/chatgpt',
   'claude-export': 'conversations/claude',
 };
@@ -116,7 +148,11 @@ const HARNESS_FORMATS: ReadonlySet<TranscriptFormat> = new Set([
   'codex',
   'openclaw',
   'hermes',
+  'grok',
 ]);
+
+export const TRANSCRIPT_PROVIDER_RE = /^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){0,39}$/;
+export const TRANSCRIPT_PROVIDER_ERROR = '--provider needs 1–40 lowercase letters or digits, with single hyphens allowed between them';
 
 /**
  * Stable HASHED id suffixes. Always a sha256 prefix, never a cleaned prefix
@@ -126,16 +162,31 @@ const HARNESS_FORMATS: ReadonlySet<TranscriptFormat> = new Set([
  * 12 hex chars (48 bits) for the slug keeps collisions negligible at
  * backfill-everything scale; 16 hex chars (64 bits) for the dedup identity.
  */
-export function transcriptSlugId(sourceId: string): string {
-  return createHash('sha256').update(sourceId).digest('hex').slice(0, 12);
+export function transcriptSlugId(sourceId: string, provider?: string): string {
+  return transcriptFullId(sourceId, provider).slice(0, 12);
 }
 
-export function transcriptFullId(sourceId: string): string {
-  return createHash('sha256').update(sourceId).digest('hex').slice(0, 16);
+export function transcriptFullId(sourceId: string, provider?: string): string {
+  return createHash('sha256').update(provider === undefined ? sourceId : `provider:${provider}\0${sourceId}`).digest('hex').slice(0, 16);
 }
 
 /** Max slugified-title length inside an export slug (keeps slugs readable). */
 const TITLE_SLUG_MAX = 48;
+
+/**
+ * Normalize an adapter's source timestamp to UTC (gbrain-evals N12-2). A
+ * string carrying an explicit offset ('2026-08-10T22:30:00-07:00') becomes
+ * its UTC ISO instant, so the date and the hour downstream come from the
+ * same instant. Everything else passes through unchanged: UTC strings stay
+ * byte-identical (no churn for existing imports), and unparseable or
+ * zone-less strings keep their current behavior. Non-strings become ''.
+ */
+export function utcTimestamp(v: unknown): string {
+  if (typeof v !== 'string') return '';
+  if (!/[+-]\d{2}:?\d{2}$/.test(v.trim())) return v;
+  const ms = Date.parse(v);
+  return Number.isNaN(ms) ? v : new Date(ms).toISOString();
+}
 
 /**
  * The one slug builder for every imported conversation page.
@@ -152,13 +203,12 @@ export function buildTranscriptSlug(
   format: TranscriptFormat,
   dateIso: string,
   meta: { sessionId: string; title?: string },
+  provider?: string,
 ): string {
   const day = dateIso.slice(0, 10);
-  const id = transcriptSlugId(meta.sessionId);
-  if (HARNESS_FORMATS.has(format)) {
-    return `${SLUG_DIRS[format]}/${day}-${format}-${id}`;
-  }
+  const id = transcriptSlugId(meta.sessionId, provider);
+  if (provider === undefined && HARNESS_FORMATS.has(format)) return `${SLUG_DIRS[format]}/${day}-${format}-${id}`;
   const title = slugifySegment(meta.title ?? '').slice(0, TITLE_SLUG_MAX).replace(/-$/, '');
   const label = title || 'untitled';
-  return `${SLUG_DIRS[format]}/${day}-${label}-${id}`;
+  return `${provider === undefined ? SLUG_DIRS[format] : `conversations/${provider}`}/${day}-${label}-${id}`;
 }

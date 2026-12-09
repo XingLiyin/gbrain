@@ -49,7 +49,6 @@ tools:
   - send_job_message
   - get_job_progress
 mutating: true
-upstream: long-ops@fc834ee, subagent-deadman@fc834ee, pipeline-stage-cache@fc834ee
 ---
 
 # Minion Orchestrator
@@ -117,9 +116,12 @@ tasks where no LLM reasoning loop is needed.
 
 ### Preconditions (read before submitting your first shell job)
 
-- **`GBRAIN_ALLOW_SHELL_JOBS=1` must be set on the worker environment.**
-  Without it, the shell handler refuses to register and submissions sit in
-  `waiting` silently. Gate lives in `src/core/minions/handlers/shell.ts`.
+- **The worker must be started with `gbrain jobs work --allow-shell-jobs`** (equivalently `GBRAIN_ALLOW_SHELL_JOBS=1` exported on the worker; a `.env` in the worker's directory cannot set it).
+  The shell handler is always registered but guarded: an unflagged worker that
+  claims a shell job dead-letters it immediately (`UnrecoverableError`, straight
+  to `dead`, no retries) with the flag named in `error_text`. A job that sits in
+  `waiting` means NO worker is running at all — check
+  `gbrain jobs supervisor status`. Gate lives in `src/core/minions/handlers/shell.ts`.
 - **Security:** flipping `GBRAIN_ALLOW_SHELL_JOBS=1` authorizes arbitrary
   command execution on the worker. On a shared queue, this is a remote code
   execution surface. Treat as privileged infrastructure authorization.
@@ -130,11 +132,12 @@ tasks where no LLM reasoning loop is needed.
     The daemon mode is not available on PGLite (exclusive file lock). See
     `docs/guides/minions-shell-jobs.md`.
 - **MCP boundary:** shell-job submission is CLI-only. `submit_job name="shell"`
-  over MCP throws an `OperationError` with code `permission_denied` ("'shell'
-  jobs cannot be submitted over MCP") because `shell` is in `PROTECTED_JOB_NAMES`.
-  Agents CAN observe shell jobs via `get_job` / `list_jobs` / `get_job_progress`
-  (not protected), but cannot submit them. Operator or autopilot submits;
-  agent observes.
+  over MCP throws an `OperationError` with code `permission_denied`; generic
+  remote submission accepts only `sync`, `import`, `lint`, and `lint-fix`.
+  A remote agent sees only the jobs it submitted, so an operator's shell job
+  shows in `get_job` / `list_jobs` / `get_job_progress` only for a credential
+  bound to the brain owner (`access.owner_member`); anyone else asks the
+  operator, who runs `gbrain jobs get <id>`.
 - **Verify setup:** after configuration, run `gbrain jobs stats` (CLI) to
   confirm the worker is registered and consuming the queue.
 
@@ -195,21 +198,24 @@ Use for open-ended reasoning, tool-using research, and fan-out synthesis.
 
 **User-facing entrypoint:** `gbrain agent run <prompt>` is the canonical way
 to submit subagent work. It handles the elevated-trust plumbing — `subagent`
-and `subagent_aggregator` are both in `PROTECTED_JOB_NAMES`, so direct MCP
-submission requires `{allowProtectedSubmit: true}`, which `gbrain agent run`
-supplies.
+and `subagent_aggregator` are protected job names. Remote agents use the
+dedicated `submit_agent` operation with their configured source, tools, and
+slug binding; generic `submit_job` does not accept these job names.
 
 ## Phase 1: Submit
 
 ```
-gbrain agent run "Research Acme Corp revenue" --tools "search,query"
+gbrain agent run --tools "search,query" "Research Acme Corp revenue"
 ```
 
 `--tools` accepts a comma-separated subset of `BRAIN_TOOL_ALLOWLIST` (see
 `src/core/minions/tools/brain-allowlist.ts`): `query`, `search`, `get_page`,
-`list_pages`, `file_list`, `file_url`, `get_backlinks`, `traverse_graph`,
-`resolve_slugs`, `get_ingest_log`, `put_page`. Anything outside the allow-list
-is rejected at submit time with `allowed_tools references unknown tool`.
+`list_pages`, `get_backlinks`, `traverse_graph`, `list_link_sources`,
+`resolve_slugs`, `get_ingest_log`, `put_page`, `add_timeline_entry`,
+`get_recent_salience`, `find_anomalies`. Attachment tools and local-only
+operations are unavailable. Update old bindings before resubmitting jobs
+that reference removed tools. Remote bindings must be nonempty; an explicit
+empty local tool list grants no tools.
 
 For parallel work with a fan-out manifest:
 ```
@@ -308,10 +314,24 @@ rung of this ladder the deployment supports**. This is a harness-routing
 convention the agent follows, not a mechanical guarantee — nothing stops a
 bare background shell except this skill saying don't.
 
+**Paid work gets consent before it is submitted.** A job runs without a
+terminal, so a paid command (`embed --stale`, or anything else that calls a
+model provider) stops with exit 3 and a consent payload unless it already
+carries the user's approval. Get that approval first, in the conversation:
+run the command's preview (for example `gbrain embed --stale --dry-run`),
+relay the estimate, and only after the user agrees put the approval in the
+submitted command (`gbrain embed --stale --yes --max-usd <cap>` with the cap
+they approved), or rely on a standing approval the user set with
+`gbrain config set consent.preapprove.paid.max_usd_per_run <usd>`. Never add
+`--yes` without the user's answer. When a job ends with exit 3 or the
+`confirmation_required` code, relay its message to the
+user and stop; don't resubmit it with `--yes`.
+
 ### Rung 1 — Minion job + deadman (Postgres + worker)
 
 Requires: Postgres engine, a running `gbrain jobs work` worker, and — for
-the shell lane — `GBRAIN_ALLOW_SHELL_JOBS=1` on the worker. All the
+the shell lane — a worker started with `--allow-shell-jobs` (or
+`GBRAIN_ALLOW_SHELL_JOBS=1` exported on it). All the
 Preconditions above still hold: the flag defaults OFF, shell submission is
 CLI-only across the MCP trust boundary, and PGLite has no worker daemon
 (see Rung 3). Nothing in this section loosens that contract.
@@ -495,6 +515,15 @@ Parent #ID — waiting-children
 Total tokens so far: 4.3k
 ```
 
+## When it fails
+
+Follow the [agent operator protocol](../conventions/agent-operator-protocol.md) for any gbrain error `code`, exit code, `[AGENT]` block or notice block. Specific to this skill:
+
+- `gbrain jobs submit` over MCP for a protected job returns `permission_denied`: it must run from the trusted local CLI on the brain host; tell the user.
+- A shell job dead-letters immediately with the flag named in `error_text` (shell jobs disabled): tell the user which env flag the host operator must set; do not retry.
+- `rate_limited` from the submission cap: back off for the stated delay before resubmitting; do not fan out more submissions meanwhile.
+- A job sits in `waiting` with no worker: confirm a worker is registered (`gbrain jobs get <id>`) before resubmitting.
+
 ## Anti-Patterns
 
 - Don't spawn a Minion for a single search query (use search tool directly)
@@ -502,7 +531,7 @@ Total tokens so far: 4.3k
 - Don't spawn > 5 concurrent agents without checking `gbrain jobs stats` first
 - Don't resubmit when a submit reports `coalesced` — the work is already queued; monitor the matched job id instead
 - For subagent work, don't use `sessions_spawn` with `runtime: "subagent"` when Minions is available (use `gbrain agent run` instead)
-- Don't poll `get_job` in a tight loop (use `get_job_progress` for lightweight checks)
+- Don't poll `get_job` in a tight loop: after a long submit, offer `watch_job` when it's listed so gbrain reports back when the job finishes (else `get_job_progress`); on OpenClaw offer `gbrain setup openclaw --wakeshift`, never run it unasked
 - Don't run an operation expected to exceed ~2 minutes as a bare background shell — it dies with the session; route through the Durable execution ladder
 - Don't say "I'll report back when it finishes" without an armed deadman or a scheduled check that will actually fire
 - Don't let a deadman post noise when the completion arrived normally — check reported-state first, stay silent, self-delete
@@ -512,7 +541,7 @@ Total tokens so far: 4.3k
 
 ## Tools Used
 
-- Submit a background job — `submit_job` (MCP, non-protected names only; shell jobs are CLI-only, subagent jobs via `gbrain agent run`)
+- Submit a background job — `submit_job` (MCP: only `sync`, `import`, `lint`, and `lint-fix`, under the contract in `docs/guides/authorization-upgrade.md`; shell jobs use the local CLI, remote subagents use `submit_agent`)
 - Get job details — `get_job` (MCP)
 - List jobs with filters — `list_jobs` (MCP)
 - Cancel a job — `cancel_job` (MCP)

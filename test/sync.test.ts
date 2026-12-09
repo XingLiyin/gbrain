@@ -1,5 +1,6 @@
 import { describe, test, expect, beforeAll, afterAll, beforeEach, afterEach } from 'bun:test';
-import { buildSyncManifest, isSyncable, pathToSlug, pruneDir, isCodeFilePath, unquoteGitPath } from '../src/core/sync.ts';
+import { buildSyncManifest, CODE_EXTENSIONS, isSyncable, pathToSlug, pruneDir, isCodeFilePath, unquoteGitPath } from '../src/core/sync.ts';
+import { poolLine } from '../src/commands/sync/imports.ts';
 import { buildAutoEmbedArgs, buildGitInvocation } from '../src/commands/sync.ts';
 import { mkdtempSync, writeFileSync, rmSync, mkdirSync } from 'fs';
 import { join } from 'path';
@@ -7,6 +8,7 @@ import { execSync } from 'child_process';
 import { tmpdir } from 'os';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { resetPgliteState } from './helpers/reset-pglite.ts';
+import { surfaceFileSource } from './helpers/source-surface.ts';
 
 describe('buildSyncManifest', () => {
   test('parses A/M/D entries from single commit', () => {
@@ -21,7 +23,7 @@ describe('buildSyncManifest', () => {
   test('parses R100 rename entries', () => {
     const output = `R100\tpeople/old-name.md\tpeople/new-name.md`;
     const manifest = buildSyncManifest(output);
-    expect(manifest.renamed).toEqual([{ from: 'people/old-name.md', to: 'people/new-name.md' }]);
+    expect(manifest.renamed).toEqual([{ from: 'people/old-name.md', to: 'people/new-name.md', similarity: 100 }]);
     expect(manifest.added).toEqual([]);
     expect(manifest.modified).toEqual([]);
     expect(manifest.deleted).toEqual([]);
@@ -30,7 +32,7 @@ describe('buildSyncManifest', () => {
   test('parses partial rename (R075)', () => {
     const output = `R075\tpeople/old.md\tpeople/new.md`;
     const manifest = buildSyncManifest(output);
-    expect(manifest.renamed).toEqual([{ from: 'people/old.md', to: 'people/new.md' }]);
+    expect(manifest.renamed).toEqual([{ from: 'people/old.md', to: 'people/new.md', similarity: 75 }]);
   });
 
   test('T (typechange) counts as modified — was silently dropped', () => {
@@ -363,7 +365,7 @@ describe('buildSyncManifest — C-style-quoted paths', () => {
     const output = 'R100\t"people/old \\"nick\\".md"\t"people/new \\"nick\\".md"';
     const manifest = buildSyncManifest(output);
     expect(manifest.renamed).toEqual([
-      { from: 'people/old "nick".md', to: 'people/new "nick".md' },
+      { from: 'people/old "nick".md', to: 'people/new "nick".md', similarity: 100 },
     ]);
   });
 
@@ -822,7 +824,7 @@ describe('performSync dry-run never writes', () => {
 
 describe('sync regression — #132 nested transaction deadlock', () => {
   test('src/commands/sync.ts does not wrap the add/modify loop in engine.transaction()', async () => {
-    const source = await Bun.file(new URL('../src/commands/sync.ts', import.meta.url)).text();
+    const source = surfaceFileSource('sync', 'src/commands/sync/imports.ts');
     // Accept either of the historical loop shapes: the original inline
     // `for (const path of [...filtered.added, ...filtered.modified])` or
     // the v0.15.2 progress-wrapped variant where the list is hoisted into
@@ -838,6 +840,34 @@ describe('sync regression — #132 nested transaction deadlock', () => {
       const line = prelude.slice(lineStart, prelude.indexOf('\n', lastTxIdx));
       expect(line.trim().startsWith('//')).toBe(true);
     }
+  });
+
+  // Refactor wave 1 (A10 cross-file): the loop now lives in imports.ts, so the
+  // prelude scan above cannot see a transaction opened by the orchestrator
+  // around the phase CALL. This pins the call site, and the mutation fixture
+  // proves the check fails when the call is wrapped.
+  const importsPhaseCallWrapped = (orchestrator: string): boolean => {
+    const call = orchestrator.indexOf('runImportsPhase(run,');
+    expect(call).toBeGreaterThan(-1);
+    const lineStart = orchestrator.lastIndexOf('\n', call) + 1;
+    const body = orchestrator.slice(orchestrator.indexOf('export async function performSyncInner'), call);
+    return body.split('\n').some((l) => l.includes('.transaction(') && !l.trim().startsWith('//'))
+      || orchestrator.slice(lineStart, call).includes('.transaction(');
+  };
+
+  test('performSyncInner does not run the imports phase inside engine.transaction()', () => {
+    const orchestrator = surfaceFileSource('sync', 'src/commands/sync/incremental.ts');
+    expect(importsPhaseCallWrapped(orchestrator)).toBe(false);
+  });
+
+  test('mutation fixture: wrapping the imports phase call in engine.transaction() fails the guard', () => {
+    const orchestrator = surfaceFileSource('sync', 'src/commands/sync/incremental.ts');
+    const call = '(await runImportsPhase(run, plan, progress, noEmbed))';
+    expect(orchestrator).toContain(call);
+    const mutated = orchestrator.replace(call, '(await engine.transaction(async () => runImportsPhase(run, plan, progress, noEmbed)))');
+    expect(importsPhaseCallWrapped(mutated)).toBe(true);
+    const hoisted = orchestrator.replace('  const pre = await preflightIncrementalSync', '  return engine.transaction(async () => {\n  const pre = await preflightIncrementalSync');
+    expect(importsPhaseCallWrapped(hoisted)).toBe(true);
   });
 });
 
@@ -1273,5 +1303,33 @@ describe('v0.42.52.0: 0-changes sync bumps last_sync_at heartbeat (D4 invariant 
       `SELECT last_commit FROM sources WHERE id = 'default'`,
     );
     expect(lastCommitRows[0]?.last_commit).toEqual(lastCommit);
+  });
+});
+
+describe('isCodeFilePath suffix lookup (#6712)', () => {
+  const byLoop = (path: string) => [...CODE_EXTENSIONS].some(ext => path.toLowerCase().endsWith(ext));
+
+  test('every extension is a dot and a dot-free suffix', () => {
+    expect([...CODE_EXTENSIONS].filter(ext => !/^\.[^./]+$/.test(ext))).toEqual([]);
+  });
+
+  test('the suffix lookup answers as the loop over every extension', () => {
+    const paths = ['', '.', 'README', 'Makefile', 'a.', 'dir.ts/file', 'dir.ts/file.md', 'notes/a.md', 'img/x.png', 'x.d.ts', 'x.test.TSX', 'a.tfvars.bak', 'a.bak.tfvars',
+      '.ts', '..ts', 'src/.eslintrc.json', 'x.mdx', 'x.json5', 'x.c.md', 'x.md.c', 'x.sql~', 'x.\u212At'];
+    for (const ext of CODE_EXTENSIONS) for (const stem of ['a', 'dir/a', 'dir.v2/a.b', '']) for (const tail of ['', 'x', '.md', '/x'])
+      paths.push(stem + ext + tail, stem + ext.toUpperCase() + tail, stem + ext.slice(0, -1) + tail);
+    const differ = paths.filter(path => isCodeFilePath(path) !== byLoop(path));
+    expect(differ).toEqual([]);
+    expect(paths.filter(isCodeFilePath).length).toBeGreaterThan(CODE_EXTENSIONS.size * 4);
+  });
+});
+
+describe('sync imports poolLine (#6366)', () => {
+  test('poolLine renders the driver pool numbers for a Postgres engine and nothing for an engine without a pool', () => {
+    const postgres = { getPoolDiagnostics: () => ({ pool: { checked_out: 3, max: 4, waiters: 2, inflight_oldest_ms: 0, completed: 10 } }) };
+    expect(poolLine(postgres)).toBe(' · pool max=4 checked_out=3 waiters=2');
+    expect(poolLine({})).toBe('');
+    expect(poolLine({ getPoolDiagnostics: () => null })).toBe('');
+    expect(poolLine({ getPoolDiagnostics: () => { throw new Error('no pool'); } })).toBe('');
   });
 });

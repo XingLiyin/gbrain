@@ -19,17 +19,22 @@ import { withEnv, emptyHome } from './helpers/with-env.ts';
 import {
   runPhaseProposeTakes,
   parseExtractorOutput,
+  EXTRACT_TAKES_PROMPT,
   contentHash,
   hasCompleteFence,
   extractExistingTakesForDedup,
-  isWellFormedEmptyExtraction,
+  extractorOutcome,
   PROPOSE_TAKES_PROMPT_VERSION,
   EMPTY_EXTRACTION_TOMBSTONE_TEXT,
+  resolveProposeTakesDeadlineMs,
+  PROPOSE_TAKES_FALLBACK_DEADLINE_MS,
+  MIN_PROPOSE_TAKES_BUDGET_MS,
   type ProposeTakesExtractor,
   type ProposedTake,
 } from '../src/core/cycle/propose-takes.ts';
 import { configureGateway, resetGateway } from '../src/core/ai/gateway.ts';
 import { BudgetMeter } from '../src/core/cycle/budget-meter.ts';
+import { CYCLE_DEADLINE_RESERVE_MS } from '../src/core/cycle/base-phase.ts';
 import type { OperationContext } from '../src/core/operations.ts';
 import type { BrainEngine } from '../src/core/engine.ts';
 import type { Page } from '../src/core/types.ts';
@@ -55,6 +60,7 @@ function buildMockEngine(opts: {
     },
     async executeRaw<T>(sql: string, params?: unknown[]): Promise<T[]> {
       captured.push({ sql, params: params ?? [] });
+      if (sql.includes('FROM persistence_brain')) return [{ enabled: false } as unknown as T]; // #6482: the strict mode reader needs one well-formed unmanaged row.
       // Narrow candidate-page projection (replaces listPages in the phase).
       if (sql.includes('SELECT slug, source_id, compiled_truth')) {
         return opts.pages.map((p) => ({
@@ -182,6 +188,50 @@ describe('parseExtractorOutput', () => {
     expect(out[0]!.domain).toBe('macro');
   });
 
+  // #4736 — the prompt's kind vocabulary and the parser's allowlist must
+  // never diverge again: every kind token the prompt instructs the model to
+  // emit must survive parsing with its provenance intact (NOT be silently
+  // coerced to the default 'take').
+  test('every kind token in EXTRACT_TAKES_PROMPT is accepted, not coerced (#4736)', () => {
+    const kindLine = EXTRACT_TAKES_PROMPT.split('\n').find((l) => l.trim().startsWith('- kind'));
+    expect(kindLine).toBeDefined();
+    const tokens = [...kindLine!.matchAll(/'([a-z]+)'/g)].map((m) => m[1]!);
+    expect(tokens.length).toBeGreaterThanOrEqual(2);
+    for (const token of tokens) {
+      const out = parseExtractorOutput(
+        JSON.stringify([{ claim_text: `claim of kind ${token}`, kind: token, holder: 'brain', weight: 0.6 }]),
+      );
+      expect(out).toHaveLength(1);
+      expect(out[0]!.kind).toBe(token as ProposedTake['kind']);
+    }
+  });
+
+  test('legacy prompt kinds (prediction/judgment) map onto the fence vocabulary (#4736)', () => {
+    // Cached / old-model outputs still emit the pre-#4736 prompt vocabulary;
+    // they classify deterministically instead of relying on blind coercion.
+    const legacy: Array<[string, ProposedTake['kind']]> = [
+      ['prediction', 'take'],
+      ['judgment', 'take'],
+    ];
+    for (const [legacyKind, mapped] of legacy) {
+      const out = parseExtractorOutput(
+        JSON.stringify([{ claim_text: 'x', kind: legacyKind, holder: 'brain', weight: 0.5 }]),
+      );
+      expect(out[0]!.kind).toBe(mapped);
+    }
+  });
+
+  test('kind matching is case/whitespace-insensitive (#4736)', () => {
+    const out = parseExtractorOutput(
+      JSON.stringify([
+        { claim_text: 'a', kind: 'Bet', holder: 'brain', weight: 0.5 },
+        { claim_text: 'b', kind: ' hunch ', holder: 'brain', weight: 0.5 },
+      ]),
+    );
+    expect(out[0]!.kind).toBe('bet');
+    expect(out[1]!.kind).toBe('hunch');
+  });
+
   test('strips <think> reasoning tags before parsing (MiniMax-M3, DeepSeek-R1)', () => {
     const raw = '<think>Analyzing the prose... I see several claims.</think>\n\n```json\n[{"claim_text":"X","kind":"take","holder":"brain","weight":0.5}]\n```';
     const out = parseExtractorOutput(raw);
@@ -201,51 +251,75 @@ describe('parseExtractorOutput', () => {
     expect(out).toHaveLength(1);
     expect(out[0]!.claim_text).toBe('Z');
   });
+
+  // #5209: recovery must stop at the value's own closing bracket; the last
+  // `]`/`}` in the reply can belong to prose after it.
+  const take = (claim: string, kind = 'take') => JSON.stringify({ claim_text: claim, kind, holder: 'brain', weight: 0.7 });
+
+  test('an array followed by a numbered citation keeps its takes', () => {
+    const out = parseExtractorOutput(`[${take('Pricing beats features')},${take('Hiring lags plan', 'bet')}]\n[1] board memo`);
+    expect(out.map(t => [t.claim_text, t.kind])).toEqual([['Pricing beats features', 'take'], ['Hiring lags plan', 'bet']]);
+  });
+
+  test('a lone object followed by a stray `]` is recovered', () => {
+    const out = parseExtractorOutput(`${take('Churn is seasonal', 'hunch')}\n]`);
+    expect(out.map(t => t.claim_text)).toEqual(['Churn is seasonal']);
+  });
+
+  test('brackets, braces and an escaped quote inside claim_text', () => {
+    const claim = 'Ratio {a]/[b} is "stable"';
+    const out = parseExtractorOutput(`[${take(claim)}] per [[companies/acme-example]]`);
+    expect(out.map(t => t.claim_text)).toEqual([claim]);
+  });
+
+  test('control: a cut-off array followed by a citation still yields nothing', () => {
+    expect(parseExtractorOutput(`[${take('A')},{"claim_text":"B"\nSee [Source: memo]`)).toEqual([]);
+  });
 });
 
-// ─── isWellFormedEmptyExtraction ────────────────────────────────────
+// ─── extractorOutcome: the empty-extraction decision ───────────────
 // Guards the tombstone against permanently memoizing a transient parse
 // failure as "no claims". Only a cleanly-parsed empty array counts as a
 // genuine empty extraction; malformed/prose/truncated output must not.
 
-describe('isWellFormedEmptyExtraction', () => {
+describe('extractorOutcome valid_empty (the tombstone decision)', () => {
   test('true for a clean empty array (the well-behaved "no claims" response)', () => {
-    expect(isWellFormedEmptyExtraction('[]')).toBe(true);
-    expect(isWellFormedEmptyExtraction('  []  ')).toBe(true);
-    expect(isWellFormedEmptyExtraction('[   ]')).toBe(true);
+    expect(extractorOutcome('[]').kind).toBe('valid_empty');
+    expect(extractorOutcome('  []  ').kind).toBe('valid_empty');
+    expect(extractorOutcome('[   ]').kind).toBe('valid_empty');
   });
 
   test('true for a fenced empty array', () => {
-    expect(isWellFormedEmptyExtraction('```json\n[]\n```')).toBe(true);
+    expect(extractorOutcome('```json\n[]\n```').kind).toBe('valid_empty');
   });
 
   test('true for leading prose then an empty array', () => {
-    expect(isWellFormedEmptyExtraction('No gradeable claims.\n\n[]')).toBe(true);
+    expect(extractorOutcome('No gradeable claims.\n\n[]').kind).toBe('valid_empty');
   });
 
   test('false for empty / whitespace output (transient, must retry)', () => {
-    expect(isWellFormedEmptyExtraction('')).toBe(false);
-    expect(isWellFormedEmptyExtraction('   \n  ')).toBe(false);
+    expect(extractorOutcome('').kind).not.toBe('valid_empty');
+    expect(extractorOutcome('   \n  ').kind).not.toBe('valid_empty');
   });
 
   test('false for prose-only / non-JSON output (transient, must retry)', () => {
-    expect(isWellFormedEmptyExtraction('There are no gradeable claims here.')).toBe(false);
-    expect(isWellFormedEmptyExtraction('null')).toBe(false);
+    expect(extractorOutcome('There are no gradeable claims here.').kind).not.toBe('valid_empty');
+    expect(extractorOutcome('null').kind).not.toBe('valid_empty');
   });
 
   test('false for malformed / truncated JSON (transient, must retry)', () => {
-    expect(isWellFormedEmptyExtraction('[')).toBe(false);
-    expect(isWellFormedEmptyExtraction('[{"claim_text":"x"')).toBe(false);
+    expect(extractorOutcome('[').kind).not.toBe('valid_empty');
+    expect(extractorOutcome('[{"claim_text":"x"').kind).not.toBe('valid_empty');
   });
 
   test('false for a NON-empty array (has content — not an empty extraction)', () => {
-    expect(isWellFormedEmptyExtraction('[{"claim_text":"x","kind":"take","holder":"brain","weight":0.5}]')).toBe(false);
+    expect(extractorOutcome('[{"claim_text":"x","kind":"take","holder":"brain","weight":0.5}]').kind).not.toBe('valid_empty');
     // Parseable but claim-less array is ambiguous garbage → not a genuine empty.
-    expect(isWellFormedEmptyExtraction('[{"foo":"bar"}]')).toBe(false);
+    expect(extractorOutcome('[{"foo":"bar"}]').kind).not.toBe('valid_empty');
   });
 
   test('false for an empty object (model ignored the array-format instruction)', () => {
-    expect(isWellFormedEmptyExtraction('{}')).toBe(false);
+    expect(extractorOutcome('{}').kind).not.toBe('valid_empty');
   });
 });
 
@@ -429,10 +503,15 @@ New prose appended here.`;
     };
     const result = await runPhaseProposeTakes(buildCtx(engine), { extractor });
 
-    expect(result.status).toBe('ok');
+    // #3044: swallowed per-page failures no longer read as a clean 'ok' —
+    // the phase continues but reports 'warn' with a warning count.
+    expect(result.status).toBe('warn');
+    expect(result.summary).toContain('(1 warning(s))');
+    expect(result.summary).not.toContain('aborted on');
     const details = result.details as Record<string, unknown>;
     expect(details.pages_scanned).toBe(2);
     expect(details.proposals_inserted).toBe(1);
+    expect(details.aborted_global_error).toBeUndefined();
     expect((details.warnings as string[]).length).toBeGreaterThan(0);
     expect((details.warnings as string[])[0]).toContain('LLM timeout');
   });
@@ -477,15 +556,16 @@ New prose appended here.`;
       buildPage({ slug: 'wiki/slow-b', body: 'page b' }),
     ];
     const { engine, captured } = buildMockEngine({ pages });
+    let clock = 1_000_000;
     let extractorCalls = 0;
     const extractor: ProposeTakesExtractor = async () => {
       extractorCalls++;
-      await new Promise((r) => setTimeout(r, 10));
+      clock += 10;
       return [{ claim_text: 'x', kind: 'take', holder: 'brain', weight: 0.5 }];
     };
     // 5ms deadline: page 1 processes (elapsed 0 at check), the 10ms extractor
-    // call pushes elapsed past the cap, page 2 is never scanned.
-    const result = await runPhaseProposeTakes(buildCtx(engine), { extractor, deadlineMs: 5 });
+    // call advances the injected clock past the cap, page 2 is never scanned.
+    const result = await runPhaseProposeTakes(buildCtx(engine), { extractor, deadlineMs: 5, now: () => clock });
 
     expect(result.status).toBe('warn');
     const details = result.details as Record<string, unknown>;
@@ -494,12 +574,15 @@ New prose appended here.`;
     expect(extractorCalls).toBe(1);
     expect((details.warnings as string[]).some(w => w.includes('phase deadline hit'))).toBe(true);
 
-    // Rollup records the deadline break as a halt, not a completed round
-    // (same posture as budget exhaustion). Params: $5 = halt, $8 = completed.
+    // #4482 three-way stop classification: a deadline cap is the extractor
+    // working as designed (partial progress banked) — recorded as an
+    // expected_limit, NOT a halt and NOT a completed round (same posture as
+    // budget exhaustion). Params: $5 = halt, $8 = completed, $9 = expected_limit.
     const rollup = captured.find((c) => c.sql.includes('extract_rollup_7d'));
     expect(rollup).toBeDefined();
-    expect(rollup!.params[4]).toBe(1); // halt_count delta
+    expect(rollup!.params[4]).toBe(0); // halt_count delta (error halts only)
     expect(rollup!.params[7]).toBe(0); // round_completed delta
+    expect(rollup!.params[8]).toBe(1); // expected_limit delta (deadline cap)
   });
 
   test('default deadline does not fire on a fast run', async () => {
@@ -508,7 +591,9 @@ New prose appended here.`;
     const extractor: ProposeTakesExtractor = async () => [];
     const result = await runPhaseProposeTakes(buildCtx(engine), { extractor });
     const details = result.details as Record<string, unknown>;
-    expect(details.deadline_hit).toBeUndefined();
+    // gbrain#4168: deadline_hit is now explicitly initialized false (was
+    // undefined-when-unhit); the behavior pinned here is unchanged.
+    expect(details.deadline_hit).toBe(false);
     expect(details.pages_scanned).toBe(1);
   });
 
@@ -567,7 +652,9 @@ New prose appended here.`;
 
       const result = await runPhaseProposeTakes(buildCtx(engine), {
         extractor,
-        meter: new BudgetMeter({ budgetUsd: 0.000001, phase: 'propose_takes' }),
+        // The OpenRouter alias is not in the canonical pricing table; the
+        // opt-in bypass keeps this test about model-id preservation (C-16).
+        meter: new BudgetMeter({ budgetUsd: 0.000001, phase: 'propose_takes', allowUnpriced: true }),
       });
 
       expect(result.status).toBe('ok');
@@ -594,6 +681,25 @@ New prose appended here.`;
         expect(result.status).toBe('skipped');
         expect((result.details as Record<string, unknown>).reason).toBe('no_provider');
         // Skips BEFORE touching the engine — no page scan, no cache probes.
+        expect(captured).toHaveLength(0);
+      } finally {
+        resetGateway();
+      }
+    });
+  });
+
+  test('default extractor skips cleanly when a non-Anthropic chat model has no key (#6705)', async () => {
+    await withEnv({ GBRAIN_HOME: emptyHome(), OPENAI_API_KEY: undefined }, async () => {
+      configureGateway({ chat_model: 'openai:gpt-5.6', env: {} });
+      try {
+        const { engine, captured } = buildMockEngine({
+          pages: [buildPage({ slug: 'wiki/c', body: 'claim-ish prose' })],
+        });
+        const result = await runPhaseProposeTakes(buildCtx(engine));
+
+        expect(result.status).toBe('skipped');
+        expect((result.details as Record<string, unknown>).reason).toBe('no_provider');
+        expect(result.summary).toContain('OPENAI_API_KEY');
         expect(captured).toHaveLength(0);
       } finally {
         resetGateway();
@@ -705,5 +811,411 @@ describe('runPhaseProposeTakes — empty extraction memoization', () => {
 
     expect((result.details as Record<string, unknown>).tombstones_written).toBe(0);
     expect(captured.filter(c => c.sql.includes('INSERT INTO take_proposals'))).toHaveLength(0);
+  });
+});
+
+describe('resolveProposeTakesDeadlineMs — derived phase budget (#4168)', () => {
+  const NOW = 1_000_000_000_000;
+
+  test('no job deadline (gbrain dream CLI) falls back to the DERIVED constant, strictly under the anchor', () => {
+    expect(resolveProposeTakesDeadlineMs(null, NOW)).toBe(PROPOSE_TAKES_FALLBACK_DEADLINE_MS);
+    expect(resolveProposeTakesDeadlineMs(undefined, NOW)).toBe(PROPOSE_TAKES_FALLBACK_DEADLINE_MS);
+  });
+
+  test('generous job deadline is capped at the fallback (min, not raw remaining)', () => {
+    const generous = NOW + 10 * 60 * 60 * 1000;
+    expect(resolveProposeTakesDeadlineMs(generous, NOW)).toBe(PROPOSE_TAKES_FALLBACK_DEADLINE_MS);
+  });
+
+  test('tight job deadline yields the FRACTION of remaining-minus-reserve (headroom for the downstream calibration phases)', () => {
+    const tight = NOW + 10 * 60 * 1000; // 10min left
+    const remaining = 10 * 60 * 1000 - CYCLE_DEADLINE_RESERVE_MS;
+    // Red-team fix: un-fractioned, a small budget was consumed whole and
+    // grade_takes/calibration_profile started inside the reserve.
+    expect(resolveProposeTakesDeadlineMs(tight, NOW)).toBe(Math.floor(remaining * 0.8));
+  });
+
+  test('boundary: the skip line sits where the FRACTIONED budget crosses MIN (adversarial F4 — never clamp a sub-MIN fraction back up)', () => {
+    // Non-null requires floor(remaining * 0.8) >= MIN, i.e. remaining >= MIN/0.8.
+    const minRemaining = Math.ceil(MIN_PROPOSE_TAKES_BUDGET_MS / 0.8);
+    const atBoundary = NOW + CYCLE_DEADLINE_RESERVE_MS + minRemaining;
+    expect(resolveProposeTakesDeadlineMs(atBoundary, NOW)).toBe(MIN_PROPOSE_TAKES_BUDGET_MS);
+    // remaining == MIN exactly → fractioned < MIN → honest skip (was: clamped
+    // UP to MIN, handing propose_takes the whole window and starving the
+    // downstream calibration phases into the reserve).
+    const atMin = NOW + CYCLE_DEADLINE_RESERVE_MS + MIN_PROPOSE_TAKES_BUDGET_MS;
+    expect(resolveProposeTakesDeadlineMs(atMin, NOW)).toBeNull();
+    expect(resolveProposeTakesDeadlineMs(atBoundary - 2, NOW)).toBeNull();
+    expect(resolveProposeTakesDeadlineMs(NOW - 1, NOW)).toBeNull();
+  });
+});
+
+describe('deadlineAtMs threading through the phase (#4168)', () => {
+  test('a sufficient deadlineAtMs does not skip (runtime governance is pinned by the resolver unit tests above)', async () => {
+    const pages = [
+      buildPage({ slug: 'wiki/gov-a', body: 'page a' }),
+      buildPage({ slug: 'wiki/gov-b', body: 'page b' }),
+    ];
+    const { engine } = buildMockEngine({ pages });
+    const extractor: ProposeTakesExtractor = async () => {
+      await new Promise((r) => setTimeout(r, 30));
+      return [];
+    };
+    // remaining = reserve + MIN + 10ms → resolved budget ≈ MIN... too large to
+    // fire on a 30ms extractor. Instead use explicit-precedence coverage below
+    // and pin GOVERNANCE structurally: resolved = min(remaining-reserve, fallback).
+    // Here: a deadlineAtMs whose remaining-minus-reserve lands at 5ms cannot be
+    // constructed above MIN, so governance-at-runtime is proven via the resolver
+    // unit tests + the skip case below (the two reachable production shapes).
+    const result = await runPhaseProposeTakes(buildCtx(engine), {
+      extractor,
+      // Above the F4 boundary: non-null needs floor(remaining*0.8) >= MIN.
+      deadlineAtMs: Date.now() + CYCLE_DEADLINE_RESERVE_MS + Math.ceil(MIN_PROPOSE_TAKES_BUDGET_MS / 0.8) + 10_000,
+    });
+    expect(result.status).not.toBe('skipped'); // enough budget → runs
+  });
+
+  test('an exhausted job budget returns status skipped with insufficient_cycle_budget and writes NO rollup row', async () => {
+    const pages = [buildPage({ slug: 'wiki/never-scanned', body: 'x' })];
+    const { engine, captured } = buildMockEngine({ pages });
+    let extractorCalls = 0;
+    const extractor: ProposeTakesExtractor = async () => { extractorCalls++; return []; };
+    const result = await runPhaseProposeTakes(buildCtx(engine), {
+      extractor,
+      deadlineAtMs: Date.now() + 1000, // ~1s left — far under MIN
+    });
+    expect(result.status).toBe('skipped');
+    const details = result.details as Record<string, unknown>;
+    expect(details.reason).toBe('insufficient_cycle_budget');
+    expect(details.pages_scanned).toBe(0);
+    expect(extractorCalls).toBe(0);
+    expect(result.summary).toContain('raise the autopilot interval'); // operator hint is load-bearing
+    // BEFORE any rollup write — an insufficient-budget run records neither a
+    // halt nor a completed round (no_provider-skip parity).
+    expect(captured.filter((c) => c.sql.includes('extract_rollup_7d'))).toHaveLength(0);
+    expect(captured.filter((c) => c.sql.includes('INSERT INTO take_proposals'))).toHaveLength(0);
+  });
+
+  test('explicit opts.deadlineMs still wins over deadlineAtMs (test-override precedence)', async () => {
+    const pages = [
+      buildPage({ slug: 'wiki/prec-a', body: 'page a' }),
+      buildPage({ slug: 'wiki/prec-b', body: 'page b' }),
+    ];
+    const { engine } = buildMockEngine({ pages });
+    // Even if pre-loop async work stalls in wall time (the CI scheduling jitter
+    // that used to flake this 5ms test), the injected clock makes deadline
+    // accounting 100% deterministic.
+    (engine as { getConfig?: (k: string) => Promise<string | null> }).getConfig = async () => {
+      await new Promise((r) => setTimeout(r, 15));
+      return null;
+    };
+    let clock = 1_000_000;
+    const extractor: ProposeTakesExtractor = async () => {
+      clock += 10;
+      return [];
+    };
+    const result = await runPhaseProposeTakes(buildCtx(engine), {
+      extractor,
+      deadlineMs: 5, // explicit override
+      deadlineAtMs: clock + 60 * 60 * 1000, // generous job budget must NOT mask it
+      now: () => clock,
+    });
+    const details = result.details as Record<string, unknown>;
+    expect(details.deadline_hit).toBe(true);
+    expect(details.pages_scanned).toBe(1);
+  });
+});
+
+// ─── Global-error halt (#3044) ──────────────────────────────────────
+// A billing/auth/rate-limit failure is a whole-run condition: every
+// remaining page would fail identically. Pre-fix, each page swallowed
+// its failure into warnings[] and the phase completed with status 'ok'
+// and a green summary — an exhausted spend limit left zero trace.
+
+describe('runPhaseProposeTakes — global-error halt (#3044)', () => {
+  test('claude-cli spend-limit blob halts as billing on the FIRST hit, status fail (zero successes)', async () => {
+    const pages = [
+      buildPage({ slug: 'wiki/a', body: 'page a prose' }),
+      buildPage({ slug: 'wiki/b', body: 'page b prose' }),
+    ];
+    const { engine, captured } = buildMockEngine({ pages });
+    let extractorCalls = 0;
+    const extractor: ProposeTakesExtractor = async () => {
+      extractorCalls++;
+      throw new Error(
+        'claude-cli exited 1: {"type":"result","subtype":"error_during_execution","api_error_status":429,"result":"you have reached your monthly spend limit"}',
+      );
+    };
+    const result = await runPhaseProposeTakes(buildCtx(engine), { extractor });
+
+    // Billing is deterministic — the loop broke on the FIRST failure.
+    expect(extractorCalls).toBe(1);
+    const details = result.details as Record<string, unknown>;
+    expect(details.pages_scanned).toBe(1);
+    expect(details.aborted_global_error).toBe('billing');
+    expect(details.llm_calls_succeeded).toBe(0);
+    expect(details.llm_calls_failed).toBe(1);
+    expect(details.halted).toBe(true);
+
+    // Zero successful extractor calls → the whole LLM lane is down → 'fail'.
+    expect(result.status).toBe('fail');
+    expect(result.summary).toContain('aborted on billing error after 1 page(s)');
+    // Single combined warning line — no double counting of the same failure.
+    expect(result.summary).toContain('(1 warning(s))');
+    expect((details.warnings as string[])).toHaveLength(1);
+    expect((details.warnings as string[])[0]).toContain('whole-run condition');
+    expect((details.warnings as string[])[0]).toContain('extractor failed on wiki/a');
+
+    // Rollup records a halt, not a completed round (same posture as budget
+    // exhaustion / deadline). Params: $5 = halt delta, $8 = completed delta.
+    const rollup = captured.find(c => c.sql.includes('extract_rollup_7d'));
+    expect(rollup).toBeDefined();
+    expect(rollup!.params[4]).toBe(1); // halt_count delta
+    expect(rollup!.params[7]).toBe(0); // round_completed delta
+  });
+
+  test('bare 429s halt only after 3 CONSECUTIVE hits (transient bursts tolerated)', async () => {
+    const pages = [
+      buildPage({ slug: 'wiki/a', body: 'page a prose' }),
+      buildPage({ slug: 'wiki/b', body: 'page b prose' }),
+      buildPage({ slug: 'wiki/c', body: 'page c prose' }),
+      buildPage({ slug: 'wiki/d', body: 'page d prose' }),
+    ];
+    const { engine, captured } = buildMockEngine({ pages });
+    let extractorCalls = 0;
+    const extractor: ProposeTakesExtractor = async () => {
+      extractorCalls++;
+      throw Object.assign(new Error('rate limited'), { status: 429 });
+    };
+    const result = await runPhaseProposeTakes(buildCtx(engine), { extractor });
+
+    // Pages 1-2 warn and continue; the 3rd consecutive hit halts; page 4
+    // never calls the LLM.
+    expect(extractorCalls).toBe(3);
+    const details = result.details as Record<string, unknown>;
+    expect(details.pages_scanned).toBe(3);
+    expect(details.aborted_global_error).toBe('rate_limit');
+    expect(details.llm_calls_succeeded).toBe(0);
+    expect(result.status).toBe('fail');
+    expect(result.summary).toContain('aborted on rate_limit error after 3 page(s)');
+    // 2 per-page warnings + 1 combined abort line.
+    expect(result.summary).toContain('(3 warning(s))');
+    expect((details.warnings as string[])[2]).toContain('3 consecutive rate_limit errors');
+
+    const rollup = captured.find(c => c.sql.includes('extract_rollup_7d'));
+    expect(rollup!.params[4]).toBe(1); // halt_count delta
+    expect(rollup!.params[7]).toBe(0); // round_completed delta
+  });
+
+  test('a success between 429s resets the streak (no halt)', async () => {
+    const pages = [
+      buildPage({ slug: 'wiki/a', body: 'page a prose' }),
+      buildPage({ slug: 'wiki/b', body: 'page b prose' }),
+      buildPage({ slug: 'wiki/c', body: 'page c prose' }),
+      buildPage({ slug: 'wiki/d', body: 'page d prose' }),
+    ];
+    const { engine } = buildMockEngine({ pages });
+    let extractorCalls = 0;
+    const extractor: ProposeTakesExtractor = async () => {
+      extractorCalls++;
+      // 429, 429, success, 429 — never 3 in a row.
+      if (extractorCalls === 3) return [];
+      throw Object.assign(new Error('rate limited'), { status: 429 });
+    };
+    const result = await runPhaseProposeTakes(buildCtx(engine), { extractor });
+
+    expect(extractorCalls).toBe(4);
+    const details = result.details as Record<string, unknown>;
+    expect(details.pages_scanned).toBe(4);
+    expect(details.aborted_global_error).toBeUndefined();
+    expect(details.llm_calls_succeeded).toBe(1);
+    expect(result.status).toBe('warn'); // 3 per-page warnings, but no halt
+    expect(result.summary).not.toContain('aborted on');
+  });
+
+  test('a global halt AFTER a successful call reports warn, not fail (partial run)', async () => {
+    const pages = [
+      buildPage({ slug: 'wiki/a', body: 'page a prose' }),
+      buildPage({ slug: 'wiki/b', body: 'page b prose' }),
+      buildPage({ slug: 'wiki/c', body: 'page c prose' }),
+    ];
+    const { engine } = buildMockEngine({ pages });
+    let extractorCalls = 0;
+    const extractor: ProposeTakesExtractor = async () => {
+      extractorCalls++;
+      if (extractorCalls === 1) {
+        return [{ claim_text: 'first page worked', kind: 'take', holder: 'brain', weight: 0.5 }];
+      }
+      throw Object.assign(new Error('invalid x-api-key'), { status: 401 });
+    };
+    const result = await runPhaseProposeTakes(buildCtx(engine), { extractor });
+
+    expect(extractorCalls).toBe(2); // auth halts on the first hit
+    const details = result.details as Record<string, unknown>;
+    expect(details.aborted_global_error).toBe('auth');
+    expect(details.llm_calls_succeeded).toBe(1);
+    expect(details.proposals_inserted).toBe(1); // banked work stays
+    expect(result.status).toBe('warn'); // partial run, not a total failure
+    expect(result.summary).toContain('aborted on auth error after 2 page(s)');
+  });
+
+  test('non-global extractor error does NOT halt (remaining pages still processed)', async () => {
+    const pages = [
+      buildPage({ slug: 'wiki/a', body: 'page a prose' }),
+      buildPage({ slug: 'wiki/b', body: 'page b prose' }),
+    ];
+    const { engine } = buildMockEngine({ pages });
+    let extractorCalls = 0;
+    const extractor: ProposeTakesExtractor = async () => {
+      extractorCalls++;
+      if (extractorCalls === 1) throw new Error('fetch failed: ECONNRESET');
+      return [];
+    };
+    const result = await runPhaseProposeTakes(buildCtx(engine), { extractor });
+
+    expect(extractorCalls).toBe(2);
+    const details = result.details as Record<string, unknown>;
+    expect(details.pages_scanned).toBe(2);
+    expect(details.aborted_global_error).toBeUndefined();
+    expect(result.status).toBe('warn'); // still surfaced as a warning
+    expect(result.summary).not.toContain('aborted on');
+  });
+});
+
+// ─── #4312: pricing.overrides reach the base-phase budget gate ─────
+
+describe('pricing.overrides reach the base-phase meter (#4312)', () => {
+  test('a $0 operator override lets a capped phase run instead of exhausting at list price', async () => {
+    configureGateway({ chat_model: 'anthropic:claude-sonnet-4-6', env: { ANTHROPIC_API_KEY: 'test-key' } });
+    try {
+      const run = async (overrides: string | null) => {
+        const pages = [buildPage({ slug: 'wiki/override', body: 'an operator rate should price the gate' })];
+        const { engine, captured } = buildMockEngine({ pages });
+        (engine as unknown as { getConfig: (k: string) => Promise<string | null> }).getConfig =
+          async (k: string) => (k === 'pricing.overrides' ? overrides : null);
+        const extractor: ProposeTakesExtractor = async () => [
+          { claim_text: 'an operator rate should price the gate', kind: 'take', holder: 'brain', weight: 0.5 },
+        ];
+        const result = await runPhaseProposeTakes(buildCtx(engine), { extractor, budgetUsd: 0.000001 });
+        return { result, inserted: captured.some(c => c.sql.includes('INSERT INTO take_proposals')) };
+      };
+      // Control: at list price the cap is binding.
+      const listed = await run(null);
+      expect(listed.result.details.budget_exhausted).toBe(true);
+      expect(listed.inserted).toBe(false);
+      // With the operator's $0 rate the same cap admits the call.
+      const priced = await run('{"anthropic:claude-sonnet-4-6": 0}');
+      expect(priced.result.details.budget_exhausted).toBe(false);
+      expect(priced.inserted).toBe(true);
+    } finally {
+      resetGateway();
+    }
+  });
+});
+
+// ─── #4102: cycle.propose_takes.enabled off switch ─────────────────
+
+describe('cycle.propose_takes.enabled gate (#4102)', () => {
+  function stubConfig(engine: BrainEngine, value: string | null): void {
+    (engine as unknown as { getConfig: (k: string) => Promise<string | null> }).getConfig =
+      async (k: string) => (k === 'cycle.propose_takes.enabled' ? value : null);
+  }
+
+  function countingExtractor(): { extractor: ProposeTakesExtractor; calls: () => number } {
+    let n = 0;
+    return {
+      extractor: async () => { n += 1; return []; },
+      calls: () => n,
+    };
+  }
+
+  test('explicit false skips before any extractor call or DB write', async () => {
+    const pages = [buildPage({ slug: 'wiki/gated', body: 'Some gated prose.' })];
+    const { engine, captured } = buildMockEngine({ pages });
+    stubConfig(engine, 'false');
+    const { extractor, calls } = countingExtractor();
+    const result = await runPhaseProposeTakes(buildCtx(engine), { extractor });
+    expect(result.status).toBe('skipped');
+    const details = result.details as Record<string, unknown>;
+    expect(details.reason).toBe('disabled');
+    expect(String(details.enable_hint)).toContain('cycle.propose_takes.enabled');
+    expect(calls()).toBe(0);
+    expect(captured.filter(c => c.sql.includes('take_proposals'))).toHaveLength(0);
+  });
+
+  test("'0' and 'off' also skip (isConfigTruthy semantics)", async () => {
+    for (const value of ['0', 'off', 'no']) {
+      const pages = [buildPage({ slug: 'wiki/gated2', body: 'prose' })];
+      const { engine } = buildMockEngine({ pages });
+      stubConfig(engine, value);
+      const { extractor, calls } = countingExtractor();
+      const result = await runPhaseProposeTakes(buildCtx(engine), { extractor });
+      expect(result.status).toBe('skipped');
+      expect(calls()).toBe(0);
+    }
+  });
+
+  test('unset (null) = default ON: the phase runs', async () => {
+    const pages = [buildPage({ slug: 'wiki/ungated', body: 'Some prose worth scanning.' })];
+    const { engine } = buildMockEngine({ pages });
+    stubConfig(engine, null);
+    const { extractor, calls } = countingExtractor();
+    const result = await runPhaseProposeTakes(buildCtx(engine), { extractor });
+    expect(result.status).not.toBe('skipped');
+    expect(calls()).toBe(1);
+  });
+
+  test("explicit 'true' runs", async () => {
+    const pages = [buildPage({ slug: 'wiki/on', body: 'More prose.' })];
+    const { engine } = buildMockEngine({ pages });
+    stubConfig(engine, 'true');
+    const { extractor, calls } = countingExtractor();
+    await runPhaseProposeTakes(buildCtx(engine), { extractor });
+    expect(calls()).toBe(1);
+  });
+
+  test('once:true bypasses an explicit false for this run only', async () => {
+    const pages = [buildPage({ slug: 'wiki/once', body: 'Once-run prose.' })];
+    const { engine } = buildMockEngine({ pages });
+    stubConfig(engine, 'false');
+    const { extractor, calls } = countingExtractor();
+    const result = await runPhaseProposeTakes(buildCtx(engine), { extractor, once: true });
+    expect(result.status).not.toBe('skipped');
+    expect(calls()).toBe(1);
+  });
+});
+
+// ─── #4823: `gbrain dream --dry-run` promises "no writes" ────────────
+// BaseCyclePhase.run() must skip every subclass (propose_takes / grade_takes /
+// calibration_profile) under dry-run — they bill LLM calls and INSERT rows and
+// have no dry-run path of their own — the same shape extract uses.
+
+describe('runPhaseProposeTakes — dry-run (#4823)', () => {
+  function armedEngine(): { engine: BrainEngine; calls: () => number } {
+    let calls = 0;
+    const engine = {
+      kind: 'pglite',
+      async executeRaw() { calls++; throw new Error('executeRaw must not run under dry-run'); },
+      async listPages() { calls++; throw new Error('listPages must not run under dry-run'); },
+    } as unknown as BrainEngine;
+    return { engine, calls: () => calls };
+  }
+  const meter = () => new BudgetMeter({ budgetUsd: 1, phase: 'propose_takes' });
+
+  test('opts.dryRun: skipped with no_dry_run_support; engine never touched', async () => {
+    const { engine, calls } = armedEngine();
+    const r = await runPhaseProposeTakes(buildCtx(engine), { dryRun: true, meter: meter() });
+    expect(r.status).toBe('skipped');
+    expect(r.details.reason).toBe('no_dry_run_support');
+    expect(r.details.dryRun).toBe(true);
+    expect(calls()).toBe(0);
+  });
+
+  test('ctx.dryRun alone (caller forgot to thread opts): still skipped; engine never touched', async () => {
+    const { engine, calls } = armedEngine();
+    const r = await runPhaseProposeTakes({ ...buildCtx(engine), dryRun: true }, { meter: meter() });
+    expect(r.status).toBe('skipped');
+    expect(r.details.reason).toBe('no_dry_run_support');
+    expect(calls()).toBe(0);
   });
 });

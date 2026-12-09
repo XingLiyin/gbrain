@@ -6,21 +6,38 @@
  * '../operations.ts' here (cycle).
  */
 
-import type { Operation } from './contract.ts';
-import { OperationError } from './contract.ts';
+import type { Operation, OperationContext } from './contract.ts';
+import { authTransport, opError } from './contract.ts';
+import { hostFix, hostOnlyError, paramUse } from './op-fix.ts';
+import { isValidSourceId } from '../source-id.ts';
+import { assertSourceInCallerScope, assertSourceInCallerWriteScope, readPolicyOpts, sourceScopeOpts } from './context.ts';
+import { resolveAuthCapabilities, resolveGrantDiagnosis } from '../harness/capabilities.ts';
 
 // --- v0.28: whoami + sources management ---
 
+/** A source id from params, validated for argv; an unsafe id is left out rather than interpolated. */
+function sourceIdArg(id: unknown): string[] {
+  return isValidSourceId(id) ? [id] : [];
+}
+
+/** B6: managed source lifecycle runs only on the verified owner CLI; the refusal names the exact host command. */
+function managedLifecycleRefusal(ctx: OperationContext, args: string[]) {
+  return hostOnlyError(ctx, 'writer_coordinator_required',
+    'Managed source lifecycle requires the verified owner CLI. An ordinary MCP grant does not confer owner administration authority.',
+    ['gbrain', ...args],
+    'With managed persistence on, adding or removing a source changes the brain\'s writer topology, which only its owner CLI may do.');
+}
+
+/** GBRA-498: what this server supports, so a harness checks once per connection (room: room-aware results, access/room.ts). */
+/** known_names_v1: the brain has known_names, so an unknown_tool for it means this connection's surface leaves it out (whoami is always on the surface). */
+const WHOAMI_FEATURES = { room: true, known_names_v1: true } as const;
+
 const whoami: Operation = {
   name: 'whoami',
-  description:
-    'Introspect the calling identity. Returns one of three transport shapes: ' +
-    '{transport: "oauth", client_id, client_name, scopes, expires_at, source_id, federated_read}, ' +
-    '{transport: "legacy", token_name, scopes, expires_at: null}, or ' +
-    '{transport: "local", scopes: []}, or {transport: "stdio", scopes: []} ' +
-    'for the auth-less stdio MCP pipe. Throws unknown_transport when the ' +
-    'context is ambiguous (remote=true without auth and no transport marker) ' +
-    '— fail-closed posture mirroring the v0.26.9 trust-boundary contract.',
+  mutating: false,
+  idempotent: true,
+  outputRedaction: 'no_stored_text',
+  description: 'Your identity: transport, scopes and, over OAuth, client, source_id and federated_read.',
   params: {},
   scope: 'read',
   handler: async (ctx) => {
@@ -29,45 +46,87 @@ const whoami: Operation = {
     // where code conditionally trusted on `scopes.includes('admin')` instead
     // of `ctx.remote === false`. Empty scopes array forces clients to
     // special-case `transport: 'local'` explicitly.
+    // F2: config-plane readiness (sync, in-memory config) rides every shape.
+    const { configReadiness, readinessHttpView } = await import('../readiness.ts');
+    const readiness = (transport: 'cli' | 'stdio' | 'http') => {
+      const entries = configReadiness(ctx.config, { transport }).entries;
+      return transport === 'http' ? readinessHttpView(entries) : entries;
+    };
+    const { accessView, appliedAccessSummary, credentialAccessView, stdioAccessView } = await import('../access/caller.ts');
+    // GBRA-108 ruling d: whether anyone besides the owner holds a member or a member-bound credential here (null when this engine cannot read it).
+    const shared = await (await import('../access/serves.ts')).brainShared(ctx.engine).catch(() => null); // silent-read-ok: null says the engine could not answer, never "not shared"
+    // GBRA-231: the view this call is answered under (the shared-agent audience when the harness asserted one), so a
+    // model can check it when its harness does not forward _meta.access.
+    // GST-2490: and, while the owner opt-in is on, that the owner reads the pages kept to this caller; GBRA-108: and,
+    // while access.members_read_lineage is on, that members read the derived pages of pages listed to them.
+    const withApplied = async <T extends object>(view: T) => ({ ...view, applied: await appliedAccessSummary(ctx.engine, ctx.auth, [ctx.sourceId, ...(ctx.localFederatedSourceIds ?? [])]),
+      ...await (await import('../access/owner.ts')).ownerReadsRestrictedNotice(ctx.engine),
+      ...await (await import('../access/lineage.ts')).membersReadLineageNotice(ctx.engine),
+      // GST-363: and, remotely, what the requester-scope gate does with this connection's reads.
+      requester_scope: await (await import('../access/requester-scope.ts')).requesterScopeView(ctx.engine, (await import('../search/private-visibility.ts')).currentCallerAccess(), ctx.auth, ctx.transport) });
     if (ctx.remote === false) {
-      return { transport: 'local', scopes: [] };
+      // GBRA-218: a local --as <member> preview reports the member it reads as; the plain local CLI reads every page.
+      const access = ctx.applyRemoteReadPolicy && ctx.accessIdentity?.length ? accessView(ctx.accessIdentity, 'as')
+        : accessView([], 'none', null, 'The local CLI reads every page; pass --as <member> to preview what a member can read.');
+      return { transport: 'local', scopes: [], features: WHOAMI_FEATURES, shared, access, readiness: readiness('cli') };
     }
     // #1061: stdio MCP is remote/untrusted by design but has no per-token
     // auth (local pipe) — a known transport, not a bug. Report it instead of
-    // throwing. Empty scopes: nothing here may be used to gate anything.
+    // throwing. Scopes are the verified stdio registration's grant (the same
+    // scopes gbrain://capabilities reports and dispatch enforces); [] without one.
     if (!ctx.auth && ctx.transport === 'stdio') {
-      return { transport: 'stdio', scopes: [] };
+      const { readLocalWriter, verifyLocalWriter } = await import('../persistence/identity.ts');
+      let scopes: readonly string[] = [];
+      try {
+        const verified = await verifyLocalWriter(ctx.engine, await readLocalWriter(ctx.engine, 'stdio'));
+        if (verified.remote) scopes = verified.grant.scopes;
+      } catch { /* no registration: no scopes */ }
+      const session = ctx.stdioSurface;
+      return { transport: 'stdio', scopes, features: WHOAMI_FEATURES, shared, ...(session ? { surface: session.surface, surface_source: session.source } : {}), access: await withApplied(await stdioAccessView(ctx.engine, ctx.stdioMember)), readiness: readiness('stdio') };
     }
     if (!ctx.auth) {
-      throw new OperationError(
+      throw opError(
         'unknown_transport',
         'whoami called over a remote transport that did not thread ctx.auth. ' +
           'This is a transport bug — every remote call site must populate ctx.auth ' +
           'or set ctx.remote === false.',
+        'This is a gbrain server bug, not a caller mistake: tell the user, and have `gbrain doctor --json` run on the brain host.',
       );
     }
-    // OAuth tokens have client_id starting with 'gbrain_cl_'; legacy
-    // access_tokens reuse `name` as both clientId and clientName (verifyAccessToken
-    // at oauth-provider.ts:417-430). Detect by inspecting the prefix.
-    const isOauth = ctx.auth.clientId.startsWith('gbrain_cl_');
-    if (isOauth) {
+    // Legacy access_tokens reuse `name` as both clientId and clientName, so the
+    // transport comes from the verifier-set principal (prefix only as fallback).
+    // GST-2898: where this connection writes and the sources it reads unqualified, resolved (the read-shared switch
+    // included), so an agent can tell the user without learning it from refusals.
+    const { NO_SOURCES } = await import('../source-id.ts');
+    const writeSource = ctx.auth.sourceId && ctx.auth.sourceId !== NO_SOURCES ? ctx.auth.sourceId : null;
+    const sourcesView = {
+      write_source: writeSource,
+      read_sources: ctx.auth.allowedSources ?? (ctx.localFederatedSourceIds?.length ? [...ctx.localFederatedSourceIds] : writeSource ? [writeSource] : []),
+      read_shared: ctx.auth.readShared === true,
+    };
+    if (authTransport(ctx.auth) === 'oauth') {
       return {
         transport: 'oauth',
+        features: WHOAMI_FEATURES,
+        shared,
         client_id: ctx.auth.clientId,
         client_name: ctx.auth.clientName ?? ctx.auth.clientId,
-        scopes: ctx.auth.scopes,
-        expires_at: ctx.auth.expiresAt ?? null,
-        // Read-only self-introspection of the token's source grants —
-        // widens nothing; absent grants serialize fail-closed (null / []).
-        source_id: ctx.auth.sourceId ?? null,
-        federated_read: ctx.auth.allowedSources ?? [],
+        ...sourcesView,
+        ...await resolveAuthCapabilities(ctx.auth, ctx.engine, ctx.config, { surfaceCeiling: ctx.surfaceCeiling }),
+        access: await withApplied(await credentialAccessView(ctx.engine, ctx.auth)),
       };
     }
     return {
       transport: 'legacy',
+      features: WHOAMI_FEATURES,
+      shared,
       token_name: ctx.auth.clientName ?? ctx.auth.clientId,
       scopes: ctx.auth.scopes,
       expires_at: null,
+      ...sourcesView,
+      access: await withApplied(await credentialAccessView(ctx.engine, ctx.auth)),
+      grant_diagnosis: await resolveGrantDiagnosis(ctx.auth, ctx.engine, ctx.config, { surfaceCeiling: ctx.surfaceCeiling }),
+      readiness: readiness('http'),
     };
   },
   cliHints: { name: 'whoami' },
@@ -75,9 +134,11 @@ const whoami: Operation = {
 
 const sources_add: Operation = {
   name: 'sources_add',
+  idempotent: false,
+  outputRedaction: 'no_stored_text',
   description:
-    'Register a new source. Supports either --path (existing v0.17 behavior) ' +
-    'or --url (v0.28 federated remote-clone path: parses the URL through the ' +
+    'Register a new source. Supports either path (a local directory) ' +
+    'or url (a remote clone: parses the URL through the ' +
     'SSRF gate, clones into $GBRAIN_HOME/clones/<id>/ via temp-dir + rename ' +
     'atomicity, and stores remote_url in sources.config). Pre-flight collision ' +
     'check on id; rollback on either-side failure.',
@@ -107,7 +168,9 @@ const sources_add: Operation = {
   mutating: true,
   scope: 'sources_admin',
   handler: async (ctx, p) => {
-    const { addSource } = await import('../sources-ops.ts');
+    const { addSource, SourceOpError } = await import('../sources-ops.ts');
+    if(ctx.remote!==false&&await (await import('../persistence/ownership.ts')).managedPersistenceEnabled(ctx.engine))
+      throw managedLifecycleRefusal(ctx, ['sources', 'add', ...sourceIdArg(p.id), ...(typeof p.url === 'string' && /^https:\/\/\S+$/.test(p.url) ? ['--url', p.url] : [])]);
 
     // v0.28.1 codex finding (CRITICAL + HIGH): a `sources_admin` token over
     // HTTP MCP must not be able to plant content at arbitrary host paths.
@@ -129,11 +192,13 @@ const sources_add: Operation = {
     const remotePath = isLocal ? (p.path as string | undefined) ?? null : null;
     const remoteCloneDir = isLocal ? (p.clone_dir as string | undefined) : undefined;
     if (!isLocal && p.path !== undefined) {
-      throw new OperationError(
+      throw opError(
         'invalid_params',
         'sources_add: path is not honored over MCP (security confinement). ' +
-          'Register with --url instead, or run `gbrain sources add --path ...` on the host CLI.',
-        'Use --url to register a remote source, or run the command locally with --path.',
+          'Register with `url` instead, or run `gbrain sources add <id> --path <dir>` on the host CLI.',
+        `Pass ${paramUse(ctx, 'url', 'https://github.com/owner/repo')} to register a remote Git source, or have the host run the command in fix to register this local directory.`,
+        { fix: hostFix(ctx, ['gbrain', 'sources', 'add', ...sourceIdArg(p.id), '--path', String(p.path)],
+          'Local directories can only be registered by the trusted CLI on the brain host (MCP callers cannot plant host paths).') },
       );
     }
 
@@ -142,30 +207,59 @@ const sources_add: Operation = {
       name: p.name as string | undefined,
       localPath: remotePath,
       remoteUrl: p.url as string | undefined,
+      addedByRemoteCaller: !isLocal,
       federated:
         p.federated === undefined ? null : (p.federated as boolean),
       cloneDir: remoteCloneDir,
+    }).catch((err: unknown) => {
+      // git's own error names the far end and how it answered; a remote caller gets a fixed message, the host log keeps it.
+      if (isLocal || !(err instanceof SourceOpError) || err.code !== 'clone_failed') throw err;
+      console.error(`[gbrain] sources_add ${String(p.id)}: ${err.message}`);
+      throw new SourceOpError('clone_failed', 'git clone failed for this URL. The brain host\'s log has the reason.', err);
     });
-    return row;
+    const { redactSourceConfig } = await import('../source-config-redact.ts');
+    const { parseSourceConfig } = await import('../sources-load.ts');
+    return { ...row, config: redactSourceConfig(parseSourceConfig(row.config)) };
   },
   cliHints: { name: 'sources_add', hidden: true },
 };
 
 const sources_list: Operation = {
   name: 'sources_list',
+  mutating: false,
+  idempotent: true,
+  outputRedaction: 'no_stored_text',
   description:
-    'List registered sources with page counts and remote_url. v0.28 surfaces ' +
-    'the new remote_url field so a remote MCP caller can confirm a source is ' +
-    'managed by clone+pull rather than user-supplied path.',
+    'List registered sources with page counts and remote_url. remote_url lets ' +
+    'a remote MCP caller confirm a source is ' +
+    'managed by clone+pull rather than user-supplied path. Results are ' +
+    "confined to the caller's resolved source scope (federated read grant > " +
+    'bound source) and carry no marker when rows were withheld, so a ' +
+    'listing may be incomplete. Only the trusted local CLI (`gbrain sources ' +
+    'list`) sees the full registry.',
   params: {
     include_archived: { type: 'boolean', description: 'Include soft-deleted sources.' },
   },
   scope: 'read',
   handler: async (ctx, p) => {
     const { listSources } = await import('../sources-ops.ts');
+    // #4433: row-filter the listing to the caller's source scope — a client
+    // whose scope excludes a source must not learn that source's id, name,
+    // or page_count. Wave-L posture (maintainer decision, supersedes the
+    // wave-g "scalar callers keep the full listing" carve-out): EVERY
+    // untrusted caller (anything not strictly remote === false) is confined
+    // through the canonical sourceScopeOpts ladder, matching the rest of
+    // the read-op surface — federated grant > scalar bound source >
+    // fail-closed '__all__' (the sentinel passes through as a literal that
+    // matches no real source id, so it yields an empty listing rather than
+    // the whole registry). Trusted local CLI keeps the full operator view.
+    const scope = ctx.remote === false ? {} : sourceScopeOpts(ctx);
+    const allowedSourceIds =
+      scope.sourceIds ?? (scope.sourceId !== undefined ? [scope.sourceId] : undefined);
     return {
       sources: await listSources(ctx.engine, {
         includeArchived: (p.include_archived as boolean) === true,
+        ...(allowedSourceIds !== undefined ? { allowedSourceIds } : {}),
       }),
     };
   },
@@ -174,11 +268,18 @@ const sources_list: Operation = {
 
 const sources_remove: Operation = {
   name: 'sources_remove',
+  idempotent: false,
+  outputRedaction: 'no_stored_text',
   description:
     'Hard-remove a source (cascades pages/chunks/embeddings). Refuses to ' +
     'delete the auto-managed clone dir unless its resolved path is confined ' +
     'under $GBRAIN_HOME/clones/ (realpath+lstat — symlink-safe). For most ' +
-    'workflows prefer sources_archive for the soft-delete path.',
+    'workflows prefer the soft-delete path (`gbrain sources archive`). ' +
+    "Confined to the caller's WRITE authority, not its read scope: an untrusted " +
+    'caller may remove only its own write source (a federated read grant naming ' +
+    'a source does not make it removable); any other id answers not_found, ' +
+    'indistinguishable from a nonexistent source. Only the trusted local CLI ' +
+    '(`gbrain sources remove`) can remove any source.',
   params: {
     id: { type: 'string', required: true, description: "Source id to remove, as listed by sources_list (e.g. 'wiki'). A source id, not a page slug." },
     confirm_destructive: {
@@ -195,7 +296,16 @@ const sources_remove: Operation = {
   mutating: true,
   scope: 'sources_admin',
   handler: async (ctx, p) => {
+    // Source isolation on the DESTRUCTIVE path keys on WRITE authority (O4-1;
+    // supersedes the #4433 wave-L read-ladder check that let a federated read
+    // grant hard-delete a sibling source): a `sources_admin` token may remove
+    // only its own write source; out-of-authority ids answer not_found
+    // (anti-enumeration), an unbound client keeps full authority, trusted
+    // local CLI passes. sources_status keeps the READ helper.
+    assertSourceInCallerWriteScope(ctx, p.id as string);
     const { removeSource } = await import('../sources-ops.ts');
+    if(ctx.remote!==false&&await (await import('../persistence/ownership.ts')).managedPersistenceEnabled(ctx.engine))
+      throw managedLifecycleRefusal(ctx, ['sources', 'remove', ...sourceIdArg(p.id), '--dry-run']);
     return removeSource(ctx.engine, {
       id: p.id as string,
       confirmDestructive: (p.confirm_destructive as boolean) === true,
@@ -208,22 +318,88 @@ const sources_remove: Operation = {
 
 const sources_status: Operation = {
   name: 'sources_status',
+  mutating: false,
+  idempotent: true,
+  outputRedaction: 'no_stored_text',
   description:
     'Per-source diagnostic. Returns clone_state ("healthy" | "missing" | ' +
     '"not-a-dir" | "no-git" | "url-drift" | "corrupted" | "not-applicable") ' +
     'so a remote MCP caller can diagnose whether the on-disk clone is ' +
-    'syncable without SSH access to the brain host.',
+    "syncable without SSH access to the brain host. Confined to the caller's " +
+    'resolved source scope; an out-of-scope id answers not_found, ' +
+    'indistinguishable from a nonexistent source.',
   params: {
     id: { type: 'string', required: true, description: "Source id to diagnose, as listed by sources_list (e.g. 'wiki'). A source id, not a page slug." },
   },
   scope: 'read',
   handler: async (ctx, p) => {
+    // Source isolation (#4433 wave-L posture, the maintainer decision that
+    // superseded the wave-g "scalar callers keep the full listing"
+    // carve-out), via the helper shared with sources_remove: out-of-scope ids
+    // answer not_found (matching get_agent_job's shape), trusted local passes.
+    assertSourceInCallerScope(ctx, p.id as string);
     const { getSourceStatus } = await import('../sources-ops.ts');
-    return getSourceStatus(ctx.engine, p.id as string);
+    const status = await getSourceStatus(ctx.engine, p.id as string);
+    const { readCompanyBrainSourceStatus } = await import('../company-brain/status.ts');
+    const ingestion = await readCompanyBrainSourceStatus(ctx.engine, p.id as string);
+    const { readAppliedWatermark } = await import('../persistence/applied-watermark.ts');
+    const watermark = await readAppliedWatermark(ctx.engine, p.id as string, { remote: ctx.remote !== false }).catch(() => null);
+    return { ...status, ...(ingestion ? { ingestion } : {}), ...(watermark ? { watermark } : {}) };
   },
   cliHints: { name: 'sources_status', hidden: true },
 };
 
+const sources_inspect: Operation = {
+  name: 'sources_inspect',
+  idempotent: true,
+  outputRedaction: 'no_stored_text',
+  description: 'Inspect committed company Markdown on the trusted local host without importing, registering a source, changing access, or invoking providers.',
+  params: {
+    path: { type: 'string', required: true, description: 'Local committed Git repository directory.' },
+    profile: { type: 'string', description: 'Optional explicit company-brain profile; omission detects without activating.' },
+    include: { type: 'array', items: { type: 'string' }, description: 'Repository-relative include globs.' },
+    exclude: { type: 'array', items: { type: 'string' }, description: 'Repository-relative exclude globs.' },
+  },
+  scope: 'read',
+  localOnly: true, cliOnly: { argv: ['gbrain', 'sources', 'inspect', '<path>'] },
+  mutating: false,
+  handler: async (ctx, params) => {
+    if (ctx.remote !== false) {
+      throw hostOnlyError(ctx, 'permission_denied', 'Repository inspection requires the trusted local CLI.',
+        ['gbrain', 'sources', 'inspect', String(params.path), '--json'],
+        'Inspection reads a local Git checkout, which only the trusted CLI on that machine may do.');
+    }
+    const { inspectCompanyBrain } = await import('../company-brain/inspection.ts');
+    return inspectCompanyBrain({ path: params.path as string,
+      profile: params.profile as 'company-brain' | undefined,
+      include: params.include as string[] | undefined, exclude: params.exclude as string[] | undefined });
+  },
+  cliHints: { name: 'sources_inspect', hidden: true },
+};
+
+const sources_resolve_path: Operation = {
+  name: 'sources_resolve_path',
+  mutating: false,
+  idempotent: true,
+  outputRedaction: 'no_stored_text',
+  description:
+    'Read-only: what gbrain did with each file path of a source, by its own rules. Per path: the slug sync gives it, whether ' +
+    'sync skips it (metafile, excluded, pruned) and why, its sync hold, its page with chunk and embedding counts, whether ' +
+    'search finds it now, and the command that moves it on. A deleted path is checked by the page that records it as its ' +
+    'origin, never by slug. Use it in landing checks instead of re-implementing slugging. Confined to the caller\'s source scope.',
+  params: {
+    id: { type: 'string', required: true, description: "Source id, as listed by sources_list (e.g. 'default')." },
+    paths: { type: 'array', items: { type: 'string' }, required: true, description: 'File paths relative to the source root (or to the Git top level), at most 200, e.g. the paths a commit changed.' },
+  },
+  scope: 'read',
+  handler: async (ctx, p) => {
+    assertSourceInCallerScope(ctx, p.id as string);
+    const { resolveSourcePaths } = await import('../persistence/resolve-paths.ts');
+    return resolveSourcePaths(ctx.engine, p.id as string, (p.paths as unknown[] ?? []).map(String), await readPolicyOpts(ctx, { sourceId: p.id as string }));
+  },
+  cliHints: { name: 'sources_resolve_path', hidden: true },
+};
+
 export const sourcesOperations: Operation[] = [
-  whoami, sources_add, sources_list, sources_remove, sources_status,
+  whoami, sources_add, sources_list, sources_remove, sources_status, sources_inspect, sources_resolve_path,
 ];

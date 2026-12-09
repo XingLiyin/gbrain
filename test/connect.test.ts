@@ -237,7 +237,7 @@ describe('buildConnectBlock', () => {
     expect(block).toContain("claude mcp add gbrain -t http https://h/mcp -H 'Authorization: Bearer TOK'");
     expect(block).toContain(LEARN_INSTRUCTION);
     expect(block).not.toContain(PLACEHOLDER_TOKEN);
-    expect(block).toMatch(/long-lived, full-access secret/);
+    expect(block).toMatch(/long-lived secret that carries whatever its grant allows/);
   });
   test('claude-code without a token emits a placeholder + replace hint', () => {
     const block = buildConnectBlock({ agent: 'claude-code', name: 'gbrain', url: 'https://h/mcp', token: null });
@@ -508,6 +508,8 @@ function installDeps(over: Partial<ConnectDeps> = {}): ConnectDeps {
     env: () => undefined, // tests control the env; real GBRAIN_REMOTE_TOKEN must not leak in
     registerOAuthClient: () => ({ ok: true, clientId: 'gbrain_cl_minted', clientSecret: 'gbrain_cs_minted' }),
     writeOpencodeRemoteEntry: (name) => ({ configPath: `/tmp/xdg/opencode/opencode.jsonc (${name})`, replacedPrior: false }),
+    writeInstructions: (agent, name, optOut, skillLoading, gbrainBin) => (optOut ? null : `write    instructions brain-first block for ${agent} '${name}'${skillLoading ? ` skill-loading=${skillLoading}` : ''}${gbrainBin ? ` gbrain-bin=${gbrainBin}` : ''}`),
+    writeTurnHook: (agent) => ({ lines: [`write    turn hook per-turn rule hook for ${agent}`], ok: true }),
     ...over,
   };
 }
@@ -524,6 +526,32 @@ describe('runConnect --install', () => {
     expect(r.err.join('\n')).toContain(LEARN_INSTRUCTION);
   });
 
+  test('--skill-loading and --gbrain-bin reach the instruction writer', async () => {
+    const seen: unknown[] = [];
+    const r = await runWithExitCapture(
+      ['https://brain.example.com/mcp', '--token', 'gbrain_tok', '--install', '--yes', '--skill-loading', 'spring', '--gbrain-bin', '/opt/alice-example/gbrain'],
+      installDeps({ writeInstructions: (agent, name, optOut, skillLoading, gbrainBin) => { seen.push([skillLoading, gbrainBin]); return null; } }),
+    );
+    expect(r.exitCode).toBeUndefined();
+    expect(seen).toEqual([['spring', '/opt/alice-example/gbrain']]);
+  });
+
+  test('an unknown --skill-loading value is refused before anything is installed', async () => {
+    const seen: unknown[] = [];
+    const ran: string[][] = [];
+    const r = await runWithExitCapture(
+      ['https://brain.example.com/mcp', '--token', 'gbrain_tok', '--install', '--yes', '--skill-loading', 'always'],
+      installDeps({
+        writeInstructions: (...a) => { seen.push(a); return null; },
+        runBinary: (_binary, argv) => { ran.push(argv); return { code: 0, stdout: '', stderr: '' }; },
+      }),
+    );
+    expect(r.exitCode).toBe(1);
+    expect(r.err.join('\n')).toContain("Unknown --skill-loading 'always'");
+    expect(seen).toEqual([]);
+    expect(ran).toEqual([]);
+  });
+
   test('probe failure warns + exits 1 + never echoes the token', async () => {
     const r = await runWithExitCapture(
       ['https://brain.example.com/mcp', '--token', 'gbrain_secret', '--install', '--yes'],
@@ -534,6 +562,16 @@ describe('runConnect --install', () => {
     expect(all).toMatch(/did not verify \(auth\)/);
     expect(all).not.toContain('gbrain_secret');
     expect(all).toContain(REDACTED);
+  });
+
+  test('a per-turn hook that does not load fails the install loudly (turn_hook_not_loaded)', async () => {
+    const r = await runWithExitCapture(
+      ['https://brain.example.com/mcp', '--token', 'gbrain_tok', '--install', '--yes'],
+      installDeps({ writeTurnHook: () => ({ lines: ['error turn_hook_not_loaded (hook_failed): the per-turn gbrain hook is not active'], ok: false }) }),
+    );
+    expect(r.exitCode).toBe(1);
+    expect(r.err.join('\n')).toContain('turn_hook_not_loaded');
+    expect(r.err.join('\n')).toMatch(/Verified/);
   });
 
   test('missing claude binary fails fast', async () => {
@@ -617,8 +655,8 @@ describe('runConnect --install', () => {
         runBinary: (_b, argv) => { calls.push(argv); return { code: argv[1] === 'get' ? 1 : 0, stdout: '', stderr: '' }; },
       }),
     );
-    expect(r.exitCode).toBe(1);
-    expect(r.err.join('\n')).toMatch(/Aborted/);
+    // A4: a declined prompt is a consent refusal (exit 3), nothing registered.
+    expect(r.exitCode).toBe(3);
     expect(calls.some((a) => a[1] === 'add')).toBe(false);
   });
 
@@ -668,13 +706,26 @@ describe('runConnect --install', () => {
     expect(r.err.join('\n')).not.toMatch(/Add this to your shell profile/);
   });
 
-  test('non-interactive --install without --yes is refused', async () => {
-    const r = await runWithExitCapture(
-      ['https://brain.example.com/mcp', '--token', 'tok', '--install'], // isTTY false (default), no --yes
-      installDeps(),
-    );
-    expect(r.exitCode).toBe(1);
-    expect(r.err.join('\n')).toMatch(/requires --yes/);
+  test('non-interactive --install without --yes is refused: exit 3, consent payload without the token', async () => {
+    const calls: string[][] = [];
+    let stdout = '';
+    const write = process.stdout.write;
+    process.stdout.write = ((c: string | Uint8Array) => { stdout += String(c); return true; }) as typeof process.stdout.write;
+    let r;
+    try {
+      r = await runWithExitCapture(
+        ['https://brain.example.com/mcp', '--token', 'gbrain_secret_tok', '--install', '--json'], // isTTY false (default), no --yes
+        installDeps({ runBinary: (_b, argv) => { calls.push(argv); return { code: argv[1] === 'get' ? 1 : 0, stdout: '', stderr: '' }; } }),
+      );
+    } finally {
+      process.stdout.write = write;
+    }
+    expect(r.exitCode).toBe(3);
+    expect(calls.some((a) => a[1] === 'add')).toBe(false);
+    const payload = JSON.parse(stdout);
+    expect(payload).toMatchObject({ code: 'confirmation_required', effects: ['credentials', 'persistent_install'] });
+    expect(payload.fix.argv).toEqual(['gbrain', 'connect', 'https://brain.example.com/mcp', '--install', '--json', '--yes']);
+    expect(stdout).not.toContain('gbrain_secret_tok');
   });
 
   test('a flag-shaped --token value is rejected (no silent swallow)', async () => {
@@ -769,7 +820,7 @@ describe('AGENT_IDS', () => {
 describe('LEARN_INSTRUCTION names only real MCP tools', () => {
   // The self-orientation block is pasted into a connected agent verbatim. Every
   // tool it names MUST be MCP-exposed, or the agent calls an "unknown tool".
-  // The exposed set is pinned end-to-end by test/e2e/serve-stdio-roundtrip.ts.
+  // The exposed set is pinned end-to-end by test/serve-stdio-roundtrip.test.ts.
   test('every named tool is a real op, and capture (now an MCP op, gap-closure wave) is on the starter surface', async () => {
     expect(LEARN_INSTRUCTION).toContain('put_page');
     expect(LEARN_INSTRUCTION).toContain('capture');
@@ -1035,7 +1086,7 @@ describe('opencode lane', () => {
     expect(r.err.join('\n')).toMatch(/connector-style agents/);
   });
 
-  test('--install non-TTY without --yes → exit 1, requires --yes, writer NEVER called', async () => {
+  test('--install non-TTY without --yes → exit 3 (confirmation_required), writer NEVER called', async () => {
     let called = false;
     const r = await runWithExitCapture(
       ['https://brain.example.com/mcp', '--token', 'gbrain_tok', '--agent', 'opencode', '--install'],
@@ -1047,12 +1098,11 @@ describe('opencode lane', () => {
         },
       }),
     );
-    expect(r.exitCode).toBe(1);
-    expect(r.err.join('\n')).toMatch(/requires --yes/);
+    expect(r.exitCode).toBe(3);
     expect(called).toBe(false);
   });
 
-  test('--install TTY prompt declined → Aborted, writer NEVER called', async () => {
+  test('--install TTY prompt declined → consent refusal (exit 3), writer NEVER called', async () => {
     let called = false;
     const r = await runWithExitCapture(
       ['https://brain.example.com/mcp', '--token', 'gbrain_tok', '--agent', 'opencode', '--install'],
@@ -1065,8 +1115,7 @@ describe('opencode lane', () => {
         },
       }),
     );
-    expect(r.exitCode).toBe(1);
-    expect(r.err.join('\n')).toMatch(/Aborted/);
+    expect(r.exitCode).toBe(3);
     expect(called).toBe(false);
   });
 });

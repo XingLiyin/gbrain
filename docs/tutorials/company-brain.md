@@ -1,13 +1,23 @@
 # Tutorial: Extend your personal brain into a company brain
 
+Already have a company Markdown repository and only want to index it? Start with
+[connecting an existing company brain](../guides/company-brain-ingestion.md).
+That local workflow offers an offline demo, read-only inspection, and a verified
+import into a separate initialized company brain without requiring the hosted
+team deployment described below. Its source policy keeps sync keyless and
+writeback-free; the personal-brain reuse and automatic enrichment steps in this
+tutorial are a different workflow, not follow-up steps for that import.
+
 This tutorial picks up where the [personal brain tutorial](personal-brain.md) leaves off. You already have a working agent (OpenClaw on Render, talking to you on Telegram, with GBrain as memory and Supabase storing embeddings). Now you want your whole team to use it as shared institutional memory, with each person seeing only what they're allowed to see.
 
-**Time:** about 90 more minutes on top of the personal-brain install.
+**Time:** about 90 more minutes of hands-on work on top of the personal-brain install. The commands themselves run in seconds; the time goes to the steps you and each teammate take.
 **Cost:** under $100 a month sustained for a 25-person company.
+
+> **Want a team brain without operating one?** [gbrain.io](https://gbrain.io/?ref=company-brain) is hosted GBrain built for exactly this: one brain the whole team prompts together, accounts connected once with a permission level for each AI, and pricing per workspace rather than per person. Keep reading to deploy and run it yourself.
 
 If you haven't done the personal-brain install yet, [start there first](personal-brain.md). Come back when you've got the agent responding to you on Telegram. This tutorial assumes that's already working.
 
-I'm Garry Tan. I built GBrain to run my own AI agents at Y Combinator. After a couple of months of multi-user features landing (parallel sync across team sources, per-user OAuth scoping, leak-free isolation across every read path), it's finally usable as a company brain too. This is the recipe I'd run if I were standing it up for a 10-50 person company today.
+I'm Garry Tan. I built GBrain to run my own AI agents at Y Combinator. It runs as a company brain too: parallel sync across team sources, per-user OAuth scoping, leak-free isolation across every read path. This is the recipe I'd run if I were standing it up for a 10-50 person company today.
 
 ---
 
@@ -40,13 +50,21 @@ It is also **not** a thin-client-everywhere setup. Your personal agent stays as 
 
 The personal-brain install uses Supabase as the embeddings layer but the GBrain runtime itself might be using PGLite (single-machine) depending on which path you took. For a company brain, you want a real Postgres for the runtime too. If your personal-brain install is already on Postgres or Supabase end-to-end, skip to Part 3.
 
-If you're on PGLite, migrate:
+If you're on PGLite, move the brain. Run from the agent host machine, same one you set up in the personal-brain tutorial, with the Supabase transaction-pooler URL in `GBRAIN_TARGET_URL`:
 
 ```bash
-gbrain migrate --to supabase
+gbrain migrate --to postgres --url-env GBRAIN_TARGET_URL --json
 ```
 
-This copies every page, chunk, embedding, link, and config over to your Supabase project. Run from the agent host machine, same one you set up in the personal-brain tutorial. Takes a few minutes per 10K pages.
+That prints the plan (what moves, what stays on this machine, estimated time) and exits 3 without changing anything. After you agree, run the command it prints:
+
+```bash
+gbrain migrate --to postgres --url-env GBRAIN_TARGET_URL --yes --expect <plan_hash>
+```
+
+Every page, fact, take, version, embedding, link, token and OAuth client moves with its history, and the run verifies every table before switching over. It ends with the target's `gbrain doctor` result. Full walkthrough and recovery: [Move a PGLite brain to Postgres](../guides/move-to-postgres.md).
+
+**Say to your agent:** *"Move my brain to Supabase so the team can share it. Show me the plan first."*
 
 Verify:
 
@@ -89,11 +107,111 @@ You can also keep the existing personal-brain repo as one of the sources. Just p
 
 ### Two scoping models (pick the one that matches your shape)
 
-There are two ways to scope teammates' access. They suit different deployment shapes.
+There are three ways to scope teammates' access. They suit different deployment shapes.
 
 **Model A: separate sources with OAuth scoping (recommended for true multi-user with different AI clients).** What this tutorial walks you through. Each teammate gets their own OAuth client, which carries `--source` + `--federated-read` flags. The brain refuses cross-source reads at the SQL layer; isolation is database-enforced. Each teammate can run their own MCP-aware client (Claude Code, Cursor, their own OpenClaw, etc.) and the scoping holds.
 
-**Model B: one source, directory-based per-person scoping (simpler for one-agent-serves-everyone setups).** The shape I actually run in production: a single source called `default`, with a `partners/<slug>/` convention inside it (e.g. `partners/alice-example/`, `partners/bob-example/`). Each partner gets their own subdirectory holding their personal pages: `partners/alice-example/USER.md`, `partners/alice-example/concepts/`, `partners/alice-example/sources/`, etc. This is the right model when ONE agent (yours) serves everyone over Telegram or a single shared interface. It's simpler ops, no per-user OAuth. **Write scoping within the shared source can be server-enforced:** register each per-person client with `--bound-slug-prefixes partners/alice-example/` and every slug-mutating write outside that prefix is rejected with `permission_denied` (v0.42.72.0+). Without the binding, the scoping is convention-only (the agent polices itself). Read scoping stays source-granular in both models — within a shared source, everyone entitled to the source can read every folder.
+**Model B: one source, directory-based per-person scoping (simpler for one-agent-serves-everyone setups).** The shape I actually run in production: a single source called `default`, with a `partners/<slug>/` convention inside it (e.g. `partners/alice-example/`, `partners/bob-example/`). Each partner gets their own subdirectory holding their personal pages: `partners/alice-example/USER.md`, `partners/alice-example/concepts/`, `partners/alice-example/sources/`, etc. This is the right model when ONE agent (yours) serves everyone over Telegram or a single shared interface. It's simpler ops, no per-user OAuth. **Write scoping within the shared source can be server-enforced:** register each per-person client with `--bound-slug-prefixes partners/alice-example/` and every slug-mutating write outside that prefix is rejected with `permission_denied`. Without the binding, the scoping is convention-only (the agent polices itself). Read scoping stays source-granular in both models — within a shared source, everyone entitled to the source can read every folder (Model C below narrows that per page or per folder).
+
+**Model C: one source, per-member reads.** Teammates share one source, and a page that names its readers in frontmatter is read only by them. Bind each teammate's token or OAuth client to a member, then put `readable_by` on the pages that need it:
+
+```yaml
+---
+title: Renewal notes
+readable_by: [alice-example, group:team-a]
+---
+```
+
+```bash
+gbrain access member add alice-example --groups team-a
+gbrain access member add bob-example
+gbrain auth rescope --token alice-laptop --member alice-example
+gbrain auth create bob-laptop --member bob-example   # a new key bound to bob-example
+gbrain access check --token alice-laptop          # what this credential can read, axis by axis
+gbrain access who-can-read notes/renewal-notes    # the members and groups a page admits
+```
+
+A credential bound with `--member` whose write source is `default` (a token with no `--sources` or `--sources default`, or an OAuth client left at its registration default) or a federated source (`gbrain sources federate <id>`) writes where every credential without a source grant reads, so a page it creates is written with `readable_by: [member:<id>]` and only that member reads it; it keeps those readers when the member rewrites it without the field, and the member shares it by naming readers (`readable_by: [alice-example, group:team-a]`). An edit to an existing page that names no readers leaves it shared, `remember` facts go on the member's own page as before, and `POST /ingest` refuses such a credential. Pages derived from such a page (extracted atoms, chronicle events, `derived_from` pages, and a synthesized concept that uses it) follow the rule for pages with readers and are readable by no remote caller, the writer included. A page that teammates should read, such as a shared `people/` or `companies/` entity page or a page in a folder a rule already scopes to a group, names its readers when it is created; otherwise the first member to create a slug keeps it, and every other remote credential writing that slug (another member, an unbound token, a shared agent) gets `page_not_found`. The operator widens such a page from the brain host by adding `readable_by` to it. A member-bound `put_page` over a page deleted within the last 72 hours is a create, so it is kept to the member too. A credential whose write source is a source that is not federated (`--sources private-alice-example,default`, first id the write source) keeps writing exactly what it sends. Earlier releases wrote these pages with no readers, so other members and unbound tokens read them; run `gbrain access who-can-read <slug>` on pages your members wrote and add `readable_by` on the host where needed.
+
+A remote caller whose credential is bound to a listed member (directly or through a group) reads the page on every read path; every other remote caller, including an unbound token, an unbound stdio server, a bot with `--private-pages granted-sources` and an operator escape hatch (`GBRAIN_REMOTE_PRIVATE_PAGES=1`, `search.remote_private_pages=visible`), gets the same `not_found` as for a page that does not exist. `readable_by` only narrows: a `visibility: private` page stays private to a listed member unless the member's credential also has `--private-pages granted-sources`. What every designation means for each kind of caller is in [access designations](../guides/access-designations.md). A malformed `readable_by` reads as nobody. A page derived from a restricted page (an extracted atom, a synthesized concept, a chronicle event) is readable by no remote caller. The local CLI is unchanged; `--as <member>` previews one member's view. Pages that already carried `readable_by` before you upgraded read as nobody until `gbrain repair access` (preview, then `--apply`) derives their readers. This works the same on a repo-less brain: members, groups and bindings live in the database. `readable_by` limits who reads a page, not which providers process it: the brain's embedding provider still embeds restricted pages, so pick a provider whose data handling fits your most sensitive page ([where text goes](../guides/memory-boundaries.md#where-text-goes)).
+
+On a brain with two or more enabled members, Model C is required, not optional: a remote read from a token or OAuth client bound to no member is refused with [`requester_scope_required`](../guides/write-refusals.md#requester_scope_required) (connections that already existed get 14 days of notices first), and `gbrain auth create` refuses an unbound token. Bind each teammate's credential with `--member`; a bot serving a channel names its audience per call (`--may-act-for`); `--reads-unscoped --yes` opts one credential out on purpose.
+
+A key made with `gbrain auth create <name> --member <id>` and no `--scopes` can read and write, nothing more: admin tools such as `get_stats` answer `insufficient_scope`, so a key you hand one person can't see brain-wide counts. Pass `--scopes read,write,admin` when a key really needs admin. An explicit `--scopes` always wins, and keys that already exist keep the scopes they have.
+
+**Let setup do the labelling in one run.** On the brain host, `gbrain setup` can set up Model C for a list of people and wire your own Claude Code (or Codex) at the same time. Decide one thing first. If the brain served only you until now, it may hold your own pages that no rule or `readable_by` restricts (your journal, DMs, chat, mail, the conversation archive), and every member key would read them. So setup asks you to choose, with one of two flags:
+
+- `--labelled-only` keeps that history private: each member reads only pages labelled for them (by `readable_by` or a rule), never yours.
+- `--open-history` lets every member read it.
+
+Without either flag, setup stops with `setup_history_choice_required`, says how many pages are at stake, and writes nothing (a `--dry-run` stops the same way). A new brain, a brain with no such pages and a brain that already serves several people are not asked. Then preview the run with `--dry-run`, which writes nothing, and run it for real:
+
+```bash
+gbrain setup claude-code --serves several --members alice-example,bob-example --owner you-example --labelled-only --dry-run
+gbrain setup claude-code --serves several --members alice-example,bob-example --owner you-example --labelled-only
+```
+
+For each person it adds a member, a folder rule `people/<member>/` only that member reads, and one key bound to that member, saved to `~/.gbrain/member-keys/<member>.key` (mode 0600). At the end it prints a receipt: what it did, with the path of each key file but never the key itself. Two more things happen:
+
+- **It names an owner.** The owner is the one member whose keys read every page, private ones included: normally you. `--owner` takes any lowercase id you pick for yourself (here `you-example`; by default, your login name). When the brain has no owner, setup adds that member if it is missing and makes it the owner, as `gbrain access owner set` would. An owner that is already set is kept. Setup never rebinds a key you already have: the receipt lists each live token or OAuth client bound to no member, with the `gbrain auth rescope --token|--client <name> --member <owner>` command that binds it. Run those for your own keys.
+- **Member keys read the company pages.** Each key setup makes writes to one source (`--source`, else `default`) and reads a fixed list: that source, the `company` source when the brain has one (`gbrain setup claude-code --shape company` adds it), and every source federated when the key is made. So members read the company pages and imported calls without you federating `company`, which stays out of default search. A source you federate later reaches these keys only when you run setup again. On a brain with the `company` source, `--labelled-only` also adds one folder rule, `company/` in source `company`, readable by the owner and the members, so they still read the company pages and calls.
+
+`gbrain access serves several --members alice-example,bob-example` does the same labelling without wiring a harness (preview, then `--yes`). It takes `--labelled-only` and `--owner <id>` too; on a brain with the `company` source and no owner, `--labelled-only` refuses and writes nothing until you pass `--owner`. Every rule, refusal and re-run case: [a brain that serves several people](../guides/setup.md#a-brain-that-serves-several-people).
+
+**Calls are kept to the people on them.** On a brain with two or more enabled members, `gbrain import --calls` writes each new call with `readable_by` set to the brain owner plus the teammates its header names (an `Attendees:` or `Participants:` line near the top, or an `attendees:` key in its frontmatter). A name counts only on an exact match: an email matches the member who declared it, otherwise the member id, otherwise a display name exactly one enabled member holds. Anything else is listed in the import output for that call and never guessed, so a teammate who wasn't named doesn't read the call. A call with no list is kept to the owner. Name the owner first (`gbrain access owner set <member>`) and bind every connection to a member. If some connection that could be the owner's own would lose the call, the import keeps the call open, as before, and prints [`calls_not_scoped`](../guides/repair.md#calls-not-scoped) with the one command that fixes it. `--readers source` imports open on purpose.
+
+Calls imported before this change stay open until you label them. Preview first, then apply each printed command with its hash:
+
+```bash
+gbrain repair visibility --propose --source team-a   # reader set per call: owner first, then matched attendees
+gbrain repair visibility --source team-a --slugs-file <file> --readers <list>                       # preview, prints a hash
+gbrain repair visibility --source team-a --slugs-file <file> --readers <list> --apply --expect <hash>
+```
+
+Names that matched nobody are listed under their own heading. Declare the right member's email (`gbrain access member set <id> --email <address>`) and preview again, or add those readers by hand. The owner reads every call before and after. This works the same on a repo-less brain, because members, owners and readers live in the database.
+
+`--propose` does not cover meeting pages an agent writes (the meeting-ingestion skill links attendees as `people/` pages, and `--propose` matches only email addresses), so don't wait for it there. Label those pages by hand with `gbrain repair visibility --slug <slug> --readers <list>`, or give their folder a rule (`gbrain access rule add --prefix meetings/ --readers <list> --source team-a`).
+
+**Folder rules: keep a whole folder to some members.** Instead of tagging every page, give a prefix its readers. On a repo-less brain (the default install) the rules live in the database:
+
+```bash
+gbrain access rule add --prefix partners/alice-example/ --readers alice-example,group:team-a --source team-a   # preview
+gbrain access rule add --prefix partners/alice-example/ --readers alice-example,group:team-a --source team-a --yes
+gbrain access rule list --source team-a           # store, revisions, applied rules, anything held or pending
+```
+
+A remote read of a page under a rule needs the caller's member to be on every rule covering it and on the page's own `readable_by`; hatches, grants and `--as` never relax it. Narrowing applies at once. Moving a rule's prefix restricts the new folder at once and keeps the old folder under the old readers until approval. A change that widens (removing a rule or a reader, or releasing a moved rule's old folder) is held until `gbrain access apply --source team-a` previews who would gain access and `gbrain access apply --source team-a --yes --expect <plan_hash>` approves it. If an apply stops halfway, its prefixes read as nobody until `gbrain access resume --source team-a`. `gbrain access rule history` and `rule revert --to <revision>` work over the revision log. `gbrain export` writes the applied rules beside the pages, and `gbrain import --access-policy <source>` installs one source's rules before any page, but an export is not a backup of a brain with several sources or members: the import puts every page in one source and keeps no members, tokens or facts, so a page from a personal source comes back readable by everyone. Back up a company brain with the engine's [full backup](../guides/memory-boundaries.md#full-backup): `gbrain backup create` on PGLite, a `pg_dump` of the database on Postgres.
+
+**Page rules: keep one page to some members.** `gbrain access rule add --slug notes/plan-example --readers alice-example --source team-a` (preview, then `--yes`) covers exactly that slug, never a folder of the same name or a longer slug; in `access.yml` it is `slug: notes/plan-example` in place of `prefix:`. It writes nothing to the page, so it also narrows a page at the source root, or one whose file was removed from git outside gbrain, where a `put_page` with `visibility: private` refuses `source_changed` ([canonical_file_missing](../guides/write-refusals.md#canonical_file_missing)). It binds the owner too, so list the owner's member to keep the owner reading it. Removing the rule is the undo, a widening held until `gbrain access apply`. Upgrade every gbrain host that shares the brain first: an older host keeps the page restricted, but refuses its own `gbrain access rule` commands and stops syncing a git-backed source that holds a page rule until it is upgraded.
+
+Renaming a page into a ruled folder restricts it at once, and the atoms, concepts, chronicle events and `derived_from` pages made from it follow it, through later renames too. A page that later takes the old slug does not inherit them: they stay under the moved page's rules.
+
+On a git-backed source the same rules live in `.gbrain/access.yml`: `rule add|rm` commit it through `gbrain git commit-push`, a hand edit takes effect when you commit it and run `gbrain sync`, and a widening commit stays held until `gbrain access apply` approves it (recorded in `.gbrain/access.approved`). A source keeps the store it had when its first rule was created; `gbrain access rule migrate --source <id>` (preview, then `--yes`) moves the rules when you attach or remove a repo, and `--to database` puts a source that has no rules yet in the database store without committing anything (a read-only mirror, or a hook that refuses commits). A database rebuilt from the repo replays every committed `access.yml` since the last approval, so a removal that was held stays held; the source reads as nobody remotely until that replay finishes, and a shallow clone stays that way until `git fetch --unshallow`. A first rule edit on a source with no folder-rule history installs its rules without that whole-source pause, and on a shallow clone (or a partial clone missing that history) a rule edit on a source with no revision yet refuses before writing anything (`access_policy_history_unreadable`). An edit whose result is `invalid` exits non-zero. Remote callers cannot write `.gbrain/`.
+
+**Shared agents: one agent, each person's view.** When one agent serves everyone (a Slack or Telegram bot), its harness code names whom each turn serves, and the agent reads only what all of them may read. List the people its credential may act for, then have the harness send the audience on every MCP request:
+
+```bash
+gbrain auth rescope --token team-bot --may-act-for alice-example,bob-example,group:team-a,guest
+gbrain access check --token team-bot --as alice-example,guest   # what that audience reads, and whether may_act_for covers it
+```
+
+```text
+X-Gbrain-On-Behalf-Of: alice-example                  # a DM with Alice (gbrain serve --http)
+X-Gbrain-On-Behalf-Of: alice-example, bob-example, guest   # a channel with a non-member in it
+"_meta": { "on_behalf_of": ["alice-example"] }          # request-level _meta, a sibling of arguments (stdio and HTTP)
+```
+
+A page is returned only when every audience entry may read it (`guest` reads no restricted page, `group:team-a` counts as one entry for a large channel), within the agent's own source grant. The agent's `--private-pages granted-sources` and the operator hatches relax `visibility: private` only when the audience is exactly one member; a channel never sees a private page. The audience is read on every call, so a DM followed by a channel turn gets each its own view. An entry outside `may_act_for` refuses `on_behalf_of_not_permitted` (the operator widens the list with the command it prints), a disabled or unknown member refuses `on_behalf_of_unknown_member`, and an audience inside tool arguments, where conversation text could set it, refuses `on_behalf_of_in_arguments`. Every response carries the applied view in `_meta.access`, and `whoami` returns it as `access.applied` for a model whose harness hides `_meta`. Writes and `submit_agent` jobs keep the audience they were made for and re-check it before they commit or call a tool. A local stdio server takes its list from `gbrain config set mcp.stdio_may_act_for <list>`. `*` permits any member, lets the harness learn which member and group ids exist from the refusals, and `gbrain doctor` warns about it (`access_may_act_for_wildcard`). Each assertion is appended to `~/.gbrain/audit/access-audience-YYYY-Www.jsonl`. Where each person runs their own agent, a credential bound to that person's member stays the simpler setup. Shared agents work the same on a repo-less brain: `may_act_for` and the audience are database and request state. When the brain's owner asks the agent something in a channel, the harness declares the channel as a room (`X-Gbrain-Room` or `_meta.room`) instead: the owner gets the whole answer and every item says whether the room could have read it ([rooms](../guides/rooms.md)).
+
+**A trusted system that names the person (QM).** When a system such as QM already authenticates each person, it names one person per call instead of an audience. Grant its client-credentials client the attest right and link each person's canonical id to their member:
+
+```bash
+gbrain auth register-client qm --grant-types client_credentials --scopes "read write"
+gbrain auth rescope --client <client_id> --attest-actor qm      # default ops: get_write_request,memory_recall,memory_write
+gbrain access member link alice-example --qm U0ALICE            # --dry-run previews; unlink and links manage them
+```
+
+Each request then carries `x-qm-actor: U0ALICE`, and each attested operation runs as `alice-example` (page reads, and the person's own memory writes), never reading `visibility: private` pages, whatever the client's own grant says. A fact the person saves (`remember`) goes on their own page `memory/members/<member>`, which names them as its only reader, so another member, the client's bare calls and an unbound credential never recall it, and no one but that member writes under `memory/members/<member>` remotely. A credential bound to a member may save with `share: true` to put the fact on its subject's page for everyone who reads the source (a fact about another member is held private until the brain owner confirms it with `gbrain trust confirm tp<N>`), and its `visibility: "world"` is refused (`member_share_required`); the brain owner's own credential saves shared by default instead, unless it passes `visibility: "private"` or the page or `facts.default_visibility` keeps facts private; an attested call (`x-qm-actor`) never shares (`attested_share_refused`). Every `remember` reply names the `page` and `visibility` the fact got; `delta` cursors, write receipts and agent jobs (`submit_agent`, `get_agent_job`) are kept to the person the same way, and `forget` or `forget_fact` withdraws only a fact on the person's own page or a shared fact about the person. QM itself calls `memory_recall` and `memory_write` ([QM guide](../guides/qm.md)). Not attestable yet, because what they read or write is not yet kept to the person: `list_write_conflicts`, `capture`, `extract_facts` and `takes_add|update|resolve|supersede`; every page write (`add_timeline_entry`, `add_link`, `put_page`, `edit_page`, tags, deletes, uploads and the rest) waits for owner-approved proposals. Under the header, `tools/list` lists only the attested operations and `resources/read` is refused. An `acting_user` argument must equal the header and is stripped. A client without the right, an operation outside `--attest-ops`, or an id that is not 1-256 visible ASCII characters refuses `actor_not_attested`; an id with no link to an enabled member refuses `actor_unlinked`. Ids compare exactly, unlink and disable take effect on the next call, and queued writes and jobs re-check the link before they commit or call a tool. Links and the right are database state, so this works the same on a repo-less brain.
 
 For most company-brain installs (10+ teammates each with their own AI client), Model A is the right starting point. If you're running the fat-agent-serves-everyone pattern from the personal-brain tutorial, Model B is genuinely simpler. You can also mix: separate sources for the obviously-different ones (customer notes vs internal-only) AND a `partners/<slug>/` convention inside the shared source for per-person workspace.
 
@@ -166,6 +284,8 @@ For development, tunnel the local server out via ngrok:
 ngrok http 3131 --domain your-brain.ngrok.app
 ```
 
+If the brain runs on your own computer rather than a server, `gbrain mcp expose` publishes it over HTTPS on your Tailscale tailnet (`--funnel` for agents that run in a vendor's cloud), keeps it running as a user service, and needs no `--bind 0.0.0.0`; see [use your brain from anywhere over MCP](../guides/remote-mcp.md).
+
 For production, put your server behind a real hostname with a real TLS certificate. Let's call your final URL `https://brain.acme-co.com` for the rest of this tutorial.
 
 Re-run the server with the public URL so the OAuth discovery metadata matches what clients hit:
@@ -210,7 +330,7 @@ Each `register-client` command prints a `client_id` and a `client_secret`. Save 
 A note on the flags:
 
 - `--scopes "read write"` (space-separated, quoted — the OAuth wire format; a comma-separated list is rejected at registration) lets the client query the brain and write new pages. You can omit `write` for read-only clients (executive summaries, dashboards). The `admin` scope is needed for operational commands like `gbrain remote doctor` and is usually reserved for your own admin client.
-- `--source` controls write authority. A client can only write to one source. Within that source, your folder convention from Part 3 keeps each person's writes in their own subfolder — and you can make that server-enforced with `--bound-slug-prefixes alice-example/` (v0.42.72.0+): every slug-mutating write op (put_page, delete_page, tags, links, timeline, revert, raw data) outside the bound prefixes is rejected with `permission_denied`. Update the binding later with `gbrain auth rescope-client <id> --bound-slug-prefixes <p1,p2|none>`. **Adding a binding to an existing client narrows it in ways you should expect:** ops that write by something other than a slug (`extract_entities`, `extract_facts`, `forget_fact`, `ontology_propose`, `sources_add`/`sources_remove`) and `POST /ingest` become unavailable to that client, and `put_page`'s automatic fact extraction is skipped — all because none of them can be confined to a prefix. Reads are unaffected. See [the qm-harness guide](../integrations/qm-harness.md) for the full model.
+- `--source` controls write authority. A client can only write to one source. Within that source, your folder convention from Part 3 keeps each person's writes in their own subfolder — and you can make that server-enforced with `--bound-slug-prefixes alice-example/`: every slug-mutating write op (put_page, delete_page, tags, links, timeline, revert, raw data) outside the bound prefixes is rejected with `permission_denied`. Update the binding later with `gbrain auth rescope-client <id> --bound-slug-prefixes <p1,p2|none>`. **Adding a binding to an existing client narrows it in ways you should expect:** ops that write by something other than a slug (`extract_entities`, `extract_facts`, `forget_fact`, `ontology_propose`, `sources_add`/`sources_remove`) and `POST /ingest` become unavailable to that client, and `put_page`'s automatic fact extraction is skipped — all because none of them can be confined to a prefix. Reads are unaffected. See [the qm-harness guide](../integrations/qm-harness.md) for the full model.
 - `--federated-read` controls read scope. A client can read from one or more sources.
 
 ### Verify the scoping actually scopes
@@ -247,6 +367,49 @@ gbrain search "performance review"
 Bob should see the performance-review notes from `internal`, plus anything related from `shared`. He shouldn't see anything that lives only in `customers`.
 
 If both queries return correctly scoped results, isolation is working. (There is no per-query "act as client X" flag — the thin-client config decides which credential the CLI uses; only the client secret can be overridden at call time via `GBRAIN_REMOTE_CLIENT_SECRET`.)
+
+### Multi-agent: one brain, many agents (`gbrain agent register`)
+
+The raw `register-client` flow above is the per-teammate primitive. When the client you're onboarding is an **AI agent harness** (a teammate's Claude Code, a coding agent working a project repo, your OpenClaw), there's a packaged one-command path: `gbrain agent register` mints the scoped OAuth client, mints a 30-day access token, and prints the exact wiring block for the harness — all in one step. It runs on the brain host and is a trusted local operation — not a delegation mechanism. (When to use which path lives in [the onboarding decision table](../guides/agent-to-gbrain.md#onboarding-paths--the-decision-table) — link there, it's the single copy.)
+
+Two presets cover the common shapes, with semantics worth knowing honestly:
+
+- **`daily-driver`** — a personal assistant agent: writes to one source, reads broadly. The read grant is a **snapshot** of all non-archived sources at registration time, excluding other agents' `*-workspace` scratch sources (name one explicitly in `--federated-read` to share it) — a source you add next month is NOT automatically readable; re-grant with `gbrain auth rescope-client <client_id> --federated-read <updated list>`.
+- **`coding-agent`** — a write-isolated project agent: its writes land in an auto-created, DB-only `<name>-workspace` source (so a misbehaving agent can't scribble on your wiki), and it reads only the project sources you name via `--federated-read` (required — a coding agent that can read nothing but its own scratch space is a misconfiguration).
+
+Both presets start the client on the **full** tool surface; its grant (scopes, sources and write fence) still bounds what it can do. A harness that caps its tool count can register with `--surface starter`, or narrow a specific client later with `gbrain auth rescope-client <client_id> --surface starter`.
+
+A worked example — a coding agent for alice-example's widget project, wired into Claude Code:
+
+```bash
+# On the brain host. proj-widget is the project source it may read
+# (create it first with `gbrain sources add proj-widget` if needed).
+gbrain agent register aurora-coder \
+  --harness claude-code \
+  --preset coding-agent \
+  --federated-read proj-widget,shared \
+  --url https://brain.acme-co.com/mcp
+```
+
+The output prints the client id, the resolved scoping (write source `aurora-coder-workspace`, federated reads, surface tier, token expiry), and a paste-ready block for the harness. Credentials print redacted by default; re-run with `--show-token` when you're ready to paste, or use `--json` for provisioning scripts. A `daily-driver` for yourself looks like `gbrain agent register nova-daily --harness claude-code --preset daily-driver --url https://brain.acme-co.com/mcp`.
+
+Verify the new agent's scoping the same way you verified teammates above — a thin-client install acting as that client (`--force` overwrites the scratch config from the previous check):
+
+```bash
+# On a machine that is NOT the brain host (or the same scratch shell)
+gbrain init --mcp-only --force \
+  --issuer-url https://brain.acme-co.com \
+  --mcp-url https://brain.acme-co.com/mcp \
+  --oauth-client-id <aurora-coder's client_id> \
+  --oauth-client-secret <aurora-coder's client_secret>
+
+gbrain whoami
+gbrain search "widget launch plan"
+```
+
+`gbrain whoami` should name the aurora-coder client; the search should return results only from `proj-widget`, `shared`, and its own workspace.
+
+**Renewal.** The minted access token defaults to a 30-day TTL (registration always writes a per-client TTL — the server default for CLI-minted tokens is one hour, which would be useless in a pasted config). When a token expires, rotate with `gbrain agent register --reissue <client_id> --harness claude-code --url https://brain.acme-co.com/mcp`: it rotates the client secret, mints a fresh token, and reprints the block. Rotation is not revocation — outstanding access tokens stay valid until they expire; revoke the client (`gbrain auth revoke-client <client_id>`) to kill them immediately.
 
 ---
 
@@ -408,11 +571,13 @@ gbrain init --mcp-only \
   --oauth-client-secret <their client_secret>
 ```
 
+Bun's installer needs `unzip` and stops with `error: unzip is required to install bun` without it. Check with `command -v unzip`; if it prints nothing, install it first: `apt-get update && apt-get install -y unzip` (Debian, Ubuntu), `dnf install -y unzip` (Fedora, RHEL) or `apk add unzip` (Alpine), with `sudo` in front unless you are root. No way to install packages? Use the [no-unzip route](../../INSTALL_FOR_AGENTS.md#no-unzip), not an improvised one.
+
 The thin-client install creates a local config that knows how to talk to your brain but never opens its own database. From then on, plain CLI commands (`gbrain search`, `gbrain query`, `gbrain think`, `gbrain whoami`, ...) route through your remote server transparently, as that teammate's OAuth client. Local-only commands (`gbrain sync`, `gbrain serve`, `gbrain embed`, ...) are refused with a hint — those run on the brain host, not on teammate laptops.
 
 **2. Their AI client, connected directly to `https://brain.acme-co.com/mcp`.** Each client has its own connection shape; the per-client pages in [`docs/mcp/`](../mcp/) are the reference:
 
-- **Claude Code / Codex** — one command from anywhere `gbrain` is installed: `gbrain connect https://brain.acme-co.com/mcp --token <token> --install` (see [CLAUDE_CODE.md](../mcp/CLAUDE_CODE.md) / [CODEX.md](../mcp/CODEX.md)). Note the credential type: `gbrain connect` for these two agents uses **bearer tokens** (`gbrain auth create <name>`), which are full-access. That's fine for you as the admin; for source-scoped teammates, the scoped credential is their OAuth client — use it via the thin-client CLI above and the OAuth-capable clients below.
+- **Claude Code / Codex** — the scoped path is `gbrain agent register <name> --harness claude-code|codex --url https://brain.acme-co.com/mcp` run on the brain host (the Part 5 multi-agent subsection): it mints a source-scoped OAuth client plus a 30-day token and prints the exact paste block for the harness. The `gbrain connect https://brain.acme-co.com/mcp --token <token> --install` lane (see [CLAUDE_CODE.md](../mcp/CLAUDE_CODE.md) / [CODEX.md](../mcp/CODEX.md)) also works with **bearer tokens** (`gbrain auth create <name>`). A token made with `--member <id>` (required on a brain that serves several people, unless you opt out with `--reads-unscoped --yes`) can read and write only; a token made without `--member` has full access, admin included, unless minted with `--scopes`. That is fine for you as the admin and wrong for teammates. The member keys `gbrain setup --serves several` saved under `~/.gbrain/member-keys/` are bearer tokens of the first kind.
 - **Claude Desktop** — remote servers are added through the GUI: **Settings > Integrations**, URL `https://brain.acme-co.com/mcp`. Do **not** put a remote server in `claude_desktop_config.json`; that file only works for local stdio servers and fails silently for remote ones. See [CLAUDE_DESKTOP.md](../mcp/CLAUDE_DESKTOP.md).
 - **ChatGPT** ([CHATGPT.md](../mcp/CHATGPT.md)) and **Perplexity** ([PERPLEXITY.md](../mcp/PERPLEXITY.md)) — both speak OAuth to the server directly, so per-teammate scoping carries into those tools. Perplexity uses the same `client_credentials` clients you registered in Part 5. ChatGPT needs an `authorization_code` (PKCE) client — register one per teammate with the same `--source` / `--federated-read` flags.
 - **OpenClaw / Hermes forks** — if the teammate's own agent runs on a machine with a full local gbrain install, it can use local stdio (`gbrain serve`) against its own brain and reach yours over HTTP MCP like any other remote client.
@@ -485,6 +650,29 @@ Returns a per-source dashboard: when each source last synced, how many pages, ho
 
 The admin dashboard at `https://brain.acme-co.com/admin` shows live request volume, registered OAuth clients, recent activity, and brain stats. Use the admin bootstrap token from Part 4 to log in the first time, then register additional admin users from inside the dashboard.
 
+`gbrain doctor` also warns when access stops reaching people. Each warning gives a count and a few ids, never page content, and a read-only command to look closer. It changes nothing.
+
+```bash
+gbrain doctor --only access_shared_source_unread,access_pages_read_by_nobody,access_disabled_member_credentials
+```
+
+- `access_shared_source_unread`: a source bound to no member holds pages that no enabled member's live key reads, through federation or a source the key lists. Your teammates get nothing from it. Federate it (`gbrain sources federate <id>`) or add it to the keys that should read it ([fixes](../guides/troubleshooting.md#access-reach)).
+- `access_pages_read_by_nobody`: pages no enabled member reads, such as pages a leaver kept to themselves.
+- `access_disabled_member_credentials`: live tokens or OAuth clients still bound to a member you disabled or removed. Every read they make is refused, yet `gbrain auth list` still shows them as active.
+
+`access_shared_source_unread` and `access_disabled_member_credentials` read every member's keys, so they run only on the brain host: a remote `run_doctor` that names either one is refused with the `gbrain doctor --only <check>` command to run there.
+
+### When someone leaves
+
+Switch their member off, then give the pages they kept to themselves to the owner (preview first; nothing is written without `--yes --expect`):
+
+```bash
+gbrain access member disable bob-example
+gbrain access member handover bob-example
+```
+
+Pages they shared with teammates stay as they are, and `--set kept=alice-example` gives their pages to a teammate instead. `gbrain doctor` lists any page no enabled member reads (`access_pages_read_by_nobody`), and any key of theirs that is still live (`access_disabled_member_credentials`): those keys can't read anything, but revoke them anyway with `gbrain auth revoke <name>` or `gbrain auth revoke-client <client_id>` (`gbrain access check --token <name>` shows whom a key is bound to). If they come back, `gbrain access member enable bob-example` turns their keys back on; pages the handover moved stay where it put them until you undo it (`gbrain access member handover bob-example --undo <handover id>`). A member removed with `gbrain access member rm` can't come back: the id is never reused. Details, undo and every choice: [When someone leaves](../guides/member-handover.md).
+
 ### If agents run as containers on the same Docker host
 
 OAuth source scoping only guards the HTTP MCP path. If the brain's Postgres and your teammates' agent runtimes are containers on the same Docker host, make sure the agents can't reach Postgres directly over Docker's default bridge network — a direct DB session skips OAuth entirely. Put Postgres on its own user-defined network, publish it loopback-only if at all, and never hand agent containers a `DATABASE_URL`. The copy-paste operator checklist lives in [docs/mcp/DEPLOY.md — Co-located Docker workloads](../mcp/DEPLOY.md#co-located-docker-workloads-self-hosted-postgres).
@@ -493,13 +681,19 @@ OAuth source scoping only guards the HTTP MCP path. If the brain's Postgres and 
 
 ## Part 13: Cost and speed expectations
 
-Real numbers from the published benchmark. The benchmark ran the then-default ZeroEntropy stack (now deprecated — its hosted API ends 2026-09-04); the current default is Voyage `voyage-4` + `rerank-2.5`, in the same price and latency class:
+Historical numbers from the published benchmark snapshot (2026-05-23,
+v0.40.6.0) were measured on a retired hosted embedding stack, not the current
+Voyage default. Provider identifiers are redacted; original attribution is
+preserved at Git revision `6040075c6cb95be5881cc2e1b76ef7d71f4e5d29`
+(retained on 2026-09-23). The measurements below are unchanged and do not
+establish a supported replacement's latency or throughput. The later
+LongMemEval result is separately dated and labeled.
 
-- **Embedding cost:** the current default (`voyage:voyage-4`) is $0.06 per million tokens; the benchmark's ZeroEntropy stack was $0.05. For comparison, GBrain configured with OpenAI is $0.13.
+- **Embedding cost:** the default (`voyage:voyage-4`) is $0.06 per million tokens; the snapshot's retired hosted stack is $0.05. For comparison, GBrain configured with OpenAI is $0.13.
 - **Ingest speed:** about 22 seconds for a small test corpus of 164 pages on the host machine. For a 10K-page corpus, expect about 20 minutes the first time, then most syncs are incremental and finish in seconds.
 - **Query latency:** about 122 ms median for a `gbrain search`. For comparison, the same query through GBrain with OpenAI takes about 282 ms.
 - **Synthesized-answer latency:** a few seconds, dominated by the Anthropic API.
-- **Retrieval quality:** on the public LongMemEval benchmark, GBrain hits 97.60% recall at the top 5 retrieved sessions, beating the previous published state of the art at 96.6%. On the in-house BrainBench corpus of relational queries, GBrain beats commodity vector retrieval by 38 percentage points, because the graph layer surfaces relationships that vector similarity alone misses.
+- **Retrieval quality:** on the public LongMemEval benchmark (S split, cleaned revision, 470 scored questions), GBrain measures 95.53% session-level `recall_all@5` on its release default path (`voyage:rerank-2.5` on, autocut off) and 93.40% with the reranker off: every gold session inside the top 5 retrieved sessions, retrieval only, no reader model (measured 2026-09-06 at v0.48.4.0 by `gbrain eval longmemeval`; receipts in the sibling gbrain-evals repo and `docs/eval-bench.md`).
 
 Full methodology and per-run receipt JSONs live in [the gbrain-evals repo](https://github.com/garrytan/gbrain-evals/blob/main/docs/benchmarks/2026-05-23-v0.40.6.0-snapshot.md).
 
@@ -511,7 +705,22 @@ For a 25-person company at sustained use, expect about $40 a month in embeddings
 
 ### "My teammate can't see anything"
 
-Check `gbrain auth list` on the host and confirm their client has `--source` set to a source that actually exists. Empty or null `--source` means the client falls through to the `default` source, which probably has no content if you set up three named sources.
+If their key writes to its own source, it reads only the sources its grant lists. To have it also read every shared source, now and later, turn on the read-shared switch on the brain host:
+
+```bash
+gbrain auth rescope --token bot-alice-example --read-shared on
+gbrain auth rescope --client <client_id> --read-shared on   # an OAuth client
+```
+
+Writes stay in the key's own source. Shared means `default` plus every federated source; a guest source is never included, nor another member's own source unless the key is the brain owner's, and private pages and private facts stay closed in every source the key reaches only through the switch. A source you federate later is read on the next request with no re-grant (`gbrain sources federate` names the keys that now read it). `gbrain access check --token bot-alice-example` lists what the key reads now, and `--read-shared off` takes it back to its listed sources.
+
+Otherwise, check `gbrain auth list` on the host and confirm their client has `--source` set to a source that actually exists. Empty or null `--source` means the client falls through to the `default` source, which probably has no content if you set up three named sources. Under Model C, run `gbrain access check --token <their token>` to see what the credential reads, axis by axis, and `gbrain access who-can-read <slug>` for a page they expect: a credential bound to no member, or to one missing from the page's `readable_by` or a folder rule covering it, gets `not_found`.
+
+### "Search says keyword-only. Is it broken?"
+
+Not if you turned embeddings off on purpose. A brain made with `gbrain init --no-embedding` (what `gbrain setup` creates when there is no brain and you don't pass `--providers`) searches by keywords by design. Its search, query, find_experts and recall results don't carry the `[gbrain degraded: …]` stamp or a `degraded_recall` notice. An empty result says the search was keyword-only and that no page the caller can read holds those words within that search's filters, so an agent can honestly answer "no notes on that" for those words in that scope (a synonym or a display name may still match).
+
+A brain with no embedding provider that wasn't turned off on purpose, a brain set up for embeddings but missing its key, an embedding call that timed out and a search arm that failed are still marked degraded, and there an empty result is not proof the notes aren't there. To add semantic search to a keyless brain, run `gbrain embeddings enable --embedding-model <provider:model>` on the host.
 
 ### "Sync is slow and feels stuck"
 

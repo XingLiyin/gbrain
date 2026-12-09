@@ -5,23 +5,12 @@ import { tmpdir } from 'node:os';
 import type { BrainEngine } from '../src/core/engine.ts';
 import { resolveMcpStdioSourceScope } from '../src/mcp/server.ts';
 import { withEnv } from './helpers/with-env.ts';
+import { stubSourceMembers, type StubSourceMemberOptions } from './helpers/source-members-stub.ts';
 
-function makeEngine(registeredSources: string[]): BrainEngine {
+function makeEngine(registeredSources: string[], opts: StubSourceMemberOptions = {}): BrainEngine {
   return {
     kind: 'pglite',
-    executeRaw: async <T>(sql: string, params?: unknown[]): Promise<T[]> => {
-      if (sql.includes('SELECT id FROM sources WHERE id = $1')) {
-        const id = params?.[0];
-        return (typeof id === 'string' && registeredSources.includes(id)
-          ? [{ id } as T]
-          : []);
-      }
-      if (sql.includes('SELECT id, local_path FROM sources')) return [];
-      if (sql.includes('SELECT id, config, archived FROM sources')) {
-        return registeredSources.map(id => ({ id, config: null, archived: false }) as T);
-      }
-      return [];
-    },
+    ...stubSourceMembers(registeredSources.map(id => ({ id })), opts),
     getConfig: async () => null,
   } as unknown as BrainEngine;
 }
@@ -52,7 +41,33 @@ describe('stdio MCP source resolution', () => {
         dir,
       );
 
-      expect(scope).toEqual({ sourceId: 'team-alpha', tier: 'dotfile' });
+      // #5081: an explicit tier carries the explicit-read binding; no source
+      // in this fixture is federated, so it admits only the bound source.
+      expect(scope).toEqual({
+        sourceId: 'team-alpha',
+        tier: 'dotfile',
+        explicitReadBinding: { sourceId: 'team-alpha', via: '.gbrain-source', sourceIds: ['team-alpha'], optedOut: [] },
+      });
+    });
+  });
+
+  test('#5081: a failed admission lookup keeps the resolved pin instead of falling back to default', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gbrain-mcp-source-'));
+    scratchDirs.push(dir);
+    writeSourceDotfile(dir, 'team-alpha');
+    // The dotfile's existence check answers (the first listAllSources); the admission lookup (the next source read, the
+    // active list and then the every-source fallback) fails.
+    let activeListReads = 0;
+    const failing = makeEngine(['default', 'team-alpha'], {
+      fail: member => {
+        if (member === 'listAllSources' && ++activeListReads > 1) return new Error('sources table unavailable');
+        if (member === 'listSourceRecords') return new Error('sources table unavailable');
+        return undefined;
+      },
+    });
+
+    await withEnv({ GBRAIN_SOURCE: undefined }, async () => {
+      expect(await resolveMcpStdioSourceScope(failing, dir)).toEqual({ sourceId: 'team-alpha', tier: 'dotfile' });
     });
   });
 
@@ -67,7 +82,11 @@ describe('stdio MCP source resolution', () => {
         dir,
       );
 
-      expect(scope).toEqual({ sourceId: 'env-source', tier: 'env' });
+      expect(scope).toEqual({
+        sourceId: 'env-source',
+        tier: 'env',
+        explicitReadBinding: { sourceId: 'env-source', via: 'GBRAIN_SOURCE', sourceIds: ['env-source'], optedOut: [] },
+      });
     });
   });
 });

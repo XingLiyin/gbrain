@@ -20,7 +20,7 @@
  */
 
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -227,7 +227,10 @@ describe('runHooks plugin-lane skip (serial: env fixtures)', () => {
     // No `codex mcp add` argv, and no registration-smoke probes either.
     expect(calls.some((c) => c[0] === 'codex')).toBe(false);
     const receipt = readReceipt(join(tmpParent, '.gbrain'));
-    expect(receipt?.registrations?.at(-1)).toEqual({ host: 'codex', scope: 'user', detail: 'plugin-mcp' });
+    // MCP stays plugin-owned, but the SessionEnd hook (memorable wave) is
+    // bootstrap-written even on plugin installs — the receipt records both.
+    expect(receipt?.registrations?.at(-1)).toEqual({ host: 'codex', scope: 'user', detail: 'hooks+plugin-mcp' });
+    expect(existsSync(join(codexHome, 'hooks.json'))).toBe(true);
   }, 30_000);
 
   test('codex + NO plugin → registration argv executes exactly as today (REGRESSION pin)', async () => {
@@ -239,8 +242,60 @@ describe('runHooks plugin-lane skip (serial: env fixtures)', () => {
     expect(r.result).toBe(0);
     const add = calls.find((c) => c[0] === 'codex' && c[1] === 'mcp' && c[2] === 'add');
     expect(add).toBeDefined();
-    expect(add!.join(' ')).toContain('serve --surface full');
+    expect(add!.join(' ')).toContain('serve --surface core');
+    expect(add!.join(' ')).not.toContain('--advertise');
   }, 30_000);
+
+  test('codex + an enabled persona variant (gbrain-coding) → the MCP substep skips too (#7963)', async () => {
+    writeFileSync(join(codexHome, 'config.toml'), '[plugins."gbrain-coding@gbrain"]\nenabled = true\n');
+    const { runner, calls } = makeRunner();
+    const r = await capture(() =>
+      runBootstrap(['hooks', '--workspace', ws, '--harness', 'codex', '--gbrain-bin', process.execPath], { runner }),
+    );
+    expect(r.result).toBe(0);
+    expect(r.out).toContain("the 'gbrain-coding@gbrain' plugin already provides the gbrain MCP server");
+    expect(calls.some((c) => c[0] === 'codex')).toBe(false);
+  }, 30_000);
+
+  test('replacing a registration whose surface cannot be read re-adds it at full, not the default (#7962)', async () => {
+    writeFileSync(join(codexHome, 'config.toml'), '[projects."/tmp/x"]\ntrust_level = "trusted"\n');
+    const calls: string[][] = [];
+    let lastAdd: string[] | null = null;
+    const runner = async (argv: string[]) => {
+      calls.push(argv);
+      if (argv[0] !== 'codex') return { code: 0, stdout: '', stderr: '' };
+      if (argv[2] === 'add') {
+        if (!lastAdd) { lastAdd = argv; return { code: 1, stdout: '', stderr: 'Error: server gbrain already exists' }; }
+        lastAdd = argv;
+        return { code: 0, stdout: '', stderr: '' };
+      }
+      if (argv[2] === 'get') return { code: 0, stdout: calls.some((c) => c[2] === 'remove') ? lastAdd!.join(' ') : 'gbrain\n  transport: stdio\n  command: /opt/elsewhere/gbrain-wrapper\n', stderr: '' };
+      return { code: 0, stdout: '', stderr: '' };
+    };
+    // Codex registers full by default (I1); turn its default back to starter so the re-add's own choice (full) shows.
+    const cfgPath = join(process.env.GBRAIN_HOME!, '.gbrain', 'config.json');
+    const had = existsSync(cfgPath) ? readFileSync(cfgPath, 'utf8') : null;
+    mkdirSync(join(process.env.GBRAIN_HOME!, '.gbrain'), { recursive: true });
+    writeFileSync(cfgPath, JSON.stringify({ ...(had ? JSON.parse(had) : { engine: 'pglite' }), mcp: { default_surface_codex: 'starter' } }));
+    let r: { result: number; out: string; err: string };
+    try {
+      r = await capture(() =>
+        runBootstrap(['hooks', '--workspace', ws, '--harness', 'codex', '--gbrain-bin', process.execPath], { runner }),
+      );
+    } finally {
+      if (had === null) rmSync(cfgPath, { force: true }); else writeFileSync(cfgPath, had);
+    }
+    expect(r.result).toBe(0);
+    const adds = calls.filter((c) => c[0] === 'codex' && c[2] === 'add');
+    expect(adds).toHaveLength(2);
+    expect(adds[0]!.join(' ')).toContain('serve --surface starter');
+    expect(adds[1]!.join(' ')).toContain('serve --surface full');
+  }, 30_000);
+
+  test('hooks --help names the real default surface (#7962)', async () => {
+    const r = await capture(() => runBootstrap(['hooks', '--help']));
+    expect(r.out + r.err).toContain("unless given: Codex --surface core, Claude Code and opencode --surface starter --advertise verbs; config mcp.default_surface_<harness> turns a harness's default; a replaced entry keeps its surface, full when unreadable");
+  });
 
   test('codex + plugin + --mcp-even-if-plugin → registration forced through', async () => {
     writeFileSync(join(codexHome, 'config.toml'), ENABLED_PLUGIN_TOML);

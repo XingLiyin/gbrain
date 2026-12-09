@@ -15,6 +15,12 @@
  *   - synthesize: [EXPENSIVE prefix, annotations, clean `unavailable` with
  *     suggestion when no LLM is configured [c10]
  *   - forget: idempotency (expired:false), not_found with suggestion
+ *   - error-path envelopes [B6]: every error fixture's envelope carries
+ *     protocol_version: 1 + a non-empty suggestion (entity missing name,
+ *     context_pack malformed since, synthesize keyless unavailable — the
+ *     runner's expectErrorCode branch checks code + suggestion only, so the
+ *     protocol_version pin lives here), and a keyless --synthesize runner
+ *     pass exercises the synthesize error arm end-to-end
  *   - writeSingleFact supersession rule [X1] + degraded dedup (embed seam)
  *   - negative conformance self-test [F3]: the runner FAILS a lying server
  *   - fixture mirror drift guard (cases.json === embedded module)
@@ -45,19 +51,21 @@ import {
   __setEmbedTransportForTests,
 } from '../src/core/ai/gateway.ts';
 import { __setUsageLogPathForTests } from '../src/core/verbs/usage-log.ts';
-import { withEnv } from './helpers/with-env.ts';
+import { emptyHome, withEnv } from './helpers/with-env.ts';
+import { LEGACY_EMBEDDING_CONFIG } from './helpers/legacy-embedding-config.ts';
 
 let engine: PGLiteEngine;
 let home: string;
 
 beforeAll(async () => {
+  configureGateway({ ...LEGACY_EMBEDDING_CONFIG, env: {} });
   // Sidecar writes go to a temp file via the test seam — no global env mutation.
   home = mkdtempSync(join(tmpdir(), 'gbrain-verbs-test-'));
   __setUsageLogPathForTests(join(home, 'usage.jsonl'));
   engine = new PGLiteEngine();
   await engine.connect({});
   await engine.initSchema();
-});
+}, 60_000);
 
 afterAll(async () => {
   await engine.disconnect();
@@ -72,10 +80,14 @@ afterAll(async () => {
   __setChatTransportForTests(null);
   __setEmbedTransportForTests(null);
   try { rmSync(home, { recursive: true, force: true }); } catch { /* best-effort */ }
-});
+}, 60_000);
 
 beforeEach(async () => {
   await resetPgliteState(engine);
+  // This suite's default contract is keyless. A previous file (or one of the
+  // deterministic-embedder cases below) must not leave fake credentials active
+  // after the transport seam is cleared. Individual cases opt in explicitly.
+  configureGateway({ ...LEGACY_EMBEDDING_CONFIG, env: {} });
   __setChatTransportForTests(null);
   __setEmbedTransportForTests(null);
 });
@@ -101,12 +113,21 @@ async function callRemote(name: string, params: Record<string, unknown>) {
   return { isError: res.isError === true, body: JSON.parse(res.content[0].text) };
 }
 
-async function seedEntityPage(slug: string, title: string, body = 'A synthetic test entity.') {
+async function seedPage(
+  slug: string,
+  title: string,
+  type: string,
+  body = 'Synthetic test content.',
+) {
   const put = operationsByName['put_page'];
   await put.handler(localCtx(), {
     slug,
-    content: `---\ntitle: ${title}\ntype: person\n---\n\n# ${title}\n\n${body}\n`,
+    content: `---\ntitle: ${title}\ntype: ${type}\n---\n\n# ${title}\n\n${body}\n`,
   });
+}
+
+async function seedEntityPage(slug: string, title: string, body = 'A synthetic test entity.') {
+  await seedPage(slug, title, 'person', body);
 }
 
 describe('recall — G1B superset + budget packing', () => {
@@ -172,6 +193,32 @@ describe('recall — G1B superset + budget packing', () => {
 });
 
 describe('remember — contract behavior', () => {
+  it("kind enum is frozen at the 5 protocol kinds — 'idea' is extractor/DB-only", () => {
+    // docs/protocol/MEMORY_VERBS_v1.md:39-41 — the remember verb's kind enum
+    // is a frozen protocol surface. The extractor/DB taxonomy gained 'idea'
+    // (engine.ts FactKind, migration v145); the protocol enum MUST NOT.
+    const kindEnum = operationsByName['remember'].params?.kind?.enum ?? [];
+    expect(kindEnum).toEqual(['event', 'preference', 'commitment', 'belief', 'fact']);
+    expect(kindEnum).not.toContain('idea');
+  });
+
+  it("recall's RESPONSE kind enum admits 'idea' — the reader must not be told a lie", () => {
+    // The INPUT freeze above is the protocol contract (a caller cannot WRITE
+    // an idea through the verb). The response side describes what the system
+    // actually RETURNS: the extractor and the facts table carry 'idea', so a
+    // stored idea fact flows back through recall. A response schema omitting
+    // it would declare a contract the system itself violates. Widening a
+    // response enum is strictly permissive for consumers.
+    const { RESPONSE_SCHEMAS } = require('../src/core/verbs.ts') as {
+      RESPONSE_SCHEMAS: Record<string, Record<string, unknown>>;
+    };
+    const facts = ((RESPONSE_SCHEMAS.recall as Record<string, Record<string, Record<string, unknown>>>)
+      .properties?.facts) as Record<string, Record<string, Record<string, Record<string, unknown>>>>;
+    const kindEnum = facts?.items?.properties?.kind?.enum as string[] | undefined;
+    expect(kindEnum).toEqual(['event', 'preference', 'commitment', 'belief', 'fact', 'idea']);
+    // ...while the remember INPUT enum stays frozen at five (asserted above).
+  });
+
   it('rejects empty provenance with provenance_required + a populated suggestion', async () => {
     const { isError, body } = await callRemote('remember', { fact: 'x', provenance: '   ' });
     expect(isError).toBe(true);
@@ -181,6 +228,14 @@ describe('remember — contract behavior', () => {
     expect(body.protocol_version).toBe(1);
   });
 
+  it('an argument-less remember (a tool call cut off at the output limit) stays invalid_params and says so', async () => {
+    const { isError, body } = await callRemote('remember', {});
+    expect(isError).toBe(true);
+    expect(body.error).toBe('invalid_params');
+    expect(body.suggestion).toContain('output-token limit');
+    expect(body.suggestion).toContain('items');
+  });
+
   it('rejects ISO-8601 duration ttl (P30D) with a self-correcting suggestion', async () => {
     const { isError, body } = await callRemote('remember', {
       fact: 'ttl trap', provenance: 'test', ttl: 'P30D',
@@ -188,6 +243,17 @@ describe('remember — contract behavior', () => {
     expect(isError).toBe(true);
     expect(body.error).toBe('invalid_params');
     expect(body.suggestion).toContain('30d');
+  });
+
+  it('treats a null-like entity STRING ("null") as absent — never entity_slug=\'null\' (#4755)', async () => {
+    // LLM callers emit the literal token "null" for subjectless statements;
+    // it means what omitting the param means.
+    const { isError, body } = await callRemote('remember', {
+      fact: 'a gap statement with no subject', provenance: 'test', entity: 'null',
+    });
+    expect(isError).toBe(false);
+    expect(body.status).toBe('inserted');
+    expect(body.entity_slug).toBe(null);
   });
 
   it('accepts duration ttl and returns a future ISO valid_until; echoes null entity_slug', async () => {
@@ -219,6 +285,66 @@ describe('remember — contract behavior', () => {
 });
 
 describe('entity — card, arms, zero LLM', () => {
+  it('prefers an entity page when a newer conversation has the same exact title', async () => {
+    await seedEntityPage('people/jordan-example', 'Jordan Example');
+    await seedPage(
+      'conversations/jordan-example-session',
+      'Jordan Example',
+      'conversation',
+      'A newer conversation transcript with the same title.',
+    );
+    await engine.executeRaw(
+      `UPDATE pages
+          SET updated_at = CASE slug
+            WHEN 'people/jordan-example' THEN '2026-01-01T00:00:00Z'::timestamptz
+            ELSE '2026-02-01T00:00:00Z'::timestamptz
+          END
+        WHERE source_id = 'default'
+          AND slug IN ('people/jordan-example', 'conversations/jordan-example-session')`,
+    );
+
+    const { isError, body } = await callRemote('entity', { name: 'Jordan Example' });
+    expect(isError).toBe(false);
+    expect(body.card.entity.slug).toBe('people/jordan-example');
+    expect(body.suggestions).toContainEqual(expect.objectContaining({
+      slug: 'conversations/jordan-example-session',
+    }));
+  });
+
+  it('keeps an explicit namespaced slug above an entity-shaped exact-title collision', async () => {
+    await seedPage('notes/exact-target', 'Operational Runbook', 'note');
+    await seedEntityPage('people/slug-shaped-title', 'notes/exact-target');
+    await engine.executeRaw(
+      `UPDATE pages
+          SET updated_at = CASE slug
+            WHEN 'notes/exact-target' THEN '2026-01-01T00:00:00Z'::timestamptz
+            ELSE '2026-02-01T00:00:00Z'::timestamptz
+          END
+        WHERE source_id = 'default'
+          AND slug IN ('notes/exact-target', 'people/slug-shaped-title')`,
+    );
+
+    const { body } = await callRemote('entity', { name: 'notes/exact-target' });
+    expect(body.card.entity.slug).toBe('notes/exact-target');
+  });
+
+  it('keeps an explicit alias above entity-type preference', async () => {
+    await seedEntityPage('people/alias-title-collision', 'Jordan Alias');
+    await seedPage('notes/alias-target', 'Archived Context', 'note');
+    await engine.setPageAliases('notes/alias-target', 'default', ['jordan alias']);
+
+    const { body } = await callRemote('entity', { name: 'Jordan Alias' });
+    expect(body.card.entity.slug).toBe('notes/alias-target');
+  });
+
+  it('retains a non-entity exact-title page as the fallback when no entity page exists', async () => {
+    await seedPage('notes/release-checklist', 'Release Checklist', 'note');
+
+    const { body } = await callRemote('entity', { name: 'Release Checklist' });
+    expect(body.found).toBe(true);
+    expect(body.card.entity.slug).toBe('notes/release-checklist');
+  });
+
   it('resolves an exact namespaced slug to a schema-valid card with the chat gateway rigged to throw', async () => {
     __setChatTransportForTests(() => {
       throw new Error('entity must NEVER call the chat LLM');
@@ -284,6 +410,16 @@ describe('entity — card, arms, zero LLM', () => {
     expect(body.card.backlink_count).toBe(0);
   });
 
+  it('[B6] missing required name is invalid_params with protocol_version 1 + a populated suggestion', async () => {
+    const { isError, body } = await callRemote('entity', {});
+    expect(isError).toBe(true);
+    expect(body.error).toBe('invalid_params');
+    expect(body.protocol_version).toBe(1);
+    expect(typeof body.suggestion).toBe('string');
+    expect(body.suggestion.trim().length).toBeGreaterThan(0);
+    expect(validateAgainstSchema(body, ERROR_SCHEMA)).toEqual([]);
+  });
+
   it('remote card never carries private commitment facts (fence test)', async () => {
     await seedEntityPage('people/fence-test', 'Fence Test Person');
     await callRemote('remember', {
@@ -293,6 +429,84 @@ describe('entity — card, arms, zero LLM', () => {
     const { body } = await callRemote('entity', { name: 'people/fence-test' });
     expect(body.found).toBe(true);
     expect(JSON.stringify(body.card.open_threads)).not.toContain('PRIVATE-SENTINEL');
+  });
+
+  it('active_fact_count is exact beyond the fetch cap, source-scoped, and visibility-scoped', async () => {
+    // Pre-fix, active_fact_count was facts.length under a 100-row fetch cap,
+    // so entities with more facts silently reported 100.
+    await seedEntityPage('people/count-truth-test', 'Count Truth Test Person');
+    await engine.executeRaw(
+      `INSERT INTO facts
+         (source_id, entity_slug, fact, kind, visibility, notability, valid_from, source, confidence, created_at)
+       SELECT 'default', 'people/count-truth-test', 'world fact ' || gs::text,
+              'fact', 'world', 'medium', NOW(), 'conformance-seed', 1.0, NOW()
+         FROM generate_series(1, 125) gs`,
+      [],
+    );
+    await engine.insertFact(
+      {
+        fact: 'PRIVATE-COUNT-SENTINEL fact',
+        kind: 'fact',
+        entity_slug: 'people/count-truth-test',
+        visibility: 'private',
+        source: 'conformance-seed',
+      },
+      { source_id: 'default' },
+    );
+    // A same-slug fact in a foreign source must never inflate the count.
+    await engine.executeRaw(
+      `INSERT INTO sources (id, name, config) VALUES ('other', 'other-tenant', '{}'::jsonb)
+       ON CONFLICT (id) DO NOTHING`,
+      [],
+    );
+    await engine.insertFact(
+      {
+        fact: 'FOREIGN-SOURCE-SENTINEL fact',
+        kind: 'fact',
+        entity_slug: 'people/count-truth-test',
+        visibility: 'world',
+        source: 'conformance-seed',
+      },
+      { source_id: 'other' },
+    );
+
+    // Remote: world-only — the 125 seeded world facts, exactly.
+    const remote = await callRemote('entity', { name: 'people/count-truth-test' });
+    expect(remote.body.card.active_fact_count).toBe(125);
+
+    // Local: private rows count too (126); foreign source never does.
+    const local = await operationsByName.entity.handler(localCtx(), { name: 'people/count-truth-test' });
+    expect((local as { card: { active_fact_count: number } }).card.active_fact_count).toBe(126);
+  });
+
+  it('timeline dates honor the string|null card contract in-process (PGLite returns Date objects)', async () => {
+    // The frozen RESPONSE_SCHEMAS type last_timeline_date and thread dates as
+    // string|null, but PGLite returns a Date object for the DATE column. The
+    // JSON wire hides this (Date.toJSON), so pin the IN-PROCESS card that
+    // local consumers (loops, CLI rendering) read directly.
+    await seedEntityPage('people/date-contract-test', 'Date Contract Test Person');
+    await engine.addTimelineEntry(
+      'people/date-contract-test',
+      {
+        date: new Date().toISOString().slice(0, 10),
+        source: 'conformance-seed',
+        summary: 'Recent event inside the open-thread window',
+      },
+      { sourceId: 'default' },
+    );
+
+    const res = await operationsByName.entity.handler(localCtx(), { name: 'people/date-contract-test' }) as {
+      card: {
+        last_touched: { last_timeline_date: unknown };
+        open_threads: Array<{ kind: string; date: unknown }>;
+      };
+    };
+    expect(typeof res.card.last_touched.last_timeline_date).toBe('string');
+    const recent = res.card.open_threads.find(t => t.kind === 'recent_event');
+    expect(recent).toBeDefined();
+    for (const t of res.card.open_threads) {
+      expect(t.date === null || typeof t.date === 'string').toBe(true);
+    }
   });
 });
 
@@ -337,6 +551,38 @@ describe('synthesize — marked expensive + unavailable conversion [c10]', () =>
     expect(Array.isArray(body.warnings)).toBe(true);
     const violations = validateAgainstSchema(body, RESPONSE_SCHEMAS.synthesize);
     expect(violations).toEqual([]);
+  });
+
+  it('[B6/c10] keyless synthesize is a clean unavailable error with protocol_version 1 + a populated suggestion', async () => {
+    // Forced-keyless hermetically: clear the module-global gateway (a prior
+    // configureGateway env snapshot would satisfy resolveAnthropicKey), drop
+    // the env var, and point GBRAIN_HOME at an empty dir so a dev machine's
+    // real ~/.gbrain/config.json key can't flip the assertion (see emptyHome).
+    resetGateway();
+    const { isError, body } = await withEnv(
+      { ANTHROPIC_API_KEY: undefined, GBRAIN_HOME: emptyHome() },
+      async () => callRemote('synthesize', { question: 'keyless error-path probe' }),
+    );
+    expect(isError).toBe(true);
+    expect(body.error).toBe('unavailable');
+    expect(body.protocol_version).toBe(1);
+    expect(typeof body.suggestion).toBe('string');
+    expect(body.suggestion.trim().length).toBeGreaterThan(0);
+    expect(validateAgainstSchema(body, ERROR_SCHEMA)).toEqual([]);
+  });
+});
+
+describe('context_pack — error-path envelope [B6]', () => {
+  it('malformed since is invalid_params with protocol_version 1 + an ISO 8601 fix in the suggestion', async () => {
+    const { isError, body } = await callRemote('context_pack', {
+      entities: 'people/nobody-here',
+      since: 'not-a-timestamp',
+    });
+    expect(isError).toBe(true);
+    expect(body.error).toBe('invalid_params');
+    expect(body.protocol_version).toBe(1);
+    expect(body.suggestion).toContain('ISO 8601');
+    expect(validateAgainstSchema(body, ERROR_SCHEMA)).toEqual([]);
   });
 });
 
@@ -444,6 +690,11 @@ describe('writeSingleFact — supersession rule [X1] + degraded dedup', () => {
 
   it('near-duplicate with changed text and same kind SUPERSEDES; identical text is a duplicate', async () => {
     installDeterministicEmbedder();
+    // Calibrate the deterministic test embedder: an uncalibrated model never supersedes by cosine (supersession-threshold.ts).
+    await engine.setConfig('facts.supersession_thresholds', JSON.stringify({ 'openai:text-embedding-3-small@1536': 0.95 }));
+    // #5504: an entity the resolver can only slugify is stored with entity_slug NULL, and a NULL-entity fact dedups
+    // by exact fingerprint only (candidate lookup is entity-keyed), so the supersession rule needs a live entity page.
+    await seedEntityPage('people/supersede-test', 'Supersede Test');
     const a = await writeSingleFact(engine, 'default', {
       fact: 'SUPERSEDE-PAIR alice works at acme-example',
       provenance: 'test', entity: 'people/supersede-test', kind: 'fact',
@@ -472,10 +723,12 @@ describe('writeSingleFact — supersession rule [X1] + degraded dedup', () => {
   });
 
   it('reports degraded_dedup when no embedding provider is configured', async () => {
-    const r = await writeSingleFact(engine, 'default', {
-      fact: 'a fact written with no embedding provider',
-      provenance: 'test', entity: 'people/degraded-test',
-    });
+    const r = await withNoEmbeddingProvider(() =>
+      writeSingleFact(engine, 'default', {
+        fact: 'a fact written with no embedding provider',
+        provenance: 'test', entity: 'people/degraded-test',
+      }),
+    );
     expect(r.status).toBe('inserted');
     expect(r.degraded_dedup).toBe(true);
   });
@@ -502,38 +755,274 @@ describe('conformance runner — negative self-test [F3]', () => {
 
   it('a certifier that cannot fail certifies nothing: missing fields, bad enums, wrong id types all flag', async () => {
     // Mutation 1: remember drops the required `status` field.
-    const r1 = await runConformance(
-      lyingClient((verb, body) => (verb === 'remember' ? (({ status: _s, ...rest }) => rest)(body as { status?: unknown } & Record<string, unknown>) : body)),
-      { marker: 'neg1' },
+    const r1 = await withNoEmbeddingProvider(() =>
+      runConformance(
+        lyingClient((verb, body) => (verb === 'remember' ? (({ status: _s, ...rest }) => rest)(body as { status?: unknown } & Record<string, unknown>) : body)),
+        { marker: 'neg1' },
+      ),
     );
     expect(r1.ok).toBe(false);
 
     // Mutation 2: remember returns an out-of-enum status.
-    const r2 = await runConformance(
-      lyingClient((verb, body) => (verb === 'remember' ? { ...body, status: 'absorbed' } : body)),
-      { marker: 'neg2' },
+    const r2 = await withNoEmbeddingProvider(() =>
+      runConformance(
+        lyingClient((verb, body) => (verb === 'remember' ? { ...body, status: 'absorbed' } : body)),
+        { marker: 'neg2' },
+      ),
     );
     expect(r2.ok).toBe(false);
 
     // Mutation 3: recall re-types fact_id to a number (the opaque-string mandate [T4]).
-    const r3 = await runConformance(
-      lyingClient((verb, body) => {
-        if (verb !== 'recall' || !Array.isArray((body as { facts?: unknown[] }).facts)) return body;
-        return {
-          ...body,
-          facts: (body.facts as Array<Record<string, unknown>>).map(f => ({ ...f, fact_id: Number(f.fact_id) })),
-        };
-      }),
-      { marker: 'neg3' },
+    const r3 = await withNoEmbeddingProvider(() =>
+      runConformance(
+        lyingClient((verb, body) => {
+          if (verb !== 'recall' || !Array.isArray((body as { facts?: unknown[] }).facts)) return body;
+          return {
+            ...body,
+            facts: (body.facts as Array<Record<string, unknown>>).map(f => ({ ...f, fact_id: Number(f.fact_id) })),
+          };
+        }),
+        { marker: 'neg3' },
+      ),
     );
     expect(r3.ok).toBe(false);
 
     // Honest server passes (sanity: the failures above are the mutations' doing).
-    const honest = await runConformance(lyingClient((_v, b) => b), { marker: 'pos1' });
+    const honest = await withNoEmbeddingProvider(() =>
+      runConformance(lyingClient((_v, b) => b), { marker: 'pos1' }),
+    );
     const failures = honest.results.filter(r => r.status === 'fail');
     expect(failures).toEqual([]);
   }, 20_000); // v0.45.7: two full runConformance passes now exercise 7 verbs;
+
+  it('removes what it seeded: forgets its world fact and soft-deletes the synthetic conformance page', async () => {
+    const report = await withNoEmbeddingProvider(() =>
+      runConformance(lyingClient((_v, b) => b), { marker: 'cleanup1' }),
+    );
+    expect(report.results.filter(r => r.status === 'fail')).toEqual([]);
+    expect((report as { cleanup?: { page: string; facts_forgotten: number } }).cleanup).toMatchObject({
+      page: 'deleted',
+      facts_forgotten: 1,
+    });
+    const live = await dispatchToolCall(engine, 'get_page', { slug: 'people/conformance-cleanup1' }, {
+      remote: true, takesHoldersAllowList: ['world'], sourceId: 'default',
+    });
+    expect(live.isError).toBe(true);
+    const recall = await dispatchToolCall(engine, 'recall', { entity: 'people/conformance-cleanup1' }, {
+      remote: true, takesHoldersAllowList: ['world'], sourceId: 'default',
+    });
+    expect(JSON.parse(recall.content[0].text).total).toBe(0);
+  }, 20_000);
+
+  it('cleanup preserves OCC: refuses to delete if another writer edited the seeded page mid-run', async () => {
+    let tampered = false;
+    const baseClient = lyingClient((_v, b) => b);
+    const racedClient: ConformanceClient = {
+      listTools: () => baseClient.listTools(),
+      callTool: async (name, params) => {
+        if (name === 'delete_page' && !tampered) {
+          tampered = true;
+          const got = await dispatchToolCall(engine, 'get_page', { slug: 'people/conformance-cleanup2' }, {
+            remote: true, takesHoldersAllowList: ['world'], sourceId: 'default',
+          });
+          const rev = (JSON.parse(got.content[0].text) as { revision: string }).revision;
+          await dispatchToolCall(engine, 'put_page', {
+            request_id: crypto.randomUUID(),
+            slug: 'people/conformance-cleanup2',
+            expected_revision: rev,
+            content: '---\ntitle: Concurrent Edit\ntype: person\n---\n# Concurrent Edit\n',
+          }, { remote: true, takesHoldersAllowList: ['world'], sourceId: 'default' });
+        }
+        return baseClient.callTool(name, params);
+      },
+    };
+    const report = await withNoEmbeddingProvider(() =>
+      runConformance(racedClient, { marker: 'cleanup2' }),
+    );
+    expect(report.ok).toBe(true);
+    expect((report as { cleanup?: { page: string } }).cleanup?.page).toBe('failed');
+    const live = await dispatchToolCall(engine, 'get_page', { slug: 'people/conformance-cleanup2' }, {
+      remote: true, takesHoldersAllowList: ['world'], sourceId: 'default',
+    });
+    expect(live.isError).not.toBe(true);
+  }, 20_000);
+
+  it('cleanup preserves a concurrent edit appended immediately before cleanup starts (before cleanup forget)', async () => {
+    let tampered = false;
+    let forgetCalls = 0;
+    const baseClient = lyingClient((_v, b) => b);
+    const racedBeforeCleanup: ConformanceClient = {
+      listTools: () => baseClient.listTools(),
+      callTool: async (name, params) => {
+        if (name === 'forget') forgetCalls++;
+        // Inject the concurrent edit right before cleanup runs (after the 3 fixture forget calls complete).
+        const isCleanupCall = (name === 'delete_page' || (name === 'forget' && forgetCalls > 3));
+        if (isCleanupCall && !tampered) {
+          tampered = true;
+          const got = await dispatchToolCall(engine, 'get_page', { slug: 'people/conformance-cleanup3' }, {
+            remote: true, takesHoldersAllowList: ['world'], sourceId: 'default',
+          });
+          const rev = (JSON.parse(got.content[0].text) as { revision: string }).revision;
+          await dispatchToolCall(engine, 'put_page', {
+            request_id: crypto.randomUUID(),
+            slug: 'people/conformance-cleanup3',
+            expected_revision: rev,
+            content: '---\ntitle: Concurrent Pre-Cleanup Edit\ntype: person\n---\n# Concurrent Pre-Cleanup Edit\nImportant user note.\n',
+          }, { remote: true, takesHoldersAllowList: ['world'], sourceId: 'default' });
+        }
+        return baseClient.callTool(name, params);
+      },
+    };
+    const report = await withNoEmbeddingProvider(() =>
+      runConformance(racedBeforeCleanup, { marker: 'cleanup3' }),
+    );
+    expect(report.ok).toBe(true);
+    expect(report.cleanup.page).toBe('failed');
+    const live = await dispatchToolCall(engine, 'get_page', { slug: 'people/conformance-cleanup3' }, {
+      remote: true, takesHoldersAllowList: ['world'], sourceId: 'default',
+    });
+    expect(live.isError).not.toBe(true);
+    expect(live.content[0].text).toContain('Important user note.');
+  }, 20_000);
+
+  it('cleanup reports pending when delete_page or forget is deferred behind a refresh', async () => {
+    const baseClient = lyingClient((_v, b) => b);
+    let seenDelete = false;
+    let forgetCalls = 0;
+    const pendingClient: ConformanceClient = {
+      listTools: () => baseClient.listTools(),
+      callTool: async (name, params) => {
+        if (name === 'forget') forgetCalls++;
+        if (name === 'delete_page') {
+          seenDelete = true;
+          return { isError: false, text: JSON.stringify({ status: 'pending', request_id: 'req-del-1' }) };
+        }
+        if (name === 'forget' && (seenDelete || forgetCalls > 3)) {
+          return { isError: false, text: JSON.stringify({ status: 'pending', request_id: 'req-fgt-1' }) };
+        }
+        return baseClient.callTool(name, params);
+      },
+    };
+    const report = await withNoEmbeddingProvider(() =>
+      runConformance(pendingClient, { marker: 'cleanup4' }),
+    );
+    expect(report.ok).toBe(true);
+    expect(report.cleanup.page).toBe('pending');
+    expect(report.cleanup.facts_forgotten).toBe(0);
+    expect(report.cleanup.detail).toContain('req-del-1');
+    expect(report.cleanup.detail).toContain('req-fgt-1');
+  }, 20_000);
+
+  it('cleanup preserves a concurrent edit written after seeding and before fixture remember calls', async () => {
+    let tampered = false;
+    const baseClient = lyingClient((_v, b) => b);
+    const racedBeforeRemember: ConformanceClient = {
+      listTools: () => baseClient.listTools(),
+      callTool: async (name, params) => {
+        const res = await baseClient.callTool(name, params);
+        if (name === 'put_page' && !tampered && !res.isError) {
+          tampered = true;
+          const rev = (JSON.parse(res.text) as { revision: string }).revision;
+          await dispatchToolCall(engine, 'put_page', {
+            request_id: crypto.randomUUID(),
+            slug: 'people/conformance-cleanup5',
+            expected_revision: rev,
+            content: '---\ntitle: Conformance cleanup5\ntype: person\n---\n\n# Conformance cleanup5\n\nSynthetic entity for a MEMORY_VERBS conformance run.\n\nConcurrent user paragraph.\n',
+          }, { remote: true, takesHoldersAllowList: ['world'], sourceId: 'default' });
+        }
+        return res;
+      },
+    };
+    const report = await withNoEmbeddingProvider(() =>
+      runConformance(racedBeforeRemember, { marker: 'cleanup5' }),
+    );
+    expect(report.ok).toBe(true);
+    expect(report.cleanup.page).toBe('failed');
+    const live = await dispatchToolCall(engine, 'get_page', { slug: 'people/conformance-cleanup5' }, {
+      remote: true, takesHoldersAllowList: ['world'], sourceId: 'default',
+    });
+    expect(live.isError).not.toBe(true);
+    expect(live.content[0].text).toContain('Concurrent user paragraph.');
+  }, 20_000);
+
+  it('cleanup reports pending with request id when the initial seed put_page is deferred', async () => {
+    const baseClient = lyingClient((_v, b) => b);
+    const deferredSeedClient: ConformanceClient = {
+      listTools: () => baseClient.listTools(),
+      callTool: async (name, params) => {
+        if (name === 'put_page') {
+          return { isError: false, text: JSON.stringify({ status: 'pending', request_id: 'req-seed-1' }) };
+        }
+        return baseClient.callTool(name, params);
+      },
+    };
+    const report = await withNoEmbeddingProvider(() =>
+      runConformance(deferredSeedClient, { marker: 'cleanup6' }),
+    );
+    expect(report.ok).toBe(true);
+    expect(report.cleanup.page).toBe('seed_pending');
+    expect(report.cleanup.detail).toContain('req-seed-1');
+    expect(report.cleanup.detail).toContain('people/conformance-cleanup6');
+  }, 20_000);
+
+  it('cleanup never forgets an existing pre-run fact when remember returns status: duplicate', async () => {
+    const baseClient = lyingClient((_v, b) => b);
+    const forgottenIds: string[] = [];
+    let firstWorldFactId: string | undefined;
+    const duplicateFactClient: ConformanceClient = {
+      listTools: () => baseClient.listTools(),
+      callTool: async (name, params) => {
+        const res = await baseClient.callTool(name, params);
+        if (name === 'remember' && !res.isError && params.kind === 'fact' && !firstWorldFactId) {
+          const parsed = JSON.parse(res.text) as Record<string, unknown>;
+          firstWorldFactId = String(parsed.id);
+          return { isError: false, text: JSON.stringify({ ...parsed, status: 'duplicate' }) };
+        }
+        if (name === 'forget') {
+          forgottenIds.push(String(params.id ?? params.fact_id ?? ''));
+        }
+        return res;
+      },
+    };
+    const report = await withNoEmbeddingProvider(() =>
+      runConformance(duplicateFactClient, { marker: 'cleanup7' }),
+    );
+    expect(report.ok).toBe(true);
+    expect(firstWorldFactId).toBeDefined();
+    expect(forgottenIds).not.toContain(firstWorldFactId!);
+    expect(report.cleanup.facts_forgotten).toBe(0);
+  }, 20_000);
   // the default 5s budget flakes under the parallel shard runner (red-team F6).
+
+  it('[B6] keyless self-cert with --synthesize passes via the unavailable error arm (cases run, never skip)', async () => {
+    // The synthesize fixtures are dual-mode (keyed servers answer, keyless
+    // servers must return the clean `unavailable` envelope). This run is the
+    // CI assertion of the ERROR arm: forced keyless (no gateway, no env key,
+    // empty config home — the chat transport seam is cleared by beforeEach)
+    // with the cost gate OPEN, both synthesize cases must EXECUTE and pass
+    // through the runner's unavailable+suggestion+ERROR_SCHEMA checks.
+    resetGateway();
+    const honest: ConformanceClient = {
+      listTools: async () =>
+        VERB_NAMES.map(name => ({
+          name,
+          description: name === 'synthesize' ? '[EXPENSIVE / SLOW] x' : `MEMORY VERB (v1): ${name}`,
+        })),
+      callTool: async (name, params) => {
+        const res = await dispatchToolCall(engine, name, params, {
+          remote: true, takesHoldersAllowList: ['world'], sourceId: 'default',
+        });
+        return { isError: res.isError, text: res.content[0].text };
+      },
+    };
+    const r = await withEnv({ ANTHROPIC_API_KEY: undefined, GBRAIN_HOME: emptyHome() }, async () =>
+      runConformance(honest, { marker: `keyless-${Date.now().toString(36)}`, synthesize: true }),
+    );
+    expect(r.results.filter(x => x.status === 'fail')).toEqual([]);
+    const synth = r.results.filter(x => x.verb === 'synthesize' && !x.name.startsWith('tools/list') && !x.name.startsWith('synthesize is marked'));
+    expect(synth.length).toBeGreaterThanOrEqual(2);
+    expect(synth.every(x => x.status === 'pass')).toBe(true);
+  }, 20_000);
 });
 
 describe('fixture mirror + surface invariants', () => {
@@ -568,7 +1057,9 @@ describe('fixture mirror + surface invariants', () => {
         return { isError: res.isError, text: res.content[0].text };
       },
     };
-    const r = await runConformance(fiveVerbClient, { marker: `five-${Date.now()}` });
+    const r = await withNoEmbeddingProvider(() =>
+      runConformance(fiveVerbClient, { marker: `five-${Date.now()}` }),
+    );
     // The additive verbs must appear ONLY as skips — never executed, never failed.
     const additive = r.results.filter((x) => x.verb === 'context_pack' || x.verb === 'delta');
     expect(additive.length).toBeGreaterThan(0);
@@ -580,3 +1071,24 @@ describe('fixture mirror + surface invariants', () => {
     expect(advertFails).toEqual([]);
   });
 });
+
+function withNoEmbeddingProvider<T>(fn: () => T | Promise<T>): Promise<T> {
+  return withEnv(
+    {
+      GBRAIN_HOME: emptyHome(),
+      OPENAI_API_KEY: undefined,
+      VOYAGE_API_KEY: undefined,
+      GOOGLE_GENERATIVE_AI_API_KEY: undefined,
+    },
+    async () => {
+      resetGateway();
+      __setEmbedTransportForTests(null);
+      try {
+        return await fn();
+      } finally {
+        resetGateway();
+        __setEmbedTransportForTests(null);
+      }
+    },
+  );
+}

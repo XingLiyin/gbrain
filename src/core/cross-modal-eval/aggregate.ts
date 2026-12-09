@@ -57,8 +57,8 @@ export interface AggregateResult {
   verdictMessage: string;
 }
 
-const PASS_MEAN_THRESHOLD = 7;
-const PASS_FLOOR_THRESHOLD = 5;
+export const PASS_MEAN_THRESHOLD = 7;
+export const PASS_FLOOR_THRESHOLD = 5;
 const MIN_SUCCESSES_FOR_VERDICT = 2;
 const TOP_IMPROVEMENTS_CAP = 10;
 const DEDUP_PREFIX_LEN = 40;
@@ -91,7 +91,8 @@ export function aggregate(input: AggregateInput): AggregateResult {
   for (const s of successes) {
     if (s.ok) {
       for (const dim of Object.keys(s.parsed.scores)) {
-        allDimNames.add(dim);
+        const normalized = normalizeDimensionName(dim);
+        if (normalized) allDimNames.add(normalized);
       }
     }
   }
@@ -99,7 +100,8 @@ export function aggregate(input: AggregateInput): AggregateResult {
     const scores: number[] = [];
     for (const s of successes) {
       if (s.ok) {
-        const entry = s.parsed.scores[dim];
+        const entry = Object.entries(s.parsed.scores)
+          .find(([name]) => normalizeDimensionName(name) === dim)?.[1];
         if (entry && Number.isFinite(entry.score)) scores.push(entry.score);
       }
     }
@@ -117,7 +119,7 @@ export function aggregate(input: AggregateInput): AggregateResult {
     dimRolls.length > 0
       ? round1(dimRolls.reduce((a, b) => a + b.mean, 0) / dimRolls.length)
       : 0;
-  const allDimsPass = dimRolls.every(d => !d.failReason);
+  const allDimsPass = dimRolls.length > 0 && dimRolls.every(d => !d.failReason);
   const verdict: 'pass' | 'fail' = allDimsPass ? 'pass' : 'fail';
 
   const topImprovements = dedupImprovements(
@@ -140,6 +142,10 @@ export function aggregate(input: AggregateInput): AggregateResult {
     errors,
     verdictMessage,
   };
+}
+
+function normalizeDimensionName(name: string): string {
+  return name.trim().toLowerCase();
 }
 
 function describeFailure(

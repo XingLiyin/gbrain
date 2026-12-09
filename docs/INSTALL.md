@@ -1,91 +1,117 @@
 # Install
 
-**Recommended door: the agent bootstrap.** Open your agent (Codex, Claude Code,
-or any harness) in the folder that will become its home and paste the block
-from the [README's install section](../README.md) — the agent fetches
-`BOOTSTRAP_FOR_AGENTS.md` from the `latest-stable` tag, installs the CLI,
-initializes a local PGLite brain, wires MCP, and isn't done until
-`gbrain bootstrap verify` exits 0. Full contract, security posture, and
-uninstall: [docs/guides/bootstrap.md](guides/bootstrap.md).
+> [!TIP]
+> **Fastest: hosted GBrain at [gbrain.io](https://gbrain.io), for any harness.** Create a workspace at [gbrain.io](https://gbrain.io), then connect your client over HTTPS MCP and approve the browser OAuth prompt ([one-click Claude/Cursor links](mcp/README.md#one-click-client-links); [ChatGPT](mcp/CHATGPT.md) · [OpenClaw](mcp/OPENCLAW.md#remote-brain-openclaws-mcp-client-over-https) · [Hermes](mcp/HERMES.md)).
+>
+> ```bash
+> # Claude Code (skips if a gbrain MCP entry already exists)
+> claude mcp get gbrain >/dev/null 2>&1 || claude mcp add --transport http --scope user gbrain https://gbrain.io/mcp
+>
+> # Codex (skips if a gbrain MCP entry already exists)
+> codex mcp get gbrain >/dev/null 2>&1 || codex mcp add gbrain --url https://gbrain.io/mcp
+>
+> # Optional (requires gbrain CLI): add per-turn brain-first instructions without changing MCP
+> gbrain setup claude-code --instructions-only
+> ```
+>
+> Cursor and other HTTP MCP clients connect to `https://gbrain.io/mcp` ([client config snippets](mcp/README.md)). `gbrain setup <harness> --instructions-only` writes the [brain-first block](guides/setup.md#brain-first-instructions) and per-turn hook while leaving the MCP entry alone (`--no-instructions` removes them).
 
-The paths below are the manual equivalents and deep-dive detail. Pick one.
-Mix later if needed.
+## Here's how to self-host it
+
+GBrain is MIT-licensed and free to self-host. The recommended start adds memory to the agent you already use and keeps its identity: [Grok Bot](guides/grok-bot.md), [Muse](guides/muse.md), or [Codex / Claude Code](tutorials/connect-coding-agent.md) (`gbrain setup claude-code` or `gbrain setup codex`). Existing hosted brains connect through [harness access](guides/hosted-harness-access.md); a new personal agent with identity files and a private repo uses the [bootstrap guide](guides/bootstrap.md). Read [memory boundaries](guides/memory-boundaries.md) before enabling cloud providers.
+
+The paths below are the manual equivalents. Pick one; mix later if needed.
 
 ## 1. Run with an agent platform
 
 Already running [OpenClaw](https://github.com/garrytan/openclaw) or [Hermes](https://github.com/garrytan/hermes)?
 
 ```bash
-bun install -g github:garrytan/gbrain#latest-stable
-gbrain init --pglite                  # 2 seconds; no server
-gbrain skillpack scaffold --all       # scaffolds every bundled skill (skills/manifest.json) into your agent workspace
-gbrain doctor                         # green checks all the way down
+bun install -g github:garrytan/gbrain#stable
+gbrain init --pglite --no-embedding   # keyless; no server
+gbrain skillpack scaffold --harness openclaw --workspace <ws>   # OpenClaw: the five-skill brain-first core
+gbrain skillpack scaffold --all       # Hermes or any other workspace: every bundled skill (skills/manifest.json)
+gbrain doctor                         # inspect diagnostics and expected empty-brain warnings
 ```
 
-Your agent now reads `skills/RESOLVER.md` once per request, routes intent to the right skill, executes. New entity mentions create new pages. Daily cron runs enrichment overnight.
+Scaffolding creates editable skill files in your agent repo; it does not prove the harness loaded them, nor does it schedule entity capture, recurring jobs, or paid enrichment. Pull upstream improvements later with `gbrain skillpack reference <name>` or `gbrain skillpack reference --all --update-untouched` (`--dry-run` previews); strip legacy `skillpack install` fences once with `gbrain skillpack migrate-fence`.
 
-Scaffolded skills are first-class files in your agent repo — edit freely. To pull upstream gbrain improvements later, `gbrain skillpack reference <name>` diffs your local copy vs the bundle. The legacy `skillpack install` managed-block model was retired in v0.36.0.0; if you're upgrading from an older release, run `gbrain skillpack migrate-fence` once to strip the legacy fence and keep your existing skill rows.
+To upgrade later, use the [memory-only upgrade path](#memory-only-upgrades) unless services and provider work were deliberately configured (non-TTY runs skip interactive prompts, not all side effects).
 
-To upgrade later: `gbrain upgrade` runs schema migrations + post-upgrade prompts (chunker bumps, provider-sunset notices). Always TTY-only; non-TTY upgrades skip prompts with informational stderr lines.
+## Memory-only upgrades
+
+```bash
+GBRAIN_NO_AUTOPILOT_INSTALL=1 GBRAIN_NO_REEMBED=1 gbrain upgrade --no-autopilot-install
+```
+
+The autopilot opt-out skips service-unit rewrites while running other migrations; `GBRAIN_NO_REEMBED=1` skips potentially paid reindexing. The same command upgrades a Bun-linked clone after checking its [Bun floor](guides/upgrades-auto-update.md#bun-floor) (exit 78 means run `bun upgrade` first; avoid bare `git pull`). Verify a known keyword result, saved fact, and process reopen afterward; see [agent upgrade steps](../INSTALL_FOR_AGENTS.md#upgrade).
 
 ## 2. CLI standalone
 
 No agent platform, just shell + MCP-aware editor.
 
 ```bash
-bun install -g github:garrytan/gbrain#latest-stable
-gbrain init --pglite
+bun install -g github:garrytan/gbrain#stable
+gbrain init --pglite --no-embedding
 ```
 
-> **If `bun install -g` hits a postinstall error** (Bun blocks postinstall hooks in some environments), the CLI prints a recovery hint pointing at [#218](https://github.com/garrytan/gbrain/issues/218). Run `gbrain doctor` to diagnose, then `gbrain apply-migrations --yes` manually. The deterministic fallback is `git clone https://github.com/garrytan/gbrain.git ~/gbrain && cd ~/gbrain && bun install && bun link`.
+> **Reinstalled over an existing brain?** The install runs no scripts. The first command applies schema migrations; if upgrade migrations remain pending ([#218](https://github.com/garrytan/gbrain/issues/218)), run `gbrain apply-migrations --yes --no-autopilot-install` (then `gbrain doctor` on exit 1). Fallback: `git clone https://github.com/garrytan/gbrain.git ~/gbrain && cd ~/gbrain && GBRAIN_NO_AUTOPILOT_INSTALL=1 bun install && bun link`.
 
-The init flow detects your repo size and suggests Supabase for brains > 1000 markdown files. To switch later:
+Init suggests Supabase for repos > 1000 markdown files. For Postgres first, run the ladder:
 
 ```bash
-gbrain migrate --to supabase     # PGLite → Postgres
-gbrain migrate --to pglite       # Postgres → PGLite (rare)
+gbrain init --prefer-postgres    # env URL → Supabase token discovery → local Postgres → opt-in docker → PGLite
 ```
 
-For shared / large / multi-machine deployments (a team or company brain with multiple users hitting one server over HTTP MCP with OAuth scoping per user), follow the dedicated walkthrough: **[Tutorial: set up GBrain as your company brain](tutorials/company-brain.md)**.
-
-API keys live in `~/.gbrain/config.json` (file plane) or env vars (`VOYAGE_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`). Set them via env or by editing `~/.gbrain/config.json` directly — do NOT use `gbrain config set` for API keys (that writes the DB plane, which the embedding pipeline never reads):
+To switch engines later (see [Move a PGLite brain to Postgres](guides/move-to-postgres.md)):
 
 ```bash
-export VOYAGE_API_KEY=pa-...          # default embedding (voyage-4) + reranker (rerank-2.5) — one key
-export OPENAI_API_KEY=sk-...          # alternative embeddings; also used for chat models
-export ANTHROPIC_API_KEY=sk-ant-...   # optional, improves search via query expansion
+gbrain migrate --to postgres --url-env GBRAIN_TARGET_URL --json   # PGLite → Postgres: prints plan, exits 3; approve with --yes --expect <plan_hash>
+gbrain migrate --to pglite                                        # Postgres → PGLite (rare; brains without write history)
 ```
 
-`ZEROENTROPY_API_KEY` is still honored but deprecated — the ZeroEntropy hosted API shuts down 2026-09-04. Off-ramp: the agent playbook at [`skills/migrations/v0.46.3.0.md`](../skills/migrations/v0.46.3.0.md) (one command migrates embeddings + reranker) with the full reference in [`docs/guides/embedding-migration.md`](guides/embedding-migration.md).
+If Postgres access breaks at runtime, `gbrain engine status --probe` diagnoses it and `gbrain db-repair` repairs it ([ENGINES.md](ENGINES.md)). For shared multi-user HTTP MCP deployments, follow **[Tutorial: set up GBrain as your company brain](tutorials/company-brain.md)**.
+
+Optional provider setup: keys live in `~/.gbrain/config.json` (file-plane routed via `gbrain config set <KEY> <value>`) or env vars. Keyword retrieval needs none of these keys; set them only after approving text disclosure and cost:
+
+```bash
+export VOYAGE_API_KEY=pa-...          # default embedding (voyage-4) + reranker (rerank-3-lite) — one key
+export OPENAI_API_KEY=sk-...          # alternative embeddings; also powers automatic fact extraction + chat models
+export ANTHROPIC_API_KEY=sk-ant-...   # automatic fact extraction + chat models; also improves search via query expansion
+```
+
+On a `--no-embedding` brain, adding a key alone does not enable embeddings — after reviewing provider disclosure, dimension choice, and cost, activate explicitly with `gbrain init --force --embedding-model voyage:voyage-4`. `gbrain config get <key>` redacts secrets by default (`--raw` prints the value). Chat features use Anthropic, else OpenAI (other providers need a `models.*` pin); without keys, memory comes from `## Facts` fences and `remember`.
+
+The autopilot daemon sources `~/.gbrain/env` (0600, honors `GBRAIN_HOME`, supports secret-manager lookups like `VOYAGE_API_KEY="$(op read ...)"`, #5196); re-run `gbrain autopilot --install` after edits. To switch embedding providers on an existing brain, preview the work and cost before approving a migration (do not repoint existing vectors at a different model); follow [`skills/migrations/v0.46.3.0.md`](../skills/migrations/v0.46.3.0.md) and [`docs/guides/embedding-migration.md`](guides/embedding-migration.md).
 
 Common follow-ups:
 
 ```bash
-gbrain import ~/my-knowledge      # bulk-import a markdown folder
-gbrain sync --watch               # live-sync a git repo (autopilot mode)
-gbrain autopilot --install        # background daemon for nightly enrichment
+gbrain import ~/my-knowledge --no-embed  # bulk-import markdown (omit --no-embed once embeddings are enabled)
+gbrain sync --watch                      # live-sync a git repo (autopilot mode)
+gbrain autopilot --install               # background daemon for nightly enrichment
 ```
 
 **Wire this same local brain into your coding agent** — zero server, zero token:
 
 ```bash
-claude mcp add gbrain -- gbrain serve --surface verbs    # Claude Code
-codex  mcp add gbrain -- gbrain serve --surface verbs    # Codex
+gbrain setup claude-code   # Claude Code
+gbrain setup codex         # Codex
 ```
 
-The agent spawns `gbrain serve` as a stdio subprocess against your local brain. `--surface verbs` gives the agent the seven-verb memory protocol (`recall`, `remember`, `entity`, `synthesize`, `forget`, `context_pack`, `delta` — [MEMORY_VERBS v1](protocol/MEMORY_VERBS_v1.md)) instead of the full tool catalog; `--surface starter` adds the daily-driver set on top of the verbs (~27 ops total); drop the flag (default `full`) for every operation. Full walkthrough (both this local path and connecting to a remote brain), plus the brain-first protocol to paste into `CLAUDE.md` / `AGENTS.md`: **[Give your coding agent a memory](tutorials/connect-coding-agent.md)**.
+The agent spawns `gbrain serve` behind gbrain's launcher (`<gbrain config dir>/hook-launcher/gbrain-hook`) so the session directory's `bunfig.toml` and `.env` never load (`--no-hooks` skips hooks). `gbrain setup claude-code` registers `--surface starter --advertise verbs` (35-tool starter surface plus opt-in `household`, `action-policy`, and `skills` packs via `request_tools`, advertising the 7 memory verbs plus `correct` and `request_tools`); `gbrain setup codex` registers `--surface core` (25 pure memory tools, <5K tokens) because Codex does not reload its tool list. Pass `--surface full` ([tool catalog](TOOL_CATALOG.md)) or `--surface verbs` (7 memory verbs; [MEMORY_VERBS v1](protocol/MEMORY_VERBS_v1.md)). See [MCP tool reference](mcp/TOOL_REFERENCE.md), [CLI reference](CLI_REFERENCE.md), and **[Give your coding agent a memory](tutorials/connect-coding-agent.md)**.
 
 ## 3. MCP server (any MCP client)
 
 ```bash
-gbrain serve                      # stdio MCP (Claude Desktop / Code / Cursor)
-gbrain serve --surface verbs      # stdio MCP, just the 7 memory verbs (quickstart)
+gbrain serve --surface starter    # stdio MCP (35-tool starter; core = 25 tools, full = every op)
 gbrain serve --http               # HTTP MCP with OAuth 2.1 + admin dashboard
+gbrain mcp expose                 # publish serve --http on your Tailscale tailnet (HTTPS + user service)
 ```
 
-**Wire a coding agent to a remote brain in one command** (when you have an HTTP
-server + a bearer token): `gbrain connect` prints a paste-ready setup block, or
-`--install` runs it and smoke-tests the token.
+`gbrain mcp expose` publishes the HTTP server on your Tailscale tailnet as a user service (`--funnel` opts in to cloud agents; see [remote MCP](guides/remote-mcp.md)). **Say to your agent:** *"use my brain over mcp"* — *"put my brain on tailscale"*.
+
+**Wire a coding agent to a remote brain in one command** (`gbrain connect` prints setup or `--install` wires and smoke-tests it):
 
 ```bash
 gbrain auth create "claude-code"
@@ -94,60 +120,36 @@ gbrain connect https://your-host/mcp --token gbrain_xxx --agent codex        # C
 gbrain connect https://your-host/mcp --agent perplexity --oauth --register   # Perplexity (OAuth)
 ```
 
-Per-client setup guides live in [`docs/mcp/`](mcp/):
-
-- [`docs/mcp/CLAUDE_CODE.md`](mcp/CLAUDE_CODE.md)
-- [`docs/mcp/CODEX.md`](mcp/CODEX.md)
-- [`docs/mcp/CLAUDE_DESKTOP.md`](mcp/CLAUDE_DESKTOP.md)
-- [`docs/mcp/CHATGPT.md`](mcp/CHATGPT.md)
-- [`docs/mcp/PERPLEXITY.md`](mcp/PERPLEXITY.md)
-- [`docs/mcp/HERMES.md`](mcp/HERMES.md) — Hermes (Nous Research CLI)
-- [`docs/mcp/GROK.md`](mcp/GROK.md) — Grok Build (xAI CLI)
-- [`docs/mcp/OPENCODE.md`](mcp/OPENCODE.md) — opencode (opencode.ai / SST terminal agent)
-- [`docs/mcp/OPENCLAW.md`](mcp/OPENCLAW.md) — OpenClaw (bundle plugin or stdio)
-- [`docs/mcp/CLAUDE_COWORK.md`](mcp/CLAUDE_COWORK.md) — Claude Cowork (team plan)
-- [`docs/mcp/DEPLOY.md`](mcp/DEPLOY.md) — production deploy patterns
-
-The HTTP server ships with an admin SPA at `/admin`, an SSE activity feed at `/admin/events`, DCR-style client registration, scope-gated `read`/`write`/`admin` access, and rate limiting.
+Per-client guides in [`docs/mcp/`](mcp/): [Claude Code](mcp/CLAUDE_CODE.md), [Codex](mcp/CODEX.md), [Claude Desktop](mcp/CLAUDE_DESKTOP.md), [ChatGPT](mcp/CHATGPT.md), [Perplexity](mcp/PERPLEXITY.md), [Hermes](mcp/HERMES.md), [Grok Build](mcp/GROK.md), [opencode](mcp/OPENCODE.md), [OpenClaw](mcp/OPENCLAW.md), [Claude Cowork](mcp/CLAUDE_COWORK.md), and [deploy patterns](mcp/DEPLOY.md). The HTTP server ships with an admin SPA at `/admin`, an SSE feed at `/admin/events`, DCR-style client registration, scope-gated `read`/`write`/`admin` access, and rate limiting.
 
 ## Thin-client mode
 
-Connect to someone else's brain without running a local engine:
+Connect to someone else's brain without running a local engine (see [`docs/architecture/topologies.md`](architecture/topologies.md)):
 
 ```bash
 gbrain init --mcp-only            # configures remote MCP, skips local DB
+# requires: --issuer-url --mcp-url --oauth-client-id --oauth-client-secret
+# (or GBRAIN_REMOTE_ISSUER_URL / GBRAIN_REMOTE_MCP_URL / ... env vars)
 ```
-
-Useful for: team mounts, brain-as-a-service deployments, dev machines without disk space. Most local commands refuse with a paste-ready hint. See [`docs/architecture/topologies.md`](architecture/topologies.md).
 
 ## Verifying the install
 
 ```bash
-gbrain bootstrap verify           # the whole install contract; exits non-zero on failure
+gbrain setup verify               # brain, write/recall round-trip, surface, wiring and hook; exits non-zero on failure
 gbrain doctor --json              # full health check
 gbrain models                     # which AI models are configured for what
-gbrain models doctor              # 1-token probe per configured model
+gbrain models doctor              # 1-token probe per configured model (when API keys are set)
 ```
 
-If anything's yellow, `gbrain doctor` names the fix command in the message. Most issues are missing API keys or stale schema (`gbrain upgrade --force-schema`). For the manual check-by-check runbook, see [docs/GBRAIN_VERIFY.md](GBRAIN_VERIFY.md).
+Full identity workspaces (`gbrain bootstrap`) use `gbrain bootstrap verify`. On a thin client, `gbrain setup verify` probes the remote `/health` and skips local checks. If anything is yellow, `gbrain doctor` names the fix; see [docs/GBRAIN_VERIFY.md](GBRAIN_VERIFY.md) for manual checks.
 
 ## Troubleshooting
 
 ### PGLite crashes at startup (`RuntimeError: Aborted()`)
 
-This crash (typically first seen after a macOS upgrade) is **not** a
-macOS/WASM incompatibility — an unclean shutdown tore the data dir's
-write-ahead log, and every subsequent open fails WAL replay. The short
-version of the recovery ladder:
+This crash (often after a macOS upgrade) is **not** a macOS/WASM incompatibility — an unclean shutdown tore the data dir's WAL and replay fails. Recovery ladder (full details in [docs/ENGINES.md](ENGINES.md#troubleshooting-startup-abort-runtimeerror-aborted)):
 
-1. **Auto-repair (default):** run any gbrain command — gbrain detects the
-   abort, resets the WAL in place (data preserved, backup kept), and
-   continues. Then run `gbrain doctor`.
-2. **Manual repair:** `gbrain pglite-repair --dry-run`, then
-   `gbrain pglite-repair --yes`.
+1. **Auto-repair (default):** run any gbrain command — gbrain resets the WAL in place (preserving data and backup), then run `gbrain doctor`.
+2. **Manual repair:** `gbrain pglite-repair --dry-run`, then `gbrain pglite-repair --yes`.
 3. **Rebuild:** `gbrain reinit-pglite`.
 4. **Switch engines:** Supabase or native Homebrew Postgres + pgvector.
-
-The full ladder — safety bounds, kill-switches, when WAL repair can't help,
-and the Homebrew Postgres recipe — lives in
-[docs/ENGINES.md](ENGINES.md#troubleshooting-startup-abort-runtimeerror-aborted).

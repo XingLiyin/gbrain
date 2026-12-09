@@ -8,8 +8,10 @@ triggers:
   - "ingest this into my brain"
   - "drop this in the inbox"
   - "save to brain"
-writes_pages:
-  - "inbox/*"
+writes_pages: true
+writes_to:
+  - inbox/
+when_to_use: "Use when the user asks: \"capture this\", \"save this thought\", \"remember this\", \"ingest this into my brain\", \"drop this in the inbox\"."
 ---
 
 # capture — the single ingestion entrypoint
@@ -50,6 +52,7 @@ location.
 ```bash
 gbrain capture "the thought I want to remember"
 gbrain capture --file ./notes/today.md
+gbrain capture --file ./docs/report.docx # auto-converts .docx/.xlsx/.pptx/.csv/.tsv/.svg offline
 echo "from a pipe" | gbrain capture --stdin
 gbrain capture "..." --slug daily/2026-05-21
 gbrain capture "..." --type idea --source voice-whisper
@@ -63,6 +66,7 @@ gbrain capture "..." --json           # structured output for agents
 - **Type:** `note` (override with `--type idea` etc.).
 - **Frontmatter stamps:** `captured_via: capture-cli`, `captured_at: <ISO>`.
 - **Title:** first non-empty line of the body, capped at 80 chars (truncation appends `…`).
+- **Document conversion:** `--file` automatically converts `.docx`, `.xlsx`, `.pptx`, `.csv`, `.tsv`, and `.svg` offline (up to 32 MiB input; 5 MiB SVG cap; CSV/TSV capped at 10,000 rows and 100 columns; active SVG scripts stripped) with ZIP/XML bomb guards and a stderr warning on truncation; for bulk directory conversion use `gbrain import <dir> --convert-documents`.
 
 ## Output Format
 
@@ -79,6 +83,14 @@ captured:
 
 `--quiet` prints only the slug (use for `SLUG=$(gbrain capture "..." --quiet)`).
 `--json` prints structured output for downstream tools.
+
+## When it fails
+
+Follow the [agent operator protocol](../conventions/agent-operator-protocol.md) for any gbrain error `code`, exit code, `[AGENT]` block or notice block. Specific to this skill:
+
+- Exit 10 (`write_pending`): the thought was accepted and may still commit. Tell the user it is saved and pending, and poll `gbrain write-request <request_id>`; never capture it a second time.
+- A secret-scan or slug-fence refusal: nothing was saved. Tell the user what was refused; do not edit the content to sneak past the scanner.
+- `source_binding_required` or `insufficient_scope` over MCP: this connection cannot write the target source; tell the user which source needs a grant from the brain host's operator.
 
 ## Anti-Patterns
 

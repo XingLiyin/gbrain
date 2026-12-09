@@ -4,8 +4,10 @@
  * symbol (tests and scripts/live-brain-first-check.ts import them from
  * doctor.ts) and buildChecks consumes them.
  */
-import { join, resolve as resolvePath } from 'path';
-import { existsSync, readFileSync, readdirSync } from 'fs';
+import { isManagedFilesystemPath } from '../../core/persistence/filesystem-guard.ts';
+import { join, normalize, resolve as resolvePath, sep } from 'path';
+import { existsSync, readFileSync, readdirSync, realpathSync } from 'fs';
+import type { SkillsDirSource } from '../../core/repo-root.ts';
 import type { BrainEngine } from '../../core/engine.ts';
 import {
   SKILLS_MANIFEST_FILENAME,
@@ -15,6 +17,8 @@ import {
 import { loadOrDeriveManifest } from '../../core/skill-manifest.ts';
 import { computeSkillCurrency } from '../../core/skillpack/skill-currency.ts';
 import { findGbrainRoot } from '../../core/skillpack/bundle.ts';
+import { findAllResolverFiles } from '../../core/resolver-filenames.ts';
+import { skillsIndexedIn } from '../../core/skills/index-block.ts';
 import { checkPreconditions, type PreconditionContext } from '../../core/skillpack/preconditions.ts';
 import { parseSkillFrontmatter } from '../../core/skill-frontmatter.ts';
 import {
@@ -29,6 +33,7 @@ import {
   appendAuditEventsForTransitions,
 } from '../../core/audit-skill-brain-first.ts';
 import type { Check } from '../doctor.ts';
+import { checkError, infoCheck } from './check-fix.ts';
 
 /** Quick skill conformance check — frontmatter + required sections */
 export function skillConformanceCheck(skillsDir: string): Check {
@@ -66,7 +71,7 @@ export function skillConformanceCheck(skillsDir: string): Check {
       message: `${passing}/${skills.length} pass. Failing: ${failing.join(', ')}`,
     };
   } catch {
-    return { name: 'skill_conformance', status: 'warn', message: 'Could not load or derive skills manifest' };
+    return checkError('skill_conformance', 'load or derive skills manifest');
   }
 }
 
@@ -141,15 +146,48 @@ export function skillsManifestIntegrityCheck(skillsDir: string): Check {
  * gbrain repo itself (bundle == install, always current) or when the bundle
  * can't be located.
  */
-export function skillCurrencyCheck(skillsDir: string): Check {
+function canonicalPath(p: string): string {
+  try {
+    return realpathSync(p);
+  } catch {
+    return normalize(p);
+  }
+}
+
+function isInsideGbrainRepoCheckout(
+  gbrainRoot: string,
+  opts?: { source?: SkillsDirSource | 'explicit' | 'none' | null; cwd?: string },
+): boolean {
+  if (opts?.source === 'install_path') return false;
+  if (normalize(gbrainRoot).split(sep).includes('node_modules')) return false;
+  const cwd = canonicalPath(opts?.cwd ?? process.cwd());
+  const root = canonicalPath(gbrainRoot);
+  if (root.split(sep).includes('node_modules')) return false;
+  return cwd === root || cwd.startsWith(root + sep);
+}
+
+export function skillCurrencyCheck(
+  skillsDir: string,
+  opts?: { source?: SkillsDirSource | 'explicit' | 'none' | null; cwd?: string },
+): Check {
   const name = 'skill_currency';
   const targetWorkspace = resolvePath(skillsDir, '..');
   const gbrainRoot = findGbrainRoot();
   if (!gbrainRoot) {
     return { name, status: 'ok', message: 'skill currency not applicable (no bundled skills pack found)' };
   }
-  if (resolvePath(targetWorkspace) === resolvePath(gbrainRoot)) {
-    return { name, status: 'ok', message: 'skill currency not applicable (running inside the gbrain repo)' };
+  if (
+    opts?.source === 'install_path' ||
+    canonicalPath(targetWorkspace) === canonicalPath(gbrainRoot)
+  ) {
+    if (isInsideGbrainRepoCheckout(gbrainRoot, opts)) {
+      return { name, status: 'ok', message: 'skill currency not applicable (running inside the gbrain repo)' };
+    }
+    return infoCheck(
+      name,
+      'skill currency not applicable (using bundled skills from the gbrain install; no local workspace skills/ folder)',
+      'not_applicable',
+    );
   }
   let report: ReturnType<typeof computeSkillCurrency>;
   try {
@@ -158,21 +196,29 @@ export function skillCurrencyCheck(skillsDir: string): Check {
     const msg = err instanceof Error ? err.message : String(err);
     return { name, status: 'ok', message: `skill currency check skipped (${msg})` };
   }
-  const { counts, skills } = report;
+  const { counts } = report;
+  const indexed = new Set(findAllResolverFiles(targetWorkspace).flatMap(p => skillsIndexedIn(readFileSync(p, 'utf-8'))));
+  const skills = report.skills.filter(k => k.status !== 'new' || !indexed.has(k.slug));
+  const onDemand = report.skills.length - skills.length;
+  const newCount = counts.new - onDemand;
   const sample = (status: 'new' | 'drifted'): string => {
     const s = skills.filter(k => k.status === status).map(k => k.slug);
     return s.slice(0, 8).join(', ') + (s.length > 8 ? `, … +${s.length - 8} more` : '');
   };
-  if (counts.new === 0) {
+  if (newCount === 0) {
     const drift = counts.drifted > 0 ? ` (${counts.drifted} drifted — local edits are fine)` : '';
-    return { name, status: 'ok', message: `${counts.current}/${counts.total} built-in skills current${drift}` };
+    const spring = onDemand > 0 ? `; ${onDemand} more load on demand through the spring-loaded skill index` : '';
+    return { name, status: 'ok', message: `${counts.current}/${counts.total} built-in skills current${spring}${drift}` };
   }
   return {
     name,
     status: 'warn',
     message:
-      `${counts.new} new built-in skill(s) available that this workspace hasn't installed: ${sample('new')}. ` +
-      `Add them with \`gbrain skillpack sync\`.` +
+      `${newCount} new built-in skill(s) available that this workspace hasn't installed: ${sample('new')}. ` +
+      (isManagedFilesystemPath(skillsDir)
+        // #5606: on a managed canonical worktree skillpack sync is refused; name the route that works there.
+        ? 'This is a managed canonical worktree, where `gbrain skillpack sync` is refused: publish each reviewed bundle through `gbrain call --source <source> import_skill_proposal` (docs/guides/shared-brain-skills.md#publish-reviewed-filesystem-edits).'
+        : `Add them with \`gbrain skillpack sync\`.`) +
       (counts.drifted > 0 ? ` (${counts.drifted} drifted from the bundle — local edits are fine.)` : ''),
     details: {
       new: skills.filter(k => k.status === 'new').map(k => k.slug),
@@ -239,8 +285,29 @@ export async function skillPreconditionsCheck(
       } catch { return 0; }
     },
     async listSourceIds() {
+      // #4278: `source:<id>`'s contract is EXISTENCE — a registered-but-not-
+      // yet-synced source is met. Includes 'default' (it always exists).
       try {
-        const rows = await engine.executeRaw<{ id: string }>(`SELECT id FROM sources WHERE id <> 'default'`);
+        const rows = await engine.executeRaw<{ id: string }>(`SELECT id FROM sources ORDER BY id`);
+        return rows.map(r => r.id);
+      } catch { return []; }
+    },
+    async listPopulatedSourceIds() {
+      // #4278: bare `source` means "a corpus exists" — any source (including
+      // 'default', where single-source brains hold everything) with >=1 live
+      // page. Pre-fix this required a non-default source, so a healthy
+      // default-only brain failed `requires: source` forever.
+      try {
+        const rows = await engine.executeRaw<{ id: string }>(
+          `SELECT s.id
+             FROM sources s
+            WHERE EXISTS (
+              SELECT 1 FROM pages p
+               WHERE p.source_id = s.id
+                 AND p.deleted_at IS NULL
+            )
+            ORDER BY s.id`,
+        );
         return rows.map(r => r.id);
       } catch { return []; }
     },
@@ -261,18 +328,34 @@ export async function skillPreconditionsCheck(
   };
 
   const unmet: string[] = [];
+  let waitsForContent = true;
   for (const skill of installed) {
     const results = await checkPreconditions(skill.requires, ctx);
     for (const r of results) {
-      if (!r.met) unmet.push(`${skill.slug}: ${r.req.raw} — ${r.hint}`);
+      if (r.met) continue;
+      unmet.push(`${skill.slug}: ${r.req.raw} — ${r.hint}`);
+      if (!(r.req.kind === 'dir' || r.req.kind === 'pages' || (r.req.kind === 'source' && !r.req.arg))) waitsForContent = false;
     }
   }
   if (unmet.length === 0) {
     return { name, status: 'ok', message: `${installed.length} skill(s) with preconditions, all met` };
   }
+  if (await ctx.countPages() === 0) {
+    return infoCheck(name,
+      `${unmet.length} skill precondition(s) wait for content: the brain has no pages yet, so skills that need a corpus stay idle until the first import or sync.`,
+      'not_applicable', undefined, { unmet: unmet.slice(0, 8) });
+  }
+  // A skill whose corpus (a page directory, a page count) does not exist yet is idle, not broken:
+  // nothing to fix until the user brings that content, so this is information (E2 keyless/day-zero honesty).
+  if (waitsForContent) {
+    return infoCheck(name,
+      `${unmet.length} skill precondition(s) wait for content this brain does not hold yet; those skills stay idle until it is imported:\n  ${unmet.slice(0, 8).join('\n  ')}`,
+      'not_applicable', undefined, { unmet });
+  }
   return {
     name,
     status: 'warn',
+    fix_unavailable_reason: 'operator_judgement',
     message:
       `${unmet.length} unmet skill precondition(s):\n  ` +
       unmet.slice(0, 8).join('\n  ') +

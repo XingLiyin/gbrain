@@ -53,6 +53,12 @@ import {
   readSupervisorEvents,
   summarizeCrashes,
 } from '../core/minions/handlers/supervisor-audit.ts';
+import { formatSyncFreshness, readSyncFreshness, type SourceFreshness } from '../core/persistence/sync-freshness.ts';
+import { pendingProposalSummary } from '../core/persistence/memory-proposals.ts';
+import { withReadMeta } from '../core/read-heartbeat.ts';
+import { embeddingsDisabled } from '../core/embedding-disabled.ts';
+import { readDreamFullCycle } from '../core/dream-last-cycle.ts';
+import { parseSourceConfig } from '../core/sources-load.ts';
 
 const SCHEMA_VERSION = 1 as const;
 
@@ -158,11 +164,19 @@ export interface StatusReport {
   generated_at: string;
   mode: 'local' | 'thin-client';
   sync?: SyncStatusReport;
+  /** Sources that keep their pages in the database (no Git checkout) and never synced: nothing to sync (local mode). */
+  repo_less_sources?: string[];
+  /** Embeddings are off on purpose (`init --no-embedding`), so coverage is not a gap (local mode). */
+  embeddings_off?: boolean;
+  /** #6858 ask 6: commit→searchable / commit→embedded latency of each managed source (local mode, with the sync section). */
+  freshness?: SourceFreshness[];
   cycle?: CycleSnapshot;
   locks?: LockRow[] | { local_only_remote: true };
   workers?: WorkerSummary | RemoteWorkersSnapshot | SectionUnavailable | RemoteUnsupported | { local_only_remote: true };
   queue?: QueueCounts | RemoteQueueSnapshot | SectionUnavailable | RemoteUnsupported | { local_only_remote: true };
   autopilot?: AutopilotStatus | { local_only_remote: true };
+  /** GBRA-284: held QM proposals awaiting the owner (local mode, full snapshot; counts only, never the proposed text). */
+  memory_proposals?: { pending: number; oldest_hours: number | null };
   warnings?: string[];
   /** #1984: true when a --deadline-ms budget elided one or more sections. */
   partial?: boolean;
@@ -266,7 +280,10 @@ export async function buildCycleSnapshot(engine: BrainEngine): Promise<CycleSnap
   } catch {
     /* fall through */
   }
-  return { last_full: toCycleRow(fullRow), last_targeted: toCycleRow(targetedRow) };
+  const dream = await readDreamFullCycle(engine);
+  const autopilotFull = toCycleRow(fullRow);
+  const lastFull = dream && (!autopilotFull?.finished_at || dream.finished_at > autopilotFull.finished_at) ? dream : autopilotFull;
+  return { last_full: lastFull, last_targeted: toCycleRow(targetedRow) };
 }
 
 // ---------------------------------------------------------------------------
@@ -500,10 +517,17 @@ async function buildLocalReport(
             local_path: string | null;
             config: Record<string, unknown> | null;
           }>(`SELECT id, name, local_path, config FROM sources ORDER BY id`);
-          return buildSyncStatusReport(
+          const sync = await buildSyncStatusReport(
             engine,
             sources.map((s) => ({ id: s.id, name: s.name, local_path: s.local_path, config: s.config ?? {} })),
           );
+          const brainRepo = await engine.getConfig('sync.repo_path');
+          const connector = new Set(sources.filter((s) => parseSourceConfig(s.config).kind).map((s) => s.id));
+          const repoLess = sync.sources.filter((src) => src.last_sync_at === null && !src.local_path
+            && !connector.has(src.source_id) && !(src.source_id === 'default' && brainRepo)).map((src) => src.source_id);
+          if (repoLess.length) report.repo_less_sources = repoLess;
+          if (await embeddingsDisabled(engine)) report.embeddings_off = true;
+          return sync;
         })(),
         remaining(),
         () => markStale('sync'),
@@ -511,12 +535,26 @@ async function buildLocalReport(
     } catch (err) {
       warnings.push(`sync section failed: ${(err as Error).message}`);
     }
+    try {
+      const freshness = await withSectionDeadline(readSyncFreshness(engine), remaining(), () => { if (!staleSections.includes('sync')) markStale('sync'); });
+      if (freshness?.length) report.freshness = freshness;
+    } catch (err) {
+      warnings.push(`freshness read failed: ${(err as Error).message}`);
+    }
   }
   if (want('cycle')) {
     try {
       report.cycle = await withSectionDeadline(buildCycleSnapshot(engine), remaining(), () => markStale('cycle'));
     } catch (err) {
       warnings.push(`cycle section failed: ${(err as Error).message}`);
+    }
+  }
+  if (!opts.sections) {
+    try {
+      const proposals = await withSectionDeadline(pendingProposalSummary(engine), remaining(), () => {});
+      if (proposals?.pending) report.memory_proposals = proposals;
+    } catch (err) {
+      warnings.push(`memory proposals read failed: ${(err as Error).message}`);
     }
   }
   if (want('locks')) {
@@ -646,16 +684,22 @@ export function renderHuman(report: StatusReport): string {
     if (report.sync.sources.length === 0) {
       lines.push('  (no sources registered)');
     } else {
+      const repoLess = new Set(report.repo_less_sources ?? []);
+      const embed = (s: SyncStatusReport['sources'][number]) => report.embeddings_off ? 'off' : `${s.embedding_coverage_pct.toFixed(0)}%`;
       for (const s of report.sync.sources) {
+        if (repoLess.has(s.source_id)) {
+          lines.push(`  [OK] ${s.source_id.padEnd(20)} repo-less (pages live in the database; nothing to sync)  pages=${s.pages}  embed=${embed(s)}`);
+          continue;
+        }
         const last = s.last_sync_at ?? 'never';
         const stale = s.staleness_class === 'fresh' ? 'OK' : s.staleness_class.toUpperCase();
-        lines.push(
-          `  [${stale}] ${s.source_id.padEnd(20)} ${last}  pages=${s.pages}  ` +
-            `embed=${s.embedding_coverage_pct.toFixed(0)}%`,
-        );
+        lines.push(`  [${stale}] ${s.source_id.padEnd(20)} ${last}  pages=${s.pages}  embed=${embed(s)}`);
       }
       if (report.sync.unacknowledged_failures > 0) {
         lines.push(`  ${report.sync.unacknowledged_failures} unacknowledged sync failure(s)`);
+      }
+      for (const f of report.freshness ?? []) {
+        if (f.commit_to_searchable.samples || f.unresolved_commits) lines.push(`  freshness ${f.source_id}: ${formatSyncFreshness(f)}`);
       }
     }
     lines.push('');
@@ -764,6 +808,12 @@ export function renderHuman(report: StatusReport): string {
         lines.push('  not running. Install with `gbrain autopilot --install`.');
       }
     }
+    lines.push('');
+  }
+
+  if (report.memory_proposals?.pending) {
+    const { pending, oldest_hours: oldest } = report.memory_proposals;
+    lines.push(`Memory proposals: ${pending} awaiting the owner${oldest === null ? '' : ` (oldest ${oldest}h)`} (review: gbrain memory-proposals list)`);
     lines.push('');
   }
 
@@ -891,7 +941,7 @@ export async function runStatus(
   }
 
   if (json) {
-    stdout(JSON.stringify(report) + '\n');
+    stdout(JSON.stringify(withReadMeta(report)) + '\n');
   } else {
     stdout(renderHuman(report));
   }

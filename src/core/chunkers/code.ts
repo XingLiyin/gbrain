@@ -20,8 +20,17 @@
 
 import { chunkText as recursiveChunk } from './recursive.ts';
 import { buildQualifiedName } from './qualified-names.ts';
+import { MERGE_PROTECTED_SYMBOL_TYPES, declaresFunctionValue } from './def-types.ts';
+import { isModuleChunk, mergedRunSymbol, moduleChunkQualifiedName, moduleStatementSymbol } from './code-module-chunks.ts';
+import { elixirDefinition } from './code-elixir.ts';
 import { estimateTokens, estimateEmbedTokens, estimateEmbedTokensCeiling, DEFAULT_MAX_CHUNK_TOKENS } from './token-estimate.ts';
 import { safeSplitIndex } from '../text-safe.ts';
+import {
+  isComponentMarkupPath,
+  extractComponentScriptRegions,
+  maskOutsideRegion,
+  maskRegions,
+} from './component-markup.ts';
 
 // Both estimators moved to token-estimate.ts (#3477 follow-up) so
 // recursive.ts can share them without an import cycle. Re-exported here:
@@ -119,7 +128,35 @@ import G_ZIG from '../../assets/wasm/grammars/tree-sitter-zig.wasm' with { type:
 // chunks get the new columns populated. Without this, the v28 backfill
 // gives every existing chunk a search_vector but subsequent Layer 5 AST
 // work would silently no-op.
-export const CHUNKER_VERSION = 4;
+//
+// v5 (#3821): Python `decorated_definition` handling. A decorated top-level
+// function or class (and a decorated method inside a class) parses as a
+// `decorated_definition` wrapper around the def — previously unmatched by
+// TOP_LEVEL_TYPES / NESTED_EMIT_CONFIG, so decorated code emitted ZERO
+// semantic chunks and its text vanished from the index entirely. The bump
+// forces a full re-chunk so existing Python pages recover the lost symbols.
+//
+// v6 (#4511): mergeSmallSiblings no longer folds named definitions into
+// anonymous `symbolType: 'merged'` chunks (merging nulls out symbol_name, so
+// a merged definition was unreachable by code-def — a flat file of short
+// top-level defs indexed to ZERO symbols). Chunk boundaries change for every
+// previously-merged file, so the bump forces a re-chunk that recovers the
+// erased symbols.
+// v8 (N13-1): `const f = () => …` definitions keep their own named chunk.
+export const CHUNKER_VERSION = 8;
+/**
+ * Per-language chunker revisions (a grammar swap or a language-specific emission rule), folded into that language's
+ * code-file hash and into `chunkerStamp()`: a change re-chunks only its own language's files instead of every code
+ * page in the brain (a CHUNKER_VERSION bump).
+ * lua 1: tree-sitter-grammars v0.3.0 replaced a build whose scanner ran every
+ * parse after the first on uninitialized state; Lua defs now become chunks.
+ * typescript/tsx/javascript/python/ruby 1 (#5001): top-level call statements become `__module__` chunks (code-module-chunks.ts).
+ * typescript/tsx/javascript/python/ruby 2 (#5001): so do top-level `if`/`for`/`try` blocks and anonymous definitions holding a call.
+ * elixir 1 (#7080): modules and def/defp functions get their own named chunks and call edges (code-elixir.ts).
+ */
+export const GRAMMAR_REVISIONS: Partial<Record<SupportedCodeLanguage, number>> = { lua: 1, typescript: 2, tsx: 2, javascript: 2, python: 2, ruby: 2, elixir: 1 };
+/** The `sources.chunker_version` gate value: a change forces the next sync to walk every file (hash compare, no re-import of unchanged hashes). */
+export const chunkerStamp = (): string => [String(CHUNKER_VERSION), ...Object.entries(GRAMMAR_REVISIONS).map(([lang, rev]) => `${lang}=${rev}`)].join(';');
 
 // Lazy-loaded tree-sitter module (v0.22.x API: Parser is default export)
 let Parser: typeof import('web-tree-sitter') | null = null;
@@ -163,6 +200,10 @@ export interface CodeChunkMetadata {
    * Null when symbolName is missing (merged chunks, module-level fallback).
    */
   symbolNameQualified?: string | null;
+  /** N13-1: a const/let/var whose value is a function — merge-protected (def-types.ts). */
+  definesFunction?: boolean;
+  /** #5001: a named top-level node that contains a call; a merged run holding one keeps the `__module__` identity. */
+  holdsCall?: boolean;
 }
 
 export interface CodeChunk {
@@ -185,6 +226,8 @@ export interface CodeChunkOptions {
    * smallest common embedder context (e.g. nomic-embed-text, 2048).
    */
   maxChunkTokens?: number;
+  /** Parse wall-clock cap for this call (default GBRAIN_CHUNKER_TIMEOUT_MS or 30 s); on expiry the source falls back to text chunks. */
+  timeoutMs?: number;
 }
 
 /**
@@ -285,10 +328,74 @@ function getLanguageEntry(language: string): LanguageEntry | undefined {
   return dynamicLanguages.get(language) ?? LANGUAGE_MANIFEST[language as SupportedCodeLanguage];
 }
 
+// A grammar that fails to load, or whose ABI the pinned web-tree-sitter
+// runtime rejects, used to fall back to text chunks in complete silence — the
+// index reported "0 errors" while `symbol_name` was NULL for every chunk in
+// that language, which is indistinguishable from a language with no semantic
+// nodes. Warn once per language so the failure is visible without turning a
+// per-file fallback into per-file noise. Reset in tests via
+// `resetChunkerWarnings()`.
+const warnedLanguages = new Set<string>();
+
+export function resetChunkerWarnings(): void {
+  warnedLanguages.clear();
+}
+
+function warnParseFailure(language: SupportedCodeLanguage, filePath: string, err: unknown): void {
+  if (warnedLanguages.has(language)) return;
+  warnedLanguages.add(language);
+  const msg = err instanceof Error ? err.message : String(err);
+  console.warn(
+    `[gbrain chunker] ${language}: semantic parsing unavailable (${msg}); ` +
+    `falling back to text chunks for every .${language} file — code-def/code-callers ` +
+    `will return 0 for this language. First seen: ${filePath}`,
+  );
+}
+
+// Dart splits a top-level function into TWO sibling nodes — the
+// `*_signature` and the `function_body` that follows it — where every other
+// grammar gbrain ships nests the body inside the declaration. Chunks are built
+// solely from `semanticNodes`, and source not covered by one is never emitted,
+// so without this the chunk for `int f(int a) => a + 1;` would hold exactly
+// `int f(int a)` and the body would vanish from the index. Returns the node
+// whose END bounds the chunk; the start always stays on the signature.
+const DART_SIGNATURE_TYPES = new Set([
+  'function_signature', 'getter_signature', 'setter_signature',
+]);
+
+function chunkEndNode(node: any, language: SupportedCodeLanguage): any {
+  if (language !== 'dart' || !DART_SIGNATURE_TYPES.has(node.type)) return node;
+  const next = node.nextNamedSibling;
+  // `external int f(int a);` has no body — the signature bounds itself.
+  return next && next.type === 'function_body' ? next : node;
+}
+
+/**
+ * #3821: Python wraps a decorated function/class in a `decorated_definition`
+ * node whose actual def hangs off field 'definition'. Symbol NAME/TYPE come
+ * from the inner def; chunk RANGES stay on the outer wrapper so decorator
+ * text survives in the emitted chunk. Identity for non-wrapper nodes.
+ */
+function unwrapDecorated(node: any): any {
+  if (node?.type === 'decorated_definition') {
+    return node.childForFieldName?.('definition') ?? node;
+  }
+  return node;
+}
+
 // Per-language top-level AST node types that count as semantic units.
 // Languages not in this map fall through to the recursive text chunker
 // when the grammar loads but no semantic nodes match — correct behavior.
 const TOP_LEVEL_TYPES: Partial<Record<SupportedCodeLanguage, Set<string>>> = {
+  // Dart. `class_definition`/`enum_declaration`/`type_alias`/`function_signature`
+  // normalize to existing DEF_TYPES via normalizeSymbolType; `mixin_declaration`
+  // and `extension_declaration` normalize to "mixin declaration" / "extension
+  // declaration", which code-def's DEF_TYPES lists explicitly.
+  dart: new Set([
+    'class_definition', 'enum_declaration', 'mixin_declaration',
+    'extension_declaration', 'type_alias',
+    'function_signature', 'getter_signature', 'setter_signature',
+  ]),
   typescript: new Set([
     'function_declaration', 'class_declaration', 'abstract_class_declaration',
     'interface_declaration', 'type_alias_declaration', 'enum_declaration',
@@ -305,6 +412,11 @@ const TOP_LEVEL_TYPES: Partial<Record<SupportedCodeLanguage, Set<string>>> = {
   ]),
   python: new Set([
     'function_definition', 'class_definition',
+    // #3821: a decorated fn/class parses as decorated_definition wrapping the
+    // def via field 'definition' — without this entry decorated code emitted
+    // zero chunks. Symbol name/type unwrap the wrapper (unwrapDecorated);
+    // the chunk keeps the OUTER range so decorator text survives.
+    'decorated_definition',
     'import_statement', 'import_from_statement', 'assignment',
   ]),
   ruby: new Set(['class', 'module', 'method', 'singleton_method', 'assignment']),
@@ -324,7 +436,7 @@ const TOP_LEVEL_TYPES: Partial<Record<SupportedCodeLanguage, Set<string>>> = {
   c_sharp: new Set([
     'method_declaration', 'class_declaration', 'interface_declaration',
     'struct_declaration', 'enum_declaration', 'namespace_declaration',
-    'using_directive', 'property_declaration',
+    'file_scoped_namespace_declaration', 'using_directive', 'property_declaration',
   ]),
   cpp: new Set([
     'function_definition', 'class_specifier', 'struct_specifier',
@@ -360,6 +472,14 @@ const BODY_NODE_TYPES = new Set([
   'module_body',
   'body_statement',
   'body',
+  // #3602: C# class/namespace bodies AND Rust impl/trait bodies are
+  // `declaration_list` (no `_body` suffix), so nested-emit's scan could
+  // never descend into them — Rust impl methods were silently dropped
+  // (only the scope-header chunk emitted) and C# could not nest at all.
+  // Shared set: PHP class bodies are also declaration_list, but PHP has
+  // no NESTED_EMIT_CONFIG entry and splitLargeNode prefers the `body`
+  // field, so this is additive there.
+  'declaration_list',
 ]);
 
 /**
@@ -378,6 +498,13 @@ const BODY_NODE_TYPES = new Set([
 interface NestedEmitConfig {
   parentTypes: Set<string>;
   childTypes: Set<string>;
+  /**
+   * #7080 Elixir: every node is a `call`, so the macro decides role, name and type instead of the node-type sets;
+   * `bodyTypes` names the body wrapper (`do_block`), and the parent chunk keeps the text outside its nested
+   * definitions (`use`, `alias`, `schema … do`, router macros) rather than only its first line.
+   */
+  definition?: (node: any) => { name: string; type: string; role: 'parent' | 'leaf' } | null;
+  bodyTypes?: Set<string>;
 }
 const NESTED_EMIT_CONFIG: Partial<Record<SupportedCodeLanguage, NestedEmitConfig>> = {
   typescript: {
@@ -394,7 +521,9 @@ const NESTED_EMIT_CONFIG: Partial<Record<SupportedCodeLanguage, NestedEmitConfig
   },
   python: {
     parentTypes: new Set(['class_definition']),
-    childTypes: new Set(['function_definition']),
+    // #3821: decorated methods (@property, @staticmethod, ...) parse as
+    // decorated_definition — emit them as leaves too, decorators included.
+    childTypes: new Set(['function_definition', 'decorated_definition']),
   },
   ruby: {
     parentTypes: new Set(['class', 'module']),
@@ -408,6 +537,18 @@ const NESTED_EMIT_CONFIG: Partial<Record<SupportedCodeLanguage, NestedEmitConfig
     parentTypes: new Set(['class_declaration', 'interface_declaration', 'record_declaration']),
     childTypes: new Set(['method_declaration', 'constructor_declaration']),
   },
+  // #3602: C# nesting. Namespaces (block-scoped AND file-scoped, cf. #3601)
+  // are parents so `namespace Demo { class C { ... } }` recurses Demo → C →
+  // methods with the full parent path. Bodies are `declaration_list` (see
+  // BODY_NODE_TYPES above).
+  c_sharp: {
+    parentTypes: new Set([
+      'namespace_declaration', 'file_scoped_namespace_declaration',
+      'class_declaration', 'interface_declaration', 'struct_declaration',
+    ]),
+    childTypes: new Set(['method_declaration', 'constructor_declaration', 'property_declaration']),
+  },
+  elixir: { parentTypes: new Set(), childTypes: new Set(), definition: elixirDefinition, bodyTypes: new Set(['do_block']) },
 };
 
 let initDone = false;
@@ -464,6 +605,7 @@ export function detectCodeLanguage(filePath: string, content?: string): Supporte
   if (lower.endsWith('.sh') || lower.endsWith('.bash')) return 'bash';
   if (lower.endsWith('.css')) return 'css';
   if (lower.endsWith('.html') || lower.endsWith('.htm')) return 'html';
+  if (lower.endsWith('.astro') || lower.endsWith('.svelte')) return 'html';
   if (lower.endsWith('.vue')) return 'vue';
   if (lower.endsWith('.json')) return 'json';
   if (lower.endsWith('.yaml') || lower.endsWith('.yml')) return 'yaml';
@@ -558,7 +700,9 @@ export function parseWithTimeout(
     );
   }
   parser.setTimeoutMicros(timeoutMs * 1000);
-  const tree = parser.parse(source);
+  let tree: unknown;
+  // web-tree-sitter throws "Parsing failed" itself when the timeout makes the parse return null.
+  try { tree = parser.parse(source); } catch (e: unknown) { if (e instanceof Error && e.message === 'Parsing failed') throw new ChunkerTimeoutError(filePath, timeoutMs); throw e; }
   if (tree === null || tree === undefined) {
     throw new ChunkerTimeoutError(filePath, timeoutMs);
   }
@@ -588,9 +732,61 @@ export async function chunkCodeTextFull(
 
   if (!source.trim()) return { chunks: [], edges: [] };
 
+  // #3768: .svelte/.astro carry real TS/JS in <script> blocks (and the Astro
+  // `---` fence) but map to 'html'. Parse each script region with the TS/JS
+  // grammar over a geometry-preserving mask (absolute line numbers AND
+  // absolute edge byte offsets for free); the markup keeps its html chunks
+  // with the script interiors blanked so text isn't double-indexed.
+  if (isComponentMarkupPath(filePath)) {
+    const componentResult = await chunkComponentMarkup(source, filePath, opts);
+    if (componentResult) return componentResult;
+  }
+
+  return chunkParsedLanguage(source, filePath, language, opts);
+}
+
+/** #3768 orchestration — returns null when the file has no script regions. */
+async function chunkComponentMarkup(
+  source: string,
+  filePath: string,
+  opts: CodeChunkOptions,
+): Promise<ChunkAndEdgeResult | null> {
+  const regions = extractComponentScriptRegions(source, filePath);
+  if (regions.length === 0) return null;
+  const chunks: CodeChunk[] = [];
+  const edges: import('./edge-extractor.ts').ExtractedEdge[] = [];
+  for (const region of regions) {
+    const masked = maskOutsideRegion(source, region);
+    const r = await chunkParsedLanguage(masked, filePath, region.language, opts);
+    chunks.push(...r.chunks);
+    edges.push(...r.edges);
+  }
+  const markup = maskRegions(source, regions);
+  if (markup.trim()) {
+    const m = await chunkParsedLanguage(markup, filePath, 'html', opts);
+    chunks.push(...m.chunks);
+    edges.push(...m.edges);
+  }
+  // Re-number so downstream chunk_index stays unique + sequential per file.
+  return { chunks: chunks.map((c, i) => ({ ...c, index: i })), edges };
+}
+
+async function chunkParsedLanguage(
+  source: string,
+  filePath: string,
+  language: SupportedCodeLanguage,
+  opts: CodeChunkOptions,
+): Promise<ChunkAndEdgeResult> {
+  // #4669: a language with no TOP_LEVEL_TYPES entry (yaml, json, toml, css,
+  // html, ...) can only reach the no-semantic-nodes fallback below; skip the
+  // WASM load + parse (same output) and the false "parsing unavailable" alarm.
+  if (!TOP_LEVEL_TYPES[language]) {
+    return { chunks: fallbackChunks(source, filePath, language, opts), edges: [] };
+  }
+
   const largeThreshold = opts.largeChunkThresholdTokens ?? 1000;
   const chunkTarget = opts.chunkSizeTokens ?? 300;
-  const timeoutMs = resolveChunkerTimeoutMs();
+  const timeoutMs = opts.timeoutMs ?? resolveChunkerTimeoutMs();
 
   // v0.31.2: parser + tree are always reaped via finally. Pre-fix, the
   // catch block returned without delete() — a leak Codex flagged
@@ -619,10 +815,8 @@ export async function chunkCodeTextFull(
     }
 
     const root = (tree as any).rootNode;
-    const topLevelTypes = TOP_LEVEL_TYPES[language];
-    const semanticNodes = topLevelTypes
-      ? root.namedChildren.filter((n: any) => topLevelTypes.has(n.type))
-      : [];
+    const topLevelTypes = TOP_LEVEL_TYPES[language]!;
+    const semanticNodes = root.namedChildren.filter((n: any) => topLevelTypes.has(n.type) || moduleStatementSymbol(n, language, false) !== null);
 
     if (semanticNodes.length === 0) {
       return { chunks: fallbackChunks(source, filePath, language, opts), edges: [] };
@@ -632,7 +826,8 @@ export async function chunkCodeTextFull(
     const nestedConfig = NESTED_EMIT_CONFIG[language];
 
     for (const node of semanticNodes) {
-      const nodeText = source.slice(node.startIndex, node.endIndex).trim();
+      const endNode = chunkEndNode(node, language);
+      const nodeText = source.slice(node.startIndex, endNode.endIndex).trim();
       if (!nodeText) continue;
 
       // v0.20.0 Cathedral II Layer 6 (A3): for class/module/impl nodes,
@@ -652,29 +847,39 @@ export async function chunkCodeTextFull(
       // declaration; top-level chunk still uses the outer node's range
       // so the header shows the `export` keyword for completeness.
       const nestableNode = findNestableParent(node, nestedConfig);
-      const symbolName = extractSymbolName(nestableNode ?? node);
+      const elixirDef = language === 'elixir' ? elixirDefinition(node) : null;
+      const definedName = language === 'elixir' ? elixirDef?.name ?? null
+        : topLevelTypes.has(node.type) ? extractSymbolName(nestableNode ?? node) : null;
+      // #5001: a top-level statement or anonymous definition containing a call is module-level code
+      const moduleSymbol = moduleStatementSymbol(node, language, definedName !== null);
+      const symbolName = moduleSymbol?.symbolName ?? definedName;
       // For SQL `statement` wrappers, the meaningful type lives on the inner
       // child. extractSymbolName already dives in for the name; mirror that
       // here so chunk headers say "table users" not "statement users".
-      const typeNode = (nestableNode ?? node);
-      const symbolType = (typeNode.type === 'statement' && typeNode.namedChildCount === 1)
+      // #3821: same for Python decorated_definition — the header must say
+      // "function cached_fn" / "class Config", not "decorated definition".
+      const typeNode = unwrapDecorated(nestableNode ?? node);
+      const symbolType = moduleSymbol?.symbolType ?? elixirDef?.type ?? ((typeNode.type === 'statement' && typeNode.namedChildCount === 1)
         ? normalizeSymbolType(typeNode.namedChild(0).type)
-        : normalizeSymbolType(typeNode.type);
+        : normalizeSymbolType(typeNode.type));
 
-      if (nestableNode && symbolName && nestedConfig) {
+      if (nestableNode && !moduleSymbol && symbolName && nestedConfig) {
         const before = chunks.length;
         emitNestedScoped(nestableNode, [], source, filePath, language, nestedConfig, chunks);
         if (chunks.length > before) continue;
       }
 
       if (estimateTokens(nodeText) <= largeThreshold) {
-        chunks.push(buildChunk({
+        const chunk = buildChunk({
           body: nodeText, filePath, language, symbolName, symbolType,
           startLine: node.startPosition.row + 1,
-          endLine: node.endPosition.row + 1,
+          endLine: endNode.endPosition.row + 1,
           index: chunks.length,
           parentSymbolPath: [],
-        }));
+        });
+        if (declaresFunctionValue(typeNode)) chunk.metadata.definesFunction = true;
+        if (!moduleSymbol && moduleStatementSymbol(node, language, false)) chunk.metadata.holdsCall = true;
+        chunks.push(chunk);
         continue;
       }
 
@@ -684,7 +889,7 @@ export async function chunkCodeTextFull(
         chunks.push(buildChunk({
           body: nodeText, filePath, language, symbolName, symbolType,
           startLine: node.startPosition.row + 1,
-          endLine: node.endPosition.row + 1,
+          endLine: endNode.endPosition.row + 1,
           index: chunks.length,
           parentSymbolPath: [],
         }));
@@ -726,7 +931,8 @@ export async function chunkCodeTextFull(
       return { chunks: fallbackChunks(source, filePath, language, opts), edges: rawEdges };
     }
     return { chunks: capOversizedChunks(mergeSmallSiblings(chunks, chunkTarget), filePath, language, opts), edges: rawEdges };
-  } catch {
+  } catch (err: unknown) {
+    warnParseFailure(language, filePath, err);
     return { chunks: fallbackChunks(source, filePath, language, opts), edges: [] };
   } finally {
     // v0.31.2 (codex C4): single cleanup site so a thrown
@@ -752,9 +958,9 @@ export async function chunkCodeTextFull(
  * the chunker respect the user's chunkSizeTokens budget instead of
  * letting the file's AST dictate it.
  *
- * Merged chunks lose their individual symbolName (set to null) and
- * get symbolType='merged'. The header shows the line range of the
- * merged group. Single-chunk groups pass through unchanged.
+ * Merged chunks lose their individual symbolName (set to null) and get symbolType='merged', except a run holding a
+ * #5001 `__module__` statement, which keeps that identity (code-module-chunks.ts). The header shows the line range
+ * of the merged group. Single-chunk groups pass through unchanged.
  */
 function mergeSmallSiblings(chunks: CodeChunk[], chunkTarget: number): CodeChunk[] {
   if (chunks.length <= 1) return chunks;
@@ -770,6 +976,17 @@ function mergeSmallSiblings(chunks: CodeChunk[], chunkTarget: number): CodeChunk
   // header (empty parent path, but holds the class declaration) and to
   // nested leaves (non-empty parent path).
   const hasScopedChunks = chunks.some(c => (c.metadata.parentSymbolPath ?? []).length > 0);
+  // #4511: merging nulls out symbolName, and code-def resolves names against
+  // chunk rows, so a merged definition is unreachable — a flat file of short
+  // top-level defs indexed to ZERO symbols (protection previously happened
+  // only as a side effect of hasScopedChunks, which flat files never set).
+  // Upstream intent is to merge import/const RUNS, not definitions — enforce
+  // exactly that: a named definition never starts a merge group and is never
+  // accumulated into one. The set is a derived view of code-def's DEF_TYPES
+  // (def-types.ts), so the lookup allowlist and this guard cannot drift.
+  const isDefChunk = (c: CodeChunk): boolean =>
+    c.metadata.symbolName != null && !isModuleChunk(c) &&
+    (MERGE_PROTECTED_SYMBOL_TYPES.has(c.metadata.symbolType) || c.metadata.definesFunction === true);
   const merged: CodeChunk[] = [];
   let i = 0;
   while (i < chunks.length) {
@@ -781,7 +998,7 @@ function mergeSmallSiblings(chunks: CodeChunk[], chunkTarget: number): CodeChunk
     // class body's 3 × 10-token methods are each their own chunk on
     // purpose — merging would erase the (in ClassName) scope header
     // Layer 6 just added.
-    if (currentTokens >= mergeThreshold || hasScopedChunks || currentIsScoped) {
+    if (currentTokens >= mergeThreshold || hasScopedChunks || currentIsScoped || isDefChunk(current)) {
       merged.push({ ...current, index: merged.length });
       i++;
       continue;
@@ -792,6 +1009,7 @@ function mergeSmallSiblings(chunks: CodeChunk[], chunkTarget: number): CodeChunk
     let j = i + 1;
     while (j < chunks.length) {
       const next = chunks[j]!;
+      if (isDefChunk(next)) break; // #4511: never fold a definition into a run
       const nextTokens = estimateTokens(next.text);
       if (groupTokens + nextTokens > chunkTarget) break;
       group.push(next);
@@ -808,20 +1026,31 @@ function mergeSmallSiblings(chunks: CodeChunk[], chunkTarget: number): CodeChunk
   return merged;
 }
 
+/**
+ * The structured header `buildChunk` prepends: "[Lang] path:N-M symbol\n\n".
+ * It carries line numbers, so it is volatile across edits above a symbol —
+ * `src/core/embed-reuse.ts` keys the embedding-reuse cache on the stripped body.
+ */
+export const CHUNK_HEADER_RE = /^\[[^\]]+\] [^\n]+\n\n/;
+
+/** Chunk text minus its header, or unchanged when there is no header. */
+export function stripChunkHeader(text: string): string {
+  return text.replace(CHUNK_HEADER_RE, '');
+}
+
 function buildMergedChunk(group: CodeChunk[], index: number): CodeChunk {
   const first = group[0]!;
   const last = group[group.length - 1]!;
   // Strip each chunk's structured header line when merging so the combined
   // body reads like the original source. Header is always "[Lang] path:N-M symbol".
-  const bodies = group.map((c) => c.text.replace(/^\[[^\]]+\] [^\n]+\n\n/, ''));
+  const bodies = group.map((c) => stripChunkHeader(c.text));
   const mergedBody = bodies.join('\n\n');
   const header = `[${displayLang(first.metadata.language)}] ${first.metadata.filePath}:${first.metadata.startLine}-${last.metadata.endLine} merged (${group.length} siblings)`;
   return {
     index,
     text: `${header}\n\n${mergedBody}`,
     metadata: {
-      symbolName: null,
-      symbolType: 'merged',
+      ...mergedRunSymbol(group),
       filePath: first.metadata.filePath,
       language: first.metadata.language,
       startLine: first.metadata.startLine,
@@ -866,7 +1095,7 @@ function capOversizedChunks(
     // header's standalone cl100k figure under-counts ~2.5x once the body
     // contains CJK and the weighted branch takes over (see
     // estimateEmbedTokensCeiling).
-    const headerMatch = c.text.match(/^\[[^\]]+\] [^\n]+\n\n/);
+    const headerMatch = c.text.match(CHUNK_HEADER_RE);
     const body = headerMatch ? c.text.slice(headerMatch[0].length) : c.text;
     const bodyCap = Math.max(1, cap - (headerMatch ? estimateEmbedTokensCeiling(headerMatch[0]) : 0));
     for (const piece of splitToTokenBudget(body, bodyCap, opts)) {
@@ -1005,7 +1234,7 @@ function buildChunk(input: {
   const header = `[${displayLang(input.language)}] ${input.filePath}:${input.startLine}-${input.endLine} ${symbol}${parentPath}`;
   // v0.20.0 Cathedral II Layer 5 (A1): fold the qualified name into
   // metadata so edge extraction has a stable identity key.
-  const qualified = buildQualifiedName({
+  const qualified = moduleChunkQualifiedName(input) ?? buildQualifiedName({
     language: input.language,
     symbolName: input.symbolName,
     symbolType: input.symbolType,
@@ -1036,7 +1265,13 @@ function buildChunk(input: {
  */
 function findNestableParent(node: any, config: NestedEmitConfig | undefined): any | null {
   if (!config) return null;
+  if (config.definition) return config.definition(node)?.role === 'parent' ? node : null;
   if (config.parentTypes.has(node.type)) return node;
+  // #3821: a decorated Python class (`@dataclass class Config`) wraps the
+  // class_definition in decorated_definition. Return the OUTER node so the
+  // scope-header chunk's range keeps the decorator text; emitNestedScoped
+  // unwraps for name/type/children.
+  if (config.parentTypes.has(unwrapDecorated(node).type)) return node;
   // One-level unwrap — TS export_statement wraps a class_declaration.
   // We don't go deeper because that would accidentally treat a method
   // inside a class as a top-level parent.
@@ -1060,9 +1295,10 @@ function collectImmediateNestedChildren(node: any, config: NestedEmitConfig): {
   const leaves: any[] = [];
   const scan = (n: any) => {
     for (const child of n.namedChildren) {
-      if (config.parentTypes.has(child.type)) parents.push(child);
-      else if (config.childTypes.has(child.type)) leaves.push(child);
-      if (BODY_NODE_TYPES.has(child.type) || child.type.endsWith('_body')) {
+      const role = config.definition?.(child)?.role;
+      if (role === 'parent' || config.parentTypes.has(child.type)) parents.push(child);
+      else if (role === 'leaf' || config.childTypes.has(child.type)) leaves.push(child);
+      if (BODY_NODE_TYPES.has(child.type) || child.type.endsWith('_body') || config.bodyTypes?.has(child.type)) {
         scan(child);
       }
     }
@@ -1090,18 +1326,25 @@ function emitNestedScoped(
   config: NestedEmitConfig,
   chunks: CodeChunk[],
 ): void {
-  const name = extractSymbolName(node);
+  const nameOf = (n: any): string | null => config.definition ? config.definition(n)?.name ?? null : extractSymbolName(n);
+  const name = nameOf(node);
   if (!name) return;
-  const symbolType = normalizeSymbolType(node.type);
-  const { parents, leaves } = collectImmediateNestedChildren(node, config);
+  // #3821: unwrap decorated_definition for type + child collection (the
+  // class body hangs off the inner def); ranges below stay on `node` so a
+  // decorated class's scope header keeps its decorator line.
+  const def = unwrapDecorated(node);
+  const symbolType = config.definition?.(def)?.type ?? normalizeSymbolType(def.type);
+  const { parents, leaves } = collectImmediateNestedChildren(def, config);
 
   // Parent scope-header chunk: declaration + member digest.
   const digestNames = [
-    ...parents.map(p => extractSymbolName(p)).filter((n): n is string => Boolean(n)),
-    ...leaves.map(l => extractSymbolName(l)).filter((n): n is string => Boolean(n)),
+    ...parents.map(nameOf).filter((n): n is string => Boolean(n)),
+    ...leaves.map(nameOf).filter((n): n is string => Boolean(n)),
   ];
   chunks.push(buildChunk({
-    body: buildScopeHeaderBody(node, source, digestNames),
+    body: config.definition
+      ? textOutside(node, [...parents, ...leaves], source, digestNames)
+      : buildScopeHeaderBody(node, source, digestNames, def),
     filePath, language, symbolName: name, symbolType,
     startLine: node.startPosition.row + 1,
     endLine: node.endPosition.row + 1,
@@ -1116,10 +1359,12 @@ function emitNestedScoped(
     emitNestedScoped(p, newParentPath, source, filePath, language, config, chunks);
   }
 
-  // Leaf children: methods / functions / fields.
+  // Leaf children: methods / functions / fields. #3821: a decorated method
+  // is a decorated_definition leaf — type from the inner def, range from the
+  // outer node so the decorator line ships in the chunk.
   for (const leaf of leaves) {
-    const leafName = extractSymbolName(leaf);
-    const leafType = normalizeSymbolType(leaf.type);
+    const leafName = nameOf(leaf);
+    const leafType = config.definition?.(leaf)?.type ?? normalizeSymbolType(unwrapDecorated(leaf).type);
     const leafText = source.slice(leaf.startIndex, leaf.endIndex).trim();
     if (!leafText) continue;
     chunks.push(buildChunk({
@@ -1133,16 +1378,33 @@ function emitNestedScoped(
   }
 }
 
+/** #7080: a parent's own text with its nested definitions cut out, plus the member digest; nothing is indexed twice. */
+function textOutside(node: any, nested: any[], source: string, memberNames: string[]): string {
+  let text = '';
+  let at = node.startIndex;
+  for (const child of [...nested].sort((a, b) => a.startIndex - b.startIndex)) {
+    text += source.slice(at, child.startIndex);
+    at = child.endIndex;
+  }
+  text = (text + source.slice(at, node.endIndex)).replace(/\n[ \t]*(?=\n)/g, '\n').replace(/\n{3,}/g, '\n\n');
+  return memberNames.length === 0 ? text : `${text}\n\n// Members: ${memberNames.slice(0, 20).join(', ')}`;
+}
+
 /**
  * Build a slim scope-header body for a parent chunk. The full method
  * bodies land in their own nested chunks, so the parent just needs the
  * declaration line + a digest of member names so class-level queries
  * still hit something.
  */
-function buildScopeHeaderBody(node: any, source: string, memberNames: string[]): string {
+function buildScopeHeaderBody(node: any, source: string, memberNames: string[], declNode: any = node): string {
   const full = source.slice(node.startIndex, node.endIndex);
-  const firstLineBreak = full.indexOf('\n');
-  const declaration = firstLineBreak > 0 ? full.slice(0, firstLineBreak) : full.slice(0, 120);
+  // #3821: when `node` is a decorated_definition wrapper, `declNode` is the
+  // inner def — the declaration must run THROUGH the def's first line so a
+  // decorated class header reads "@dataclass\nclass Config:" instead of
+  // stopping at the bare decorator line.
+  const declOffset = Math.max(0, (declNode?.startIndex ?? node.startIndex) - node.startIndex);
+  const firstLineBreak = full.indexOf('\n', declOffset);
+  const declaration = firstLineBreak > 0 ? full.slice(0, firstLineBreak) : full.slice(0, declOffset + 120);
   if (memberNames.length === 0) return declaration;
   return `${declaration}\n\n// Members: ${memberNames.slice(0, 20).join(', ')}`;
 }
@@ -1155,9 +1417,12 @@ interface SplitRange {
 }
 
 function splitLargeNode(node: any, source: string, chunkTarget: number): SplitRange[] {
+  // #3821: a large decorated def's body hangs off the INNER definition —
+  // dive through the wrapper or the splitter finds no body and emits whole.
+  const inner = unwrapDecorated(node);
   const body =
-    node.childForFieldName('body') ||
-    node.namedChildren.find((c: any) => BODY_NODE_TYPES.has(c.type)) ||
+    inner.childForFieldName('body') ||
+    inner.namedChildren.find((c: any) => BODY_NODE_TYPES.has(c.type)) ||
     null;
 
   if (!body || body.namedChildren.length < 2) return [];
@@ -1214,14 +1479,45 @@ function extractSymbolName(node: any): string | null {
     if (nested) return nested;
   }
 
+  // #3821: Python decorated_definition exposes the wrapped def via field
+  // 'definition' (mirrors the TS export_statement 'declaration' dive above).
+  const definition = node.childForFieldName('definition');
+  if (definition) {
+    const nested = extractSymbolName(definition);
+    if (nested) return nested;
+  }
+
   for (const child of node.namedChildren) {
     if (child.type.endsWith('identifier') || child.type === 'constant') {
       const v = sanitize(child.text);
       if (v) return v;
     }
   }
+
+  // #3789: declaration wrappers hold the identifier one level down —
+  // Kotlin  `property_declaration > variable_declaration > simple_identifier`,
+  // TS/JS   `lexical_declaration > variable_declarator` (field: name),
+  // Go      `type_declaration > type_spec` / `const_declaration > const_spec`
+  //         / `var_declaration > var_spec` (field: name),
+  // C/C++   `declaration > init_declarator` (identifier child).
+  // Without this dive those chunks carry symbol_name NULL, so code-def can
+  // never surface them even with their symbol_type in DEF_TYPES. Dive is
+  // restricted to these wrapper kinds only — an arbitrary expression child
+  // must never donate a false name.
+  for (const child of node.namedChildren) {
+    if (NAME_WRAPPER_TYPES.has(child.type)) {
+      const nested = extractSymbolName(child);
+      if (nested) return nested;
+    }
+  }
   return null;
 }
+
+// See the wrapper dive in extractSymbolName (#3789).
+const NAME_WRAPPER_TYPES = new Set([
+  'variable_declaration', 'variable_declarator', 'init_declarator',
+  'type_spec', 'const_spec', 'var_spec',
+]);
 
 // SQL-specific symbol extractor. Returns:
 //   string — DDL statement: extracted target name (table/function/view/index/etc).

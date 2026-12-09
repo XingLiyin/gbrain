@@ -2,25 +2,32 @@
  * takes-quality-eval/runner — orchestrator for one `eval takes-quality run`.
  *
  * Three-model panel scored over a sample of takes. Each cycle dispatches
- * gateway.chat() to all 3 models in parallel via Promise.allSettled, parses
- * the JSON via the shared eval-shared/json-repair, drops models with
+ * gateway.chat() to all 3 models in parallel via Promise.allSettled (thinking
+ * off, #5331), parses the JSON via the shared eval-shared/json-repair, re-asks
+ * each malformed slot once with the same model and sample (#5325; a correction
+ * replaces the first attempt only when it validates), drops models with
  * incomplete dim scores (codex review #5), aggregates, and stops early on
  * PASS or INCONCLUSIVE.
  *
- * Budget enforcement (codex review #4 fail-closed): if --budget-usd is set,
- * the runner aborts BEFORE the next call's projected cost would exceed the
- * cap. Pricing comes from pricing.ts; unknown model → loud abort, never
- * silent zero.
+ * Budget enforcement: if --budget-usd is set, the runner aborts BEFORE the
+ * next call's projected cost would exceed the cap. Pricing comes from
+ * pricing.ts (registered overrides, then the canonical table). An unpriced
+ * model refuses up front under a cap (`no_pricing`, fix: register the rate)
+ * and runs with a warning without one.
  *
  * NB: this module is engine-aware (samples takes from DB) but the runner
  * itself doesn't write the receipt — that's `runEval()`'s caller's job
  * (the CLI wires receipt-write after the runner returns).
  */
 import type { BrainEngine } from '../engine.ts';
-import { chat } from '../ai/gateway.ts';
+import { chat, isAvailable, thinkingOffOutputCap } from '../ai/gateway.ts';
+import { getRecipe } from '../ai/recipes/index.ts';
+import { isNativeAnthropicAdaptiveOnly } from '../ai/thinking-off.ts';
+import { splitProviderModelId } from '../model-id.ts';
 import { parseModelJSON } from '../eval-shared/json-repair.ts';
-import { aggregate, type SlotResult, type AggregateResult } from './aggregate.ts';
+import { aggregate, slotFormatFailure, type SlotResult, type AggregateResult } from './aggregate.ts';
 import {
+  MIN_SUCCESSES_FOR_VERDICT,
   RUBRIC_VERSION,
   rubricSha8,
   renderJudgePrompt,
@@ -29,22 +36,119 @@ import {
   corpusSha8,
   modelSetSha8,
 } from './receipt-name.ts';
-import type { TakesQualityReceipt } from './receipt.ts';
-import { estimateCost, getPricing, PricingNotFoundError } from './pricing.ts';
+import type { TakesQualityCorrection, TakesQualityReceipt } from './receipt.ts';
+import { estimateCost, getPricing, unpricedUnderCapError, unpricedWarning } from './pricing.ts';
+import type { PricingOverrides } from '../budget/reservation-cost.ts';
+import { loadPricingOverrides } from '../budget/budget-tracker.ts';
 import { DEFAULT_CYCLES_NONTTY } from '../eval/cycle-default.ts';
+import { TIER_DEFAULTS } from '../model-config.ts';
 
 /**
  * Three distinct providers (uncorrelated judge blind spots). Every entry MUST
- * be listed in its recipe's chat touchpoint AND in the SUPPORTED_MODELS
- * pricing allowlist — pinned by test/default-model-panels.test.ts.
+ * be listed in its recipe's chat touchpoint AND priced for takes-quality
+ * (pricing.ts) — pinned by test/default-model-panels.test.ts.
  * google:gemini-1.5-pro (retired by Google) and openai:gpt-4o (dropped from
- * the OpenAI recipe's chat list) sat here dead until #3510.
+ * the OpenAI recipe's chat list) sat here dead until #3510; gemini-2.0-flash
+ * replaced the former and was itself retired before it was ever swept.
  */
+/** Receipt `protocol_version`: thinking-off judges plus one correction per malformed slot. */
+export const TAKES_QUALITY_PROTOCOL_VERSION = 2;
+
+function correctionPrompt(prompt: string, formatFailure: string): string {
+  return `${prompt}\n\nYour previous response failed validation: ${formatFailure}\n` +
+    'Return a complete replacement in the requested JSON shape, with a score for every dimension. ' +
+    'Do not invent scores when evidence is insufficient.';
+}
+
+/** Each judge call's requested output cap; `judgeCallCostUsd` prices the cap `chat()` actually sends. */
+export const JUDGE_MAX_TOKENS = 2000;
+/** Output cap for native Anthropic adaptive-only judges (Opus 5.5, Fable 5.x); mirrors grade-takes.ts. */
+export const JUDGE_ADAPTIVE_MAX_TOKENS = 4096;
+/** Assumed judge prompt size for the pre-call projection (real usage is counted after each call). */
+const PROJECTED_INPUT_TOKENS = 5000;
+
+export interface TakesJudgeCallOptions {
+  maxTokens: number;
+  thinking?: 'off';
+  providerOptions?: { anthropic: { thinking: { type: 'adaptive' }; effort: 'low' } };
+  budgetedOutputTokens: number;
+}
+
+/** Resolve chat options and budgeted output cap for one takes-quality judge call. */
+export function resolveTakesJudgeCallOptions(modelId: string, requestedMaxTokens: number = JUDGE_MAX_TOKENS): TakesJudgeCallOptions {
+  if (isNativeAnthropicAdaptiveOnly(modelId)) {
+    const cap = Math.max(requestedMaxTokens, JUDGE_ADAPTIVE_MAX_TOKENS);
+    return {
+      maxTokens: cap,
+      providerOptions: { anthropic: { thinking: { type: 'adaptive' }, effort: 'low' } },
+      budgetedOutputTokens: cap,
+    };
+  }
+  return {
+    maxTokens: requestedMaxTokens,
+    thinking: 'off',
+    budgetedOutputTokens: thinkingOffOutputCap(modelId, requestedMaxTokens),
+  };
+}
+
+/** Worst-case price of one judge call (or correction) to `modelId`, or null when unpriced. */
+export function judgeCallCostUsd(modelId: string, overrides?: PricingOverrides): number | null {
+  return estimateCost(modelId, PROJECTED_INPUT_TOKENS, resolveTakesJudgeCallOptions(modelId).budgetedOutputTokens, overrides);
+}
+
+// Matches gbrain eval cross-modal's 3-provider frontier panel (Google,
+// Anthropic, DeepSeek) so replacing openai:gpt-6.2-sol with
+// google:gemini-4-neon keeps three distinct provider families.
 export const DEFAULT_MODEL_PANEL = [
-  'openai:gpt-5.2',
-  'anthropic:claude-opus-4-7',
-  'google:gemini-2.0-flash',
+  'google:gemini-4-neon',
+  TIER_DEFAULTS.deep,
+  'deepseek:deepseek-v4-pro',
 ] as const;
+
+function formatUnavailableJudgeHint(modelId: string): string {
+  const { provider } = splitProviderModelId(modelId);
+  const required = provider ? getRecipe(provider)?.auth_env?.required : undefined;
+  return required && required.length > 0 ? `${modelId} (set ${required.join(', ')})` : modelId;
+}
+
+export interface JudgePanelQuorumResult {
+  ok: boolean;
+  usable: string[];
+  unavailable: string[];
+  message?: string;
+}
+
+/**
+ * Partition panel models into usable vs unavailable providers before any paid
+ * call so missing quorum returns a zero-call inconclusive receipt (exit 2) and
+ * partial 2/3 panels only price and call their usable slots.
+ */
+export function checkJudgePanelQuorum(
+  models: readonly string[],
+  available: (modelId: string) => boolean = (m) => isAvailable('chat', m),
+): JudgePanelQuorumResult {
+  const usable: string[] = [];
+  const unavailable: string[] = [];
+  for (const m of models) {
+    if (available(m)) usable.push(m);
+    else unavailable.push(m);
+  }
+  const required = Math.min(models.length, MIN_SUCCESSES_FOR_VERDICT);
+  if (usable.length >= required) {
+    return { ok: true, usable, unavailable };
+  }
+  const usableDesc = usable.length > 0 ? usable.join(', ') : 'none';
+  const missingDesc = unavailable.map(formatUnavailableJudgeHint).join(', ');
+  return {
+    ok: false,
+    usable,
+    unavailable,
+    message:
+      `INCONCLUSIVE: eval takes-quality requires at least ${required} usable judge model${required === 1 ? '' : 's'} for quorum, ` +
+      `but only ${usable.length}/${models.length} can run (usable: ${usableDesc}). ` +
+      `Unavailable: ${missingDesc}. Configure the missing provider key(s) or pass --models <a,b,c> with at least ${required} configured model${required === 1 ? '' : 's'}.`,
+  };
+}
 
 export interface RunOpts {
   /** Sample size from the takes table. Default 100. */
@@ -119,12 +223,16 @@ async function callOneModel(
   abortSignal?: AbortSignal,
 ): Promise<SlotResult & { _usage?: { input_tokens: number; output_tokens: number } }> {
   try {
+    const callOpts = resolveTakesJudgeCallOptions(modelId);
     const result = await chat({
       model: modelId,
       system: 'You are an evaluation judge. Return strict JSON in the requested shape. Do not include markdown fences in your final response.',
       messages: [{ role: 'user', content: systemPrompt }],
-      maxTokens: 2000,
+      maxTokens: callOpts.maxTokens,
       abortSignal,
+      allowFallback: false,
+      ...(callOpts.thinking ? { thinking: callOpts.thinking } : {}),
+      ...(callOpts.providerOptions ? { providerOptions: callOpts.providerOptions } : {}),
     });
     try {
       const parsed = parseModelJSON(result.text);
@@ -165,16 +273,28 @@ export async function runEval(engine: BrainEngine, opts: RunOpts = {}): Promise<
     throw new Error('fs source not yet wired in v0.32; use --source db');
   }
 
-  // Pre-flight pricing check (codex review #4 fail-closed): every requested
-  // model must be in the pricing table when --budget-usd is set, otherwise
-  // budget enforcement is meaningless.
-  if (budgetUsd !== null) {
-    for (const m of models) {
-      try { getPricing(m); } catch (e) {
-        if (e instanceof PricingNotFoundError) throw e;
-        throw e;
-      }
-    }
+  // Check panel quorum up front so unavailable slots on a multi-model panel
+  // are never priced, noted, or invoked. Single-model panels keep full pricing
+  // enforcement for all requested models.
+  const quorum = checkJudgePanelQuorum(models);
+  const unavailableSet = new Set(quorum.unavailable);
+  const pricedModels = models.length >= MIN_SUCCESSES_FOR_VERDICT
+    ? (quorum.ok ? quorum.usable : [])
+    : [...models];
+
+  // Pre-flight pricing: a cap is enforceable only when every runnable model is priced.
+  const overrides = await loadPricingOverrides(engine);
+  for (const m of pricedModels) {
+    if (getPricing(m, overrides)) continue;
+    if (budgetUsd !== null) throw unpricedUnderCapError(m, budgetUsd);
+    process.stderr.write(`${unpricedWarning(m)}\n`);
+  }
+  for (const m of pricedModels) {
+    const cap = resolveTakesJudgeCallOptions(m).budgetedOutputTokens;
+    if (cap === JUDGE_MAX_TOKENS) continue;
+    process.stderr.write(
+      `[eval takes-quality] note: ${m} cannot turn thinking off; its calls send and are priced at a ${cap}-token output cap\n`,
+    );
   }
 
   // Sample the corpus.
@@ -189,10 +309,42 @@ export async function runEval(engine: BrainEngine, opts: RunOpts = {}): Promise<
   const rubric_sha8 = rubricSha8();
 
   const ts = new Date().toISOString();
+
+  // When fewer than MIN_SUCCESSES_FOR_VERDICT panel models have usable providers,
+  // return a zero-call inconclusive receipt (exit 2) naming missing keys and --models.
+  if (!quorum.ok) {
+    const receipt: TakesQualityReceipt = {
+      schema_version: 1,
+      ts,
+      rubric_version: RUBRIC_VERSION,
+      rubric_sha8,
+      corpus: { source, n_takes: nTakes, slug_prefix: opts.slugPrefix ?? null, corpus_sha8 },
+      prompt_sha8,
+      models_sha8,
+      models: [...models],
+      cycles_run: 0,
+      successes_per_cycle: [],
+      verdict: 'inconclusive',
+      scores: {},
+      overall_score: null,
+      cost_usd: 0,
+      improvements: [],
+      errors: quorum.unavailable.map(m => ({
+        modelId: m,
+        error: `provider_unavailable: ${formatUnavailableJudgeHint(m)}`,
+      })),
+      verdictMessage: quorum.message,
+      protocol_version: TAKES_QUALITY_PROTOCOL_VERSION,
+      correction_selection_rule: 'corrected_if_valid',
+    };
+    return { receipt, budgetAborted: false };
+  }
+
   const successes_per_cycle: number[] = [];
   let cumulativeCost = 0;
   let budgetAborted = false;
   let lastAggregate: AggregateResult | null = null;
+  const corrections: TakesQualityCorrection[] = [];
 
   for (let cycle = 0; cycle < cycles; cycle++) {
     if (opts.abortSignal?.aborted) {
@@ -200,14 +352,14 @@ export async function runEval(engine: BrainEngine, opts: RunOpts = {}): Promise<
       break;
     }
 
-    // Project the worst-case spend for this cycle if budget is set. We
-    // assume the prompt is ~5k tokens input + ~2k output per model; the
-    // cap fires before the call if the projection would exceed remaining
-    // budget. (Real usage is captured post-call from result.usage.)
+    // Project the worst-case spend for runnable judges in this cycle if budget
+    // is set (~5k input tokens plus each runnable judge's output cap). Unavailable
+    // slots are not called and are recorded as provider_unavailable in the receipt.
     if (budgetUsd !== null) {
       let projected = 0;
       for (const m of models) {
-        try { projected += estimateCost(m, 5000, 2000); } catch { /* unreachable: pre-flight checked */ }
+        if (unavailableSet.has(m)) continue;
+        projected += judgeCallCostUsd(m, overrides) ?? 0;
       }
       if (cumulativeCost + projected > budgetUsd) {
         process.stderr.write(
@@ -220,7 +372,15 @@ export async function runEval(engine: BrainEngine, opts: RunOpts = {}): Promise<
     }
 
     const settled = await Promise.allSettled(
-      models.map(m => callOneModel(m, prompt, opts.abortSignal)),
+      models.map(m =>
+        unavailableSet.has(m)
+          ? Promise.resolve<SlotResult>({
+              ok: false,
+              modelId: m,
+              error: `provider_unavailable: ${formatUnavailableJudgeHint(m)}`,
+            })
+          : callOneModel(m, prompt, opts.abortSignal),
+      ),
     );
     const slots: SlotResult[] = [];
     for (let i = 0; i < settled.length; i++) {
@@ -229,13 +389,35 @@ export async function runEval(engine: BrainEngine, opts: RunOpts = {}): Promise<
       if (s.status === 'fulfilled') {
         const r = s.value as SlotResult & { _usage?: { input_tokens: number; output_tokens: number } };
         if (r._usage) {
-          try { cumulativeCost += estimateCost(m, r._usage.input_tokens, r._usage.output_tokens); }
-          catch { /* unknown model + no budget cap → skip cost addition */ }
+          cumulativeCost += estimateCost(m, r._usage.input_tokens, r._usage.output_tokens, overrides) ?? 0;
         }
         slots.push(r);
       } else {
         slots.push({ ok: false, modelId: m, error: `allSettled_rejected: ${String(s.reason)}` });
       }
+    }
+    // #5325: one same-model correction per malformed slot, priced against the
+    // cap before it is sent. Provider errors and valid low scores never re-run.
+    for (let i = 0; i < slots.length; i++) {
+      const firstError = slotFormatFailure(slots[i]!);
+      if (!firstError) continue;
+      const m = models[i]!;
+      const skipped = opts.abortSignal?.aborted ? 'aborted'
+        : budgetUsd !== null && cumulativeCost + (judgeCallCostUsd(m, overrides) ?? 0) > budgetUsd ? 'budget'
+        : null;
+      if (skipped) {
+        corrections.push({ cycle, modelId: m, first_error: firstError, corrected: null, skipped_reason: skipped });
+        continue;
+      }
+      const retry = await callOneModel(m, correctionPrompt(prompt, firstError), opts.abortSignal);
+      if (retry._usage) cumulativeCost += estimateCost(m, retry._usage.input_tokens, retry._usage.output_tokens, overrides) ?? 0;
+      const retryError = retry.ok ? slotFormatFailure(retry) : retry.error;
+      corrections.push({
+        cycle, modelId: m, first_error: firstError,
+        corrected: retryError === null ? 'valid' : 'invalid',
+        ...(retryError !== null ? { corrected_error: retryError } : {}),
+      });
+      if (retryError === null) slots[i] = retry;
     }
     const agg = aggregate({ slots });
     lastAggregate = agg;
@@ -275,6 +457,9 @@ export async function runEval(engine: BrainEngine, opts: RunOpts = {}): Promise<
     improvements: lastAggregate.topImprovements,
     errors: lastAggregate.errors,
     verdictMessage: lastAggregate.verdictMessage,
+    protocol_version: TAKES_QUALITY_PROTOCOL_VERSION,
+    correction_selection_rule: 'corrected_if_valid',
+    ...(corrections.length > 0 ? { corrections } : {}),
   };
 
   return { receipt, budgetAborted };

@@ -5,6 +5,7 @@
 
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
 import { setupDB, teardownDB, hasDatabase, getEngine } from './helpers.ts';
+import { asOwner } from '../helpers/owner-tier.ts';
 import { dispatchToolCall } from '../../src/mcp/dispatch.ts';
 import {
   getBrainHotMemoryMeta,
@@ -17,14 +18,16 @@ const d = RUN ? describe : describe.skip;
 beforeAll(async () => {
   if (!RUN) return;
   const engine = await setupDB();
-  await engine.insertFact(
-    { fact: 'world fact', kind: 'fact', entity_slug: 'meta-pg', visibility: 'world', source: 'test' },
-    { source_id: 'default' },
-  );
-  await engine.insertFact(
-    { fact: 'private fact', kind: 'fact', entity_slug: 'meta-pg', visibility: 'private', source: 'test' },
-    { source_id: 'default' },
-  );
+  await asOwner(engine, async tx => {
+    await tx.insertFact(
+      { fact: 'world fact', kind: 'fact', entity_slug: 'meta-pg', visibility: 'world', source: 'test' },
+      { source_id: 'default' },
+    );
+    await tx.insertFact(
+      { fact: 'private fact', kind: 'fact', entity_slug: 'meta-pg', visibility: 'private', source: 'test' },
+      { source_id: 'default' },
+    );
+  });
 });
 
 afterAll(async () => { if (RUN) await teardownDB(); });
@@ -40,9 +43,14 @@ d('_meta injection on Postgres', () => {
     expect(r._meta?.brain_hot_memory).toBeDefined();
   });
 
-  test('remote=true filters to world facts only', async () => {
-    const r = await dispatchToolCall(getEngine(), 'get_stats', {}, {
+  test('remote=true omits hot memory by default and filters to world facts only when includeMeta is true', async () => {
+    const lean = await dispatchToolCall(getEngine(), 'get_stats', {}, {
       remote: true, sourceId: 'default', metaHook: getBrainHotMemoryMeta,
+    });
+    expect(lean.isError).toBeFalsy();
+    expect(lean._meta?.brain_hot_memory).toBeUndefined();
+    const r = await dispatchToolCall(getEngine(), 'get_stats', {}, {
+      remote: true, sourceId: 'default', metaHook: getBrainHotMemoryMeta, includeMeta: true,
     });
     expect(r.isError).toBeFalsy();
     const bhm = r._meta?.brain_hot_memory as { facts: { fact: string }[] } | undefined;
@@ -55,10 +63,10 @@ d('_meta injection on Postgres', () => {
       throw new Error('boom');
     };
     const r = await dispatchToolCall(getEngine(), 'get_stats', {}, {
-      remote: true, sourceId: 'default', metaHook: failHook,
+      remote: true, sourceId: 'default', metaHook: failHook, includeMeta: true,
     });
     expect(r.isError).toBeFalsy();
-    expect(r._meta).toBeUndefined();
+    expect(Object.keys(r._meta ?? {})).toEqual(['access']);
   });
 
   test('recall op itself does NOT get _meta injection (anti-loop)', async () => {

@@ -62,7 +62,11 @@ export const MAX_OUTPUT_TOKENS_CEIL = 32_000;
  */
 export const ANTHROPIC_OUTPUT_CAPS: Record<string, number> = {
   'claude-fable-5': 64_000,
+  'claude-fable-5-1': 64_000,
+  'claude-fable-5-2': 64_000,
+  'claude-opus-5-5': 32_000,
   'claude-opus-5': 32_000,
+  'claude-sonnet-5-5': 64_000,
   'claude-sonnet-5': 64_000,
   'claude-opus-4-8': 32_000,
   'claude-opus-4-7': 32_000,
@@ -539,6 +543,7 @@ async function runJudgeChunk(
     // (judge truncation at default 36-96 idea batches).
     maxTokens: computeJudgeMaxTokens(ideas.length, options.modelOverride),
     abortSignal: options.abortSignal,
+    allowFallback: false,
   });
 
   const parsed = parseJudgeJSON(result.text);

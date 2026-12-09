@@ -30,12 +30,16 @@
  *   - --json: structured response for agents.
  */
 
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
+import { prepareLocalCaptureFile } from './capture-convert.ts';
+import { isDocumentConversionError, parseZipMaxRatioConfig, readOptionalEngineConfig } from '../core/converters/types.ts';
+import { readStdinPayload } from '../core/stdin-read.ts';
+import { resolve } from 'node:path';
 import type { BrainEngine } from '../core/engine.ts';
 import { loadConfig, isThinClient } from '../core/config.ts';
 import { callRemoteTool, unpackToolResult, RemoteMcpError } from '../core/mcp-client.ts';
 import { computeContentHash } from '../core/ingestion/types.ts';
-import { operations } from '../core/operations.ts';
+import { operations, opError } from '../core/operations.ts';
 import type { OperationContext } from '../core/operations.ts';
 import { resolveSourceWithTier } from '../core/source-resolver.ts';
 // Pure content helpers moved to core (shared with the capture MCP op — the
@@ -44,10 +48,20 @@ import { resolveSourceWithTier } from '../core/source-resolver.ts';
 import {
   defaultSlug,
   detectBinaryNullByte,
+  detectBinarySignature,
   normalizeForHash,
   deriveTitle,
+  explicitCaptureType,
   mergeCaptureFrontmatter,
 } from '../core/capture-content.ts';
+import { randomUUID } from 'node:crypto';
+import { parseMutationPrecondition } from '../core/persistence/preconditions.ts';
+import { isWriteReceipt, type WriteReceipt } from '../core/persistence/types.ts';
+import { currentCliWriteWait } from '../core/persistence/write-wait.ts';
+import { maybeDelegateLocalOperation } from '../core/persistence/local-client.ts';
+import { getCliOptions } from '../core/cli-options.ts';
+import { reportPersistenceCliError } from './persistence-delegate.ts';
+import { PAGE_MAX_BYTES } from '../core/page-size-policy.ts';
 
 export { detectBinaryNullByte, normalizeForHash, mergeCaptureFrontmatter } from '../core/capture-content.ts';
 
@@ -60,6 +74,9 @@ interface RunOpts {
   source?: string;
   quiet?: boolean;
   json?: boolean;
+  expected_revision?: string;
+  request_id?: string;
+  force?: boolean;
   // v0.42.x — Life Chronicle (#2390): manual `--type event` frontmatter sugar.
   who?: string;    // comma-separated entity slugs
   what?: string;
@@ -77,6 +94,17 @@ function parseArgs(args: string[]): RunOpts | { help: true; positional: string |
     if (a === '--quiet' || a === '-q') { opts.quiet = true; continue; }
     if (a === '--json') { opts.json = true; continue; }
     if (a === '--stdin') { opts.stdin = true; continue; }
+    if (a === '--force') { opts.force = true; continue; }
+    const mutationFlag = /^--(request-id|expected-revision)(?:=(.*))?$/.exec(a);
+    if (mutationFlag) {
+      const value = mutationFlag[2] ?? args[++i];
+      if (!value || value.startsWith('--')) throw opError('invalid_params', `${mutationFlag[1]} requires a UUID.`, mutationFlag[1] === 'request-id'
+        ? 'Give --request-id the UUID an earlier attempt of this capture printed (it replays that request), or omit it and gbrain generates one.'
+        : 'Give --expected-revision the revision gbrain get --json returned for the page, or omit it to capture without a revision check.');
+      if (mutationFlag[1] === 'request-id') opts.request_id = value;
+      else opts.expected_revision = value;
+      continue;
+    }
     if (a === '--file') {
       const v = args[++i];
       if (v) opts.filePath = v;
@@ -103,7 +131,9 @@ function parseArgs(args: string[]): RunOpts | { help: true; positional: string |
     if (a === '--where') { const v = args[++i]; if (v) opts.where = v; continue; }
     if (a === '--kind') { const v = args[++i]; if (v) opts.kind = v; continue; }
     if (a === '--depth') { const v = args[++i]; if (v) opts.depth = v; continue; }
-    if (a.startsWith('--')) continue; // unknown flag, ignore
+    if (a.startsWith('--')) throw opError('invalid_params', `Unsupported capture option '${a.split('=')[0]}'.`,
+      `Remove ${a.split('=')[0]}; gbrain capture accepts --file, --stdin, --slug, --type, --source, --who, --what, --where, --kind, --depth, --request-id, --expected-revision, --force, --json and --quiet.`,
+      { fix: { argv: ['gbrain', 'capture', '--help'], consent: [], actor: 'agent', why: 'Prints the capture forms and flags.', requires_exclusive: false } });
     positional.push(a);
   }
   if (positional.length > 0) {
@@ -133,6 +163,9 @@ Options:
                        registration scopes the source).
   --quiet, -q          Print just the slug on stdout (for shell pipelines)
   --json               JSON output for agents
+  --request-id UUID     Retry the same logical capture with its original UUID
+  --expected-revision UUID  Replace only this version of an existing page
+  --force              Explicitly replace an existing page without a revision
   --help, -h           Show this help
 
 Notes:
@@ -144,9 +177,8 @@ Notes:
     before hashing). The daemon's 24h LRU dedup uses this hash.
   - source_kind in the DB is ALWAYS 'capture-cli' for invocations of this
     command. --source maps to the source_id DB column, NOT to source_kind.
-    Different --type values write to the SAME slug for the same content
-    (slug = content hash), so a later capture with a different --type
-    overwrites the prior page.
+    Replacing an existing slug requires --expected-revision or --force.
+    Keep --request-id unchanged when retrying the same capture.
 
 Examples:
   gbrain capture "remember to follow up on the X deal"
@@ -154,15 +186,6 @@ Examples:
   gbrain capture --file ./notes/today.md --slug daily/2026-05-20
   JOB=$(gbrain capture "..." --quiet)
 `;
-
-
-async function readStdinBuffer(): Promise<Buffer> {
-  const chunks: Buffer[] = [];
-  for await (const chunk of process.stdin) {
-    chunks.push(typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : (chunk as Buffer));
-  }
-  return Buffer.concat(chunks);
-}
 
 
 /**
@@ -211,6 +234,8 @@ interface CaptureResult {
   path?: string;
   source_kind: string;
   captured_at: string;
+  revision?: string;
+  write_request?: WriteReceipt;
 }
 
 function printReceipt(result: CaptureResult, quiet: boolean, json: boolean): void {
@@ -230,9 +255,41 @@ function printReceipt(result: CaptureResult, quiet: boolean, json: boolean): voi
     console.log(`  file:          ${result.path}`);
   }
   console.log(`  captured_at:   ${result.captured_at}`);
+  if (result.revision) console.log(`  revision:      ${result.revision}`);
+  if (result.write_request) console.log(`  request_id:    ${result.write_request.request_id}`);
 }
 
-export async function runCapture(engine: BrainEngine | null, args: string[]): Promise<void> {
+/**
+ * The `capture` operation parameters one CLI invocation submits, on every
+ * transport (direct handler, resident-owner IPC, thin-client HTTP). The
+ * provenance trio (`source_kind`, `source_uri`, `ingested_via`) is trusted
+ * local CLI provenance: the owner stores it for a local caller and replaces it
+ * with `mcp:capture` for a remote one (page-mutations.ts), so a thin client
+ * sends none of it. #6524: every key here is declared on the op, which the
+ * dispatch unknown-parameter check requires of a write
+ * (test/capture-cli-params-contract-6524.test.ts).
+ */
+function captureParams(parsed: RunOpts, content: string, precondition: Record<string, unknown>, thinClient: boolean): Record<string, unknown> {
+  return {
+    content,
+    ...precondition,
+    ...(parsed.slug ? { slug: parsed.slug } : {}),
+    ...(parsed.type ? { type: parsed.type } : {}),
+    ...(parsed.who ? { who: parsed.who } : {}),
+    ...(parsed.what ? { what: parsed.what } : {}),
+    ...(parsed.where ? { where: parsed.where } : {}),
+    ...(parsed.kind ? { kind: parsed.kind } : {}),
+    ...(parsed.depth ? { depth: parsed.depth } : {}),
+    ...(thinClient ? {} : {
+      source_kind: 'capture-cli',
+      // #5622: the owner maps a local file to its source-relative origin (or 'cli-file'); no file URI or home path is stored.
+      ...(parsed.filePath ? { local_file: resolve(parsed.filePath) } : { source_uri: parsed.stdin ? 'stdin' : 'cli-positional' }),
+      ingested_via: 'capture-cli',
+    }),
+  };
+}
+
+export async function runCapture(engine: BrainEngine | null, args: string[], options: { getEngine?: () => Promise<BrainEngine> } = {}): Promise<void> {
   const parsed = parseArgs(args);
   if ('help' in parsed) {
     console.log(HELP);
@@ -259,18 +316,87 @@ export async function runCapture(engine: BrainEngine | null, args: string[]): Pr
   let rawBuffer: Buffer | null = null;
   let inputLabel = ''; // for error messages
   if (parsed.stdin) {
-    rawBuffer = await readStdinBuffer();
+    // Bounded read (C5): an open-but-silent pipe times out instead of hanging,
+    // and partial input is never captured. Raw bytes reach the binary guards.
+    const read = await readStdinPayload('echo "a thought" | gbrain capture --stdin');
+    if (!read.ok) {
+      console.error(`gbrain capture: ${read.message}`);
+      process.exit(1);
+    }
+    rawBuffer = read.raw;
     inputLabel = 'stdin';
   } else if (parsed.filePath) {
     inputLabel = parsed.filePath;
+    // GST-5463 (sb2-06): sniff magic bytes + extension from a single open handle
+    // BEFORE the >24 MiB streaming branch so convertible documents up to 32 MiB
+    // convert cleanly to bounded Markdown across PGLite, Postgres, managed git,
+    // and thin-client installs.
+    let convertedMarkdown: string | null = null;
     try {
-      // No encoding => returns Buffer; binary guard sees raw bytes.
-      rawBuffer = readFileSync(parsed.filePath);
-    } catch (e) {
+      const prepared = await prepareLocalCaptureFile(parsed.filePath, async () => {
+        if (isThinClient(cfg)) return undefined;
+        let localEngine = engine;
+        if (!localEngine && options.getEngine) {
+          try {
+            localEngine = await options.getEngine();
+            engine = localEngine;
+          // silent-read-ok: if local engine is unavailable, fall back to default zip ratio and let capture report connection state
+          } catch {
+            return undefined;
+          }
+        }
+        const ratio = localEngine
+          ? parseZipMaxRatioConfig(await readOptionalEngineConfig(localEngine, 'ingestion.zip_max_ratio'))
+          : undefined;
+        return ratio !== undefined ? { maxCompressionRatio: ratio } : undefined;
+      });
+      if (prepared.converted) {
+        convertedMarkdown = prepared.markdown;
+        if (prepared.truncated) {
+          console.error(
+            `gbrain capture: WARNING converted document "${parsed.filePath}" was truncated (${prepared.truncatedReason ?? 'budget cap reached'}); inspect frontmatter truncated_reason.`,
+          );
+        }
+      }
+    } catch (error) {
+      if (isDocumentConversionError(error)) {
+        if (await reportPersistenceCliError(error, parsed.json ?? false)) return;
+        console.error(`gbrain capture: ${error.message}`);
+        const { setCliExitVerdict } = await import('../core/cli-force-exit.ts');
+        return setCliExitVerdict(1);
+      }
       console.error(
-        `gbrain capture: failed to read ${parsed.filePath}: ${e instanceof Error ? e.message : String(e)}`,
+        `gbrain capture: failed to read ${parsed.filePath}: ${error instanceof Error ? error.message : String(error)}`,
       );
       process.exit(1);
+    }
+    if (convertedMarkdown !== null) {
+      rawBuffer = Buffer.from(convertedMarkdown, 'utf8');
+    } else {
+      // Wave B: a trusted local file over the page ceiling streams (src/cli/commands/append.ts streamLocalCapture).
+      if (!isThinClient(cfg) && (statSync(parsed.filePath, { throwIfNoEntry: false })?.size ?? 0) > PAGE_MAX_BYTES) {
+        try {
+          const streamed = await (await import('../cli/commands/append.ts')).streamLocalCapture(parsed.filePath, parsed, async () => engine ??= await options.getEngine!());
+          if (streamed) {
+            const { captured_at, ...receipt } = streamed;
+            return printReceipt({ ...receipt, written: false, source_kind: 'capture-cli', captured_at }, parsed.quiet ?? false, parsed.json ?? false);
+          }
+        } catch (error) {
+          if (await reportPersistenceCliError(error, parsed.json ?? false)) return;
+          console.error(`gbrain capture: ${error instanceof Error ? error.message : String(error)}`);
+          const { setCliExitVerdict } = await import('../core/cli-force-exit.ts');
+          return setCliExitVerdict(1);
+        }
+      }
+      try {
+        // No encoding => returns Buffer; binary guard sees raw bytes.
+        rawBuffer = readFileSync(parsed.filePath);
+      } catch (e) {
+        console.error(
+          `gbrain capture: failed to read ${parsed.filePath}: ${e instanceof Error ? e.message : String(e)}`,
+        );
+        process.exit(1);
+      }
     }
   } else if (parsed.content) {
     // Positional content: already a JS string, but route through a Buffer
@@ -282,6 +408,23 @@ export async function runCapture(engine: BrainEngine | null, args: string[]): Pr
   } else {
     console.error('gbrain capture: provide content positionally, --file PATH, or --stdin');
     console.error('Run `gbrain capture --help` for examples.');
+    process.exit(1);
+  }
+
+  // #4022 magic-byte guard runs FIRST: it names the actual format, and it
+  // catches the containers the NUL scan structurally cannot (an ASCII-armored
+  // PDF has no NUL in its head, so pre-fix it was decoded to mojibake and
+  // stored as a page body with its real text silently dropped).
+  const binaryFormat = detectBinarySignature(rawBuffer!);
+  if (binaryFormat !== null) {
+    console.error(
+      `gbrain capture: refusing to capture ${binaryFormat} content from ${inputLabel}\n` +
+      `  Detected by magic bytes. Storing it would write UTF-8 replacement characters as the\n` +
+      `  page body — for container formats the real text is compressed, so it would be lost\n` +
+      `  entirely while the command reported success.\n` +
+      `  Extract the text first, then capture that. For a PDF:\n` +
+      `    pdftotext ${inputLabel === 'stdin' ? 'input.pdf' : inputLabel} - | gbrain capture --stdin --slug <slug>`,
+    );
     process.exit(1);
   }
 
@@ -311,170 +454,86 @@ export async function runCapture(engine: BrainEngine | null, args: string[]): Pr
     process.exit(1);
   }
 
-  // CV15: route source resolution through the canonical 6-tier chain
-  // (flag → env → dotfile → local_path → brain_default → seed_default).
-  // resolveSourceWithTier handles the assertSourceExists check and throws
-  // a friendly error BEFORE put_page is called if the source is missing.
-  // Only run on the LOCAL path — thin-client has no engine handle to
-  // probe the sources table; CV7 above already rejected explicit --source
-  // on thin-client. Implicit source resolution on thin-client uses
-  // 'default' (the server's auth layer scopes the actual write).
-  let resolvedSourceId = 'default';
-  if (!isThinClient(cfg) && engine) {
-    try {
-      const { source_id } = await resolveSourceWithTier(engine, parsed.source ?? null);
-      resolvedSourceId = source_id;
-    } catch (e) {
-      // assertSourceExists throws "Source 'X' not found. Available sources: ..."
-      console.error(`gbrain capture: ${e instanceof Error ? e.message : String(e)}`);
-      process.exit(1);
-    }
-  }
-
-  // CV8 (CLI side): content_hash for the RECEIPT comes from the normalized
-  // rawBody, NOT the assembled fullContent which contains a timestamp.
-  // The daemon's 24h LRU dedup keys on this hash; identical captures must
-  // produce identical hashes. The DB content_hash (importFromContent at
-  // src/core/import-file.ts) gets the same treatment in Phase 3d.
-  const slug = parsed.slug ?? defaultSlug(normalizedBody, new Date(), parsed.type);
-  const fullContent = buildContent(rawBody, parsed);
-  const capturedAt = new Date().toISOString();
+  // Raw input and explicit options are the idempotency intent. The owner
+  // materializes its default slug and capture timestamp once after admission;
+  // retrying a CLI invocation must not produce a different digest.
   const contentHash = computeContentHash(normalizedBody);
-
-  // Thin-client install: route through put_page over MCP. The server's
-  // write-through plumbing handles disk persistence. Per CV6 trust gate,
-  // the server overrides ANY provenance params we send to `mcp:put_page`
-  // — so we deliberately do NOT thread source_kind/source_uri/ingested_via
-  // through the wire (would be discarded server-side, and we don't want
-  // to suggest the values reached the DB column when they didn't).
-  if (isThinClient(cfg)) {
-    let raw: unknown;
-    try {
-      raw = await callRemoteTool(
-        cfg!,
-        'put_page',
-        { slug, content: fullContent },
-        { timeoutMs: 30_000 },
-      );
-    } catch (e) {
-      // A2/T1: detect server-side FK violation and rewrite to friendly hint.
-      // RemoteMcpError wraps the server's error envelope; the underlying
-      // PG message is in the wrapped string.
-      const hint = maybeRewriteSourceFkError(e, parsed.source ?? resolvedSourceId);
-      if (hint) {
-        console.error(`gbrain capture: ${hint}`);
-      } else if (e instanceof RemoteMcpError) {
-        console.error(`gbrain capture: remote put_page failed: ${e.message}`);
-        console.error('Run `gbrain remote doctor` to diagnose the connection.');
-      } else {
-        console.error(
-          `gbrain capture: remote put_page failed: ${e instanceof Error ? e.message : String(e)}`,
-        );
-        console.error('Run `gbrain remote doctor` to diagnose the connection.');
-      }
-      process.exit(1);
-    }
-    const remoteResult = unpackToolResult<{
-      slug: string;
-      status?: string;
-      chunks?: number;
-      write_through?: { written: boolean; path?: string };
-    }>(raw);
-    const result: CaptureResult = {
-      slug: remoteResult.slug,
-      status: remoteResult.status,
-      chunks: remoteResult.chunks,
-      content_hash: contentHash,
-      written: remoteResult.write_through?.written ?? false,
-      path: remoteResult.write_through?.path,
-      // CV3: source_kind ALWAYS 'capture-cli' for capture invocations,
-      // regardless of --source. --source maps to source_id (the DB FK),
-      // not the ingestion-channel taxonomy. Conflating these was the
-      // root cause of WARN-8's audit-trail labeling problem.
-      source_kind: 'capture-cli',
-      captured_at: capturedAt,
-    };
-    printReceipt(result, parsed.quiet ?? false, parsed.json ?? false);
-    return;
-  }
-
-  // Local install: route through put_page operation directly so we
-  // exercise the same write-through path the MCP server uses.
-  if (!engine) {
-    console.error('gbrain capture: engine not connected');
-    process.exit(1);
-  }
-  const putPageOp = operations.find((o) => o.name === 'put_page');
-  if (!putPageOp) {
-    console.error('gbrain capture: put_page operation missing (gbrain build issue)');
-    process.exit(1);
-  }
-  const ctx: OperationContext = {
-    engine,
-    config: cfg ?? { engine: 'pglite' as const },
-    logger: {
-      info: (msg: string) => { process.stderr.write(`[capture] ${msg}\n`); },
-      warn: (msg: string) => { process.stderr.write(`[capture] WARN: ${msg}\n`); },
-      error: (msg: string) => { process.stderr.write(`[capture] ERROR: ${msg}\n`); },
-    },
-    dryRun: false,
-    remote: false,
-    // v0.39.3.0 CV15: thread the resolved source from the canonical 6-tier
-    // chain (was `parsed.source ?? 'default'` pre-fix, which silently
-    // ignored env / dotfile / local_path / brain_default tiers — divergent
-    // from every other CLI op's behavior).
-    sourceId: resolvedSourceId,
-  };
+  const capturedAt = new Date().toISOString();
+  let resolvedSourceId = 'default';
+  let requestId: string | undefined;
   try {
-    // v0.39.3.0 WARN-8: pass provenance params to put_page. CV3 source_kind
-    // is always 'capture-cli'; ingested_via is 'put_page' (the write API),
-    // source_uri identifies the file path or stdin marker.
-    const sourceUri = parsed.filePath
-      ? `file://${parsed.filePath}`
-      : parsed.stdin
-        ? 'stdin'
-        : 'cli-positional';
-    const result = (await putPageOp.handler(ctx, {
-      slug,
-      content: fullContent,
-      source_kind: 'capture-cli',
-      source_uri: sourceUri,
-      ingested_via: 'capture-cli',
-    })) as {
-      slug: string;
-      status?: string;
-      chunks?: number;
-      write_through?: { written: boolean; path?: string; skipped?: string };
-    };
-    printReceipt(
-      {
-        slug: result.slug,
-        status: result.status,
-        chunks: result.chunks,
-        content_hash: contentHash,
-        written: result.write_through?.written ?? false,
-        path: result.write_through?.path,
-        // CV3: source_kind is the channel taxonomy, NOT the DB source FK.
-        source_kind: 'capture-cli',
-        captured_at: capturedAt,
-      },
-      parsed.quiet ?? false,
-      parsed.json ?? false,
-    );
-  } catch (e) {
-    // A2: detect FK violation on sources table and rewrite to friendly hint.
-    // resolveSourceWithTier above usually catches missing sources upstream,
-    // but a TOCTOU race (source deleted between pre-flight and put_page) or
-    // an explicit --source bypass would surface here.
-    const hint = maybeRewriteSourceFkError(e, parsed.source ?? resolvedSourceId);
-    if (hint) {
-      console.error(`gbrain capture: ${hint}`);
+    const precondition = parseMutationPrecondition(parsed as unknown as Record<string, unknown>);
+    requestId = precondition.request_id ?? randomUUID();
+    const params = captureParams(parsed, rawBody, { ...precondition, request_id: requestId }, isThinClient(cfg));
+    let result: Record<string, unknown>;
+    // Wave B: a file larger than one request goes through an upload session (src/cli/commands/append.ts).
+    const upload = parsed.filePath ? await import('../cli/commands/append.ts') : null;
+    if (upload?.captureNeedsUpload(params, isThinClient(cfg))) {
+      result = await upload.uploadCapture(rawBody, parsed, requestId, async () => engine ??= await options.getEngine!());
+    } else if (isThinClient(cfg)) {
+      const raw = await callRemoteTool(cfg!, 'capture', params, { timeoutMs: getCliOptions().timeoutMs ?? 30_000, writeWaitMs: currentCliWriteWait().waitMs });
+      result = unpackToolResult<Record<string, unknown>>(raw);
     } else {
-      console.error(
-        `gbrain capture: put_page failed: ${e instanceof Error ? e.message : String(e)}`,
-      );
+      const cli = getCliOptions();
+      const delegated = await maybeDelegateLocalOperation('capture', params, cfg, {
+        brain: cli.brain, source: parsed.source ?? null, timeoutMs: cli.timeoutMs ?? undefined,
+      });
+      if (delegated.handled) result = delegated.result as Record<string, unknown>;
+      else {
+        if (!engine && options.getEngine) engine = await options.getEngine();
+        if (!engine) throw opError('owner_unavailable', 'Capture requires a connected engine or a local persistence owner.',
+          'Run gbrain capture from the CLI on the brain host, where it opens the brain itself or hands the capture to a running gbrain serve.',
+          { fix: { argv: ['gbrain', 'doctor', '--json'], consent: [], actor: 'agent', why: 'Shows whether this machine resolves a brain and whether a serve owns it, read-only.', requires_exclusive: false } });
+        const resolved = await resolveSourceWithTier(engine, parsed.source ?? null);
+        resolvedSourceId = resolved.source_id;
+        const captureOp = operations.find(operation => operation.name === 'capture');
+        if (!captureOp) throw opError('unavailable', 'The capture operation is missing; upgrade this installation.',
+          'This gbrain build has no capture operation. Check for an update and, with the user\'s go-ahead, run gbrain upgrade, then capture again.',
+          { fix: { argv: ['gbrain', 'check-update', '--json'], consent: [], actor: 'agent', why: 'Reports whether a newer gbrain is available, read-only.', requires_exclusive: false } });
+        const ctx: OperationContext = {
+          engine, config: cfg ?? { engine: 'pglite' }, sourceId: resolvedSourceId,
+          remote: false, dryRun: false, writeWaitMs: currentCliWriteWait().waitMs,
+          logger: {
+            info: (message: string) => process.stderr.write(`[capture] ${message}\n`),
+            warn: (message: string) => process.stderr.write(`[capture] WARN: ${message}\n`),
+            error: (message: string) => process.stderr.write(`[capture] ERROR: ${message}\n`),
+          },
+        };
+        result = await captureOp.handler(ctx, params) as Record<string, unknown>;
+      }
     }
-    process.exit(1);
+    const receipt = isWriteReceipt(result.write_request) ? result.write_request : undefined;
+    if (receipt && receipt.state !== 'committed') {
+      // Accepted is a real receipt, but never a false claim that capture
+      // finished. Quiet pipelines must not receive a made-up page slug.
+      if (parsed.json) console.log(JSON.stringify(result, null, 2));
+      else console.error(`Capture ${receipt.state}; request_id ${receipt.request_id}. Retry the same request ID for its result.`);
+      return;
+    }
+    const persistence = result.persistence as { file_written?: boolean } | undefined;
+    const writeThrough = result.write_through as { written?: boolean; path?: string } | undefined;
+    printReceipt({
+      slug: result.slug as string,
+      status: result.status as string | undefined,
+      chunks: result.chunks as number | undefined,
+      content_hash: contentHash,
+      written: persistence?.file_written ?? writeThrough?.written ?? false,
+      path: writeThrough?.path,
+      source_kind: 'capture-cli',
+      captured_at: receipt?.created_at ?? capturedAt,
+      ...(receipt ? { write_request: receipt } : {}),
+      ...(typeof result.revision === 'string' ? { revision: result.revision } : {}),
+    }, parsed.quiet ?? false, parsed.json ?? false);
+  } catch (error) {
+    if (await reportPersistenceCliError(error, parsed.json ?? false)) return;
+    const hint = maybeRewriteSourceFkError(error, parsed.source ?? resolvedSourceId);
+    console.error(`gbrain capture: ${hint ?? (error instanceof Error ? error.message : String(error))}`);
+    if (requestId) console.error(`Retry the same capture with --request-id ${requestId}.`);
+    if (parsed.json && error instanceof RemoteMcpError && error.detail?.write_request) {
+      console.log(JSON.stringify({ ...error.detail, request_id: requestId }, null, 2));
+    }
+    const { setCliExitVerdict } = await import('../core/cli-force-exit.ts');
+    setCliExitVerdict(1);
   }
 }
 
@@ -484,8 +543,11 @@ export const __testing = {
   buildContent,
   mergeCaptureFrontmatter,
   deriveTitle,
+  explicitCaptureType,
   parseArgs,
+  captureParams,
   detectBinaryNullByte,
+  detectBinarySignature,
   normalizeForHash,
   maybeRewriteSourceFkError,
 };

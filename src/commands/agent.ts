@@ -2,7 +2,7 @@
  * `gbrain agent` CLI: the user-facing entry point for the v0.15 subagent
  * runtime.
  *
- *   gbrain agent run <prompt> [flags]
+ *   gbrain agent run [flags] <prompt>
  *   gbrain agent logs <job_id> [--follow] [--since <spec>]
  *
  * `run` submits a subagent job (or fan-out of N subagents + aggregator)
@@ -19,9 +19,10 @@ import { MinionQueue } from '../core/minions/queue.ts';
 import { isQueueQuotaExceededError } from '../core/minions/admission.ts';
 import { waitForCompletion, TimeoutError } from '../core/minions/wait-for-completion.ts';
 import type { MinionJobInput, SubagentHandlerData, AggregatorHandlerData } from '../core/minions/types.ts';
-import { resolveSourceId, ALL_SOURCES } from '../core/source-resolver.ts';
+import { resolveSourceId, isResolverUserError, ALL_SOURCES } from '../core/source-resolver.ts';
 import { fetchSource } from '../core/sources-load.ts';
 import { runAgentLogs } from './agent-logs.ts';
+import { TIMEOUT_EXIT_CODE } from '../core/exit-codes.ts';
 
 // ── arg parsing helpers ────────────────────────────────────
 
@@ -38,20 +39,40 @@ function isKnownFlag(s: string): boolean {
 
 // ── command dispatcher ────────────────────────────────────
 
-export async function runAgent(engine: BrainEngine, args: string[]): Promise<void> {
+export async function runAgent(engine: BrainEngine | null, args: string[]): Promise<void> {
   const sub = args[0];
   if (!sub || sub === '--help' || sub === '-h') {
     printHelp();
     return;
   }
 
+  // Subcommand-aware help that STOPS at the `--` terminator: `agent run --
+  // --help` submits the LITERAL prompt; only a pre-`--` --help/-h is a help
+  // request. Answered before any engine or queue work, so the
+  // SELF_HELP_WITHOUT_ENGINE lane (engine === null) prints real help on a
+  // brainless machine and can never submit a job (cathedral-6 eng review).
+  const rest = args.slice(1);
+  const dd = rest.indexOf('--');
+  const helpScan = dd === -1 ? rest : rest.slice(0, dd);
+  const wantsHelp = helpScan.includes('--help') || helpScan.includes('-h');
+
   switch (sub) {
     case 'run':
-      await runAgentRun(engine, args.slice(1));
+      if (wantsHelp) { printHelp(); return; }
+      if (!engine) { console.error('gbrain agent run needs a configured brain. Run `gbrain init` first.'); process.exit(1); }
+      await runAgentRun(engine, rest);
       return;
     case 'logs':
-      await runAgentLogsCmd(engine, args.slice(1));
+      if (wantsHelp) { printHelp(); return; }
+      if (!engine) { console.error('gbrain agent logs needs a configured brain. Run `gbrain init` first.'); process.exit(1); }
+      await runAgentLogsCmd(engine, rest);
       return;
+    case 'register': {
+      const { printRegisterHelp, runAgentRegister } = await import('./agent-register.ts');
+      if (wantsHelp) { printRegisterHelp(); return; }
+      await runAgentRegister(engine, rest);
+      return;
+    }
     default:
       console.error(`gbrain agent: unknown subcommand "${sub}"`);
       printHelp();
@@ -63,14 +84,15 @@ function printHelp(): void {
   console.log(`gbrain agent — durable LLM agent runs (v0.15)
 
 USAGE
-  gbrain agent run <prompt> [flags]
+  gbrain agent run [flags] <prompt>
   gbrain agent logs <job_id> [--follow] [--since <spec>]
+  gbrain agent register <name> --harness <h> [flags]   (see: gbrain agent register --help)
 
 SUBMITTING
   gbrain agent run <prompt>
     --subagent-def <name>        Named plugin subagent (from GBRAIN_PLUGIN_PATH)
     --model <id>                 Model id as provider:model (default: subagent tier model,
-                                  anthropic:claude-sonnet-4-6). Non-Anthropic providers need
+                                  anthropic:claude-sonnet-5-5). Non-Anthropic providers need
                                   agent.use_gateway_loop enabled — see NOTES below.
     --max-turns <n>              Max assistant turns (default 20)
     --tools a,b,c                Subset of registered tool names (comma list)
@@ -85,8 +107,9 @@ SUBMITTING
 
   Flags before the prompt are parsed normally. The no-value switches
   --detach, --follow and --no-follow are ALSO recognized when they trail
-  the prompt, so \`gbrain agent run "do X" --detach\` detaches. Any other
-  --word is treated as prompt text (no error). Use \`--\` to end flag
+  the prompt, so \`gbrain agent run "do X" --detach\` detaches. A value
+  flag above written after the prompt refuses (write it before the prompt);
+  any other --word is treated as prompt text (no error). Use \`--\` to end flag
   parsing and pass the rest verbatim:
     gbrain agent run -- "literally --detach this, with --flags"
 
@@ -110,8 +133,10 @@ NOTES
   Accepted values: true / 1 / yes / on.
 
   The gateway loop needs a provider whose recipe supports chat WITH tool
-  calling — not every recipe under src/core/ai/recipes/ qualifies. A model
-  that cannot call tools is refused at job start with the reason named.
+  calling AND declares supports_subagent_loop: true — not every recipe under
+  src/core/ai/recipes/ qualifies. A model that cannot call tools, or whose
+  tool_call_ids are not replay-stable, is refused at job start with the
+  reason named.
 `);
 }
 
@@ -130,7 +155,10 @@ interface RunFlags {
 }
 
 /** No-value switches that may also trail the prompt and get hoisted out (#1738). */
-const BOOLEAN_TAIL_FLAGS = new Set(['--follow', '--no-follow', '--detach']);
+export const BOOLEAN_TAIL_FLAGS = new Set(['--follow', '--no-follow', '--detach']);
+
+/** Flags parseRunFlags reads with their value in the next argument (the CLI entry's = scan reads the flag zone through this). */
+export const RUN_VALUE_FLAGS = new Set(['--subagent-def', '--model', '--max-turns', '--tools', '--timeout-ms', '--source', '--fanout-manifest']);
 
 function applyBooleanFlag(flags: RunFlags, a: string): void {
   if (a === '--follow') flags.follow = true;
@@ -169,7 +197,9 @@ function parseIntFlagValue(v: string, flag: string): number {
  * Prompt zone: a trailing run of the no-value switches (--detach/--follow/
  * --no-follow) is hoisted out so `agent run "do X" --detach` detaches. Only
  * trailing switches are hoisted; a `--word` elsewhere in the prompt stays
- * verbatim. After an explicit `--`, nothing is hoisted.
+ * verbatim. After an explicit `--`, nothing is hoisted. One of the value
+ * flags in the prompt, up to its first bare `--`, throws (#7672): `agent run
+ * "do X" --tools read` would otherwise run with every tool.
  */
 function parseRunFlags(args: string[]): { flags: RunFlags; rest: string[] } {
   const flags: RunFlags = {
@@ -199,6 +229,13 @@ function parseRunFlags(args: string[]): { flags: RunFlags; rest: string[] } {
     if (!known) break; // unknown --flag → first token of the (freeform) prompt
   }
   const rest = args.slice(i);
+  if (!escaped) {
+    const end = rest.indexOf('--');
+    const stray = (end < 0 ? rest : rest.slice(0, end)).find(a => RUN_VALUE_FLAGS.has(a));
+    if (stray) {
+      throw new Error(`gbrain agent run: ${stray} is in the prompt, so it and its value would be prompt text. Write ${stray} <value> before the prompt and ahead of any word agent run does not read (such as --json or --yes), or put -- before the prompt to keep it as text.`);
+    }
+  }
   // An explicit `--` terminates flag parsing wherever it appears — leading
   // zone (escaped) OR after a positional (the leading loop breaks before it,
   // so `escaped` stays false). Honor both: when the prompt carries a literal
@@ -210,20 +247,6 @@ function parseRunFlags(args: string[]): { flags: RunFlags; rest: string[] } {
     }
   }
   return { flags, rest };
-}
-
-/**
- * Predicate: is this error one of the source resolver's user-facing throws
- * we want to surface as a clean stderr line + exit 1? Mirrors
- * dream.ts:isResolverUserError — anything else (connection failures,
- * genuine bugs) propagates with a stack trace.
- */
-function isResolverUserError(e: unknown): boolean {
-  if (!(e instanceof Error)) return false;
-  const m = e.message;
-  return (m.startsWith('Source "') && m.includes(' not found.'))
-      || m.startsWith('Invalid --source value')
-      || m.startsWith('Invalid GBRAIN_SOURCE value');
 }
 
 /**
@@ -471,7 +494,7 @@ async function followJob(engine: BrainEngine, queue: MinionQueue, jobId: number,
     } catch (e) {
       if (e instanceof TimeoutError) {
         process.stderr.write(`[gbrain agent] timeout after ${e.elapsedMs}ms — job is still running. Check with: gbrain jobs get ${jobId}\n`);
-        process.exit(3);
+        process.exit(TIMEOUT_EXIT_CODE);
       }
       throw e;
     }

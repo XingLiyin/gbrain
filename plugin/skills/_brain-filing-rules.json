@@ -85,7 +85,7 @@
       "kind": "idea",
       "directory": "ideas/",
       "examples": ["product ideas", "essay seeds", "back-of-envelope concepts"],
-      "description": "Generative ideas the user might build, write, or expand later. Stub-shaped pages that mature over time. voice-note-ingest, archive-crawler, and similar capture-flavored skills file here when content is something to potentially act on."
+      "description": "Generative ideas the user might build, write, or expand later. Stub-shaped pages that mature over time. voice-note-ingest, archive-crawler, and similar capture-flavored skills file here when content is something to potentially act on. On gbrain-base-v2, write type: concept and subtype: idea explicitly."
     },
     {
       "kind": "research",
@@ -97,7 +97,7 @@
       "kind": "original",
       "directory": "originals/",
       "examples": ["the user's own theses", "frameworks the user generated", "novel observations the user expressed"],
-      "description": "Pages where the user is the primary author of the idea — original thinking, not summarizations of someone else's work. voice-note-ingest, archive-crawler, signal-detector route content here when the user is the originator."
+      "description": "Pages where the user is the primary author of the idea — original thinking, not summarizations of someone else's work. voice-note-ingest, archive-crawler, signal-detector route content here when the user is the originator. On gbrain-base-v2, write type: concept and subtype: original explicitly."
     },
     {
       "kind": "voice-note",
@@ -134,6 +134,12 @@
       "directory": "media/",
       "examples": ["media/x/{handle}/", "media/audio/", "media/video/"],
       "description": "Format-prefixed parent for media-by-source-format ingest. Subdirectories like media/x/{handle}/ hold X/Twitter archives, media/audio/ holds podcast/voice captures. The format-prefix lives only when the content is sui generis to the source format AND lacks a clean primary-subject directory. Prefer subject-by-subject filing; fall through to media/ only when the source format IS the unifying frame."
+    },
+    {
+      "kind": "inbox",
+      "directory": "inbox/",
+      "examples": ["captured thoughts", "pasted snippets awaiting filing"],
+      "description": "Raw captured content awaiting filing; `gbrain capture` writes here. Move a page to its primary-subject directory once it is understood."
     },
     {
       "kind": "conversation",

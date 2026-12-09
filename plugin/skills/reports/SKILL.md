@@ -19,7 +19,7 @@ tools:
   - put_page
   - search
 mutating: true
-upstream: report-quality-gate@fc834ee
+when_to_use: "Use when the user asks: \"save report\", \"load latest report\", \"what's the latest briefing\", \"show me the pulse\", \"report quality\"."
 ---
 
 # Reports Skill
@@ -39,15 +39,16 @@ This skill guarantees:
    ```yaml
    ---
    title: {report title}
-   type: report
+   type: note            # a type the default pack declares; `report` is undeclared
+   report_type: {category name}
    category: {category name}
    date: {YYYY-MM-DD}
-   time: {HH:MM PT}
+   time: {HH:MM, the user's time zone}
    ---
    ```
 2. **Load latest.** Given a category, find the most recent report file.
 3. **Keyword routing.** Map common queries to report categories:
-   - "email" / "inbox" → ea-inbox-sweep
+   - "email" / "inbox" → inbox-sweep (reports filed before this name may sit under ea-inbox-sweep; check both and take the newest)
    - "social" / "mentions" → social-mentions
    - "briefing" / "morning" → morning-briefing
    - "meeting" → meeting-sync
@@ -133,6 +134,14 @@ Report surfaces route through this gate by harness-routing convention (a
 routing rule the resolver applies, not a mechanical guarantee): morning
 briefings (`skills/briefing/SKILL.md`), meeting digests, research reports,
 and any saved report that carries external links.
+
+## When it fails
+
+Follow the [agent operator protocol](../conventions/agent-operator-protocol.md) for any gbrain error `code`, exit code, `[AGENT]` block or notice block. Specific to this skill:
+
+- A report link fails the delivery scan (broken, dead, indirect): fix it before delivery; a missing link is a warning, not a blocker.
+- Saving the report returns `write_pending` (exit 10): the link 404s until the write commits; poll `gbrain write-request <request_id>` before sharing it.
+- A report lookup (`gbrain search`) is empty with a degraded notice: say the search was keyword-only rather than "no prior report".
 
 ## Anti-Patterns
 

@@ -1,3 +1,4 @@
+import { pgliteOAuthTransaction } from './helpers/oauth.ts';
 // cowork M4 Task 3: end-to-end wiring test for `runDeviceSweepReal` +
 // `buildRealDeviceCleanupDeps` (real git + real SQL) — the pure-core tests in
 // test/device-sweep.test.ts stub every side effect, so this is the one place
@@ -33,7 +34,8 @@ beforeAll(async () => {
     return result.rows;
   };
   registry = new ProvisionRegistry({ sql });
-  oauthProvider = new GBrainOAuthProvider({ sql });
+  oauthProvider = new GBrainOAuthProvider({ sql, transaction: pgliteOAuthTransaction(db),
+    onClientCredentialsIssued: id => registry.recordClientActivity(id) });
 }, 30_000);
 
 afterAll(async () => {

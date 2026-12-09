@@ -17,7 +17,9 @@
 import type { BrainEngine } from '../engine.ts';
 import { runThink, persistSynthesis, type ThinkLLMClient } from '../think/index.ts';
 import { resolveModel } from '../model-config.ts';
-import { BudgetMeter } from './budget-meter.ts';
+import { embedQueryWithPrefix } from '../search/query-prefix.ts';
+import { BudgetMeter, loadAllowUnpriced, loadPricingOverrides, parseBudgetUsd } from './budget-meter.ts';
+import { acceptedPendingReceipt } from '../persistence/accepted-pending.ts';
 
 /**
  * Local phase-result type for auto-think/drift. These phases are not yet
@@ -41,6 +43,8 @@ export interface AutoThinkPhaseOpts {
   client?: ThinkLLMClient;
   /** Override the audit-ledger path (tests). */
   auditPath?: string;
+  /** #5426: source the cycle runs for; syntheses are saved there. */
+  sourceId?: string;
 }
 
 export interface AutoThinkConfig {
@@ -48,6 +52,7 @@ export interface AutoThinkConfig {
   questions: string[];
   maxPerCycle: number;
   budgetUsd: number;
+  allowUnpriced: boolean;
   cooldownDays: number;
   autoCommit: boolean;
 }
@@ -70,7 +75,7 @@ async function loadConfig(engine: BrainEngine): Promise<AutoThinkConfig> {
   // `|| N` coerces an explicit 0 back to the default (budget 0 = "spend nothing",
   // cooldown 0 = "no cooldown"). max_per_cycle stays inline: its Math.max(1, ...)
   // floor already makes 0 invalid there, so no configured value is lost.
-  const budgetUsd = Math.max(0, await getNumberConfig(engine, 'dream.auto_think.budget', 2.0));
+  const budgetUsd = parseBudgetUsd(await engine.getConfig('dream.auto_think.budget'), 2.0);
   const cooldownDays = Math.max(0, await getNumberConfig(engine, 'dream.auto_think.cooldown_days', 30));
 
   return {
@@ -78,6 +83,7 @@ async function loadConfig(engine: BrainEngine): Promise<AutoThinkConfig> {
     questions,
     maxPerCycle: maxPerStr ? Math.max(1, parseInt(maxPerStr, 10) || 5) : 5,
     budgetUsd,
+    allowUnpriced: await loadAllowUnpriced(engine),
     cooldownDays,
     autoCommit: autoCommitStr === 'true',
   };
@@ -122,6 +128,8 @@ export async function runPhaseAutoThink(
 
   const meter = new BudgetMeter({
     budgetUsd: config.budgetUsd,
+    allowUnpriced: config.allowUnpriced,
+    pricingOverrides: await loadPricingOverrides(engine),
     phase: 'auto_think',
     auditPath: opts.auditPath,
   });
@@ -160,9 +168,17 @@ export async function runPhaseAutoThink(
     try {
       const result = await runThink(engine, {
         question: q,
+        // #3734: auto-think uses same vector takes retrieval as interactive think.
+        embedQuestion: (text) => embedQueryWithPrefix(engine, text),
         save: config.autoCommit,
         client: opts.client,
         model: modelId,
+        // The BudgetMeter above priced modelId; a chain hop would spend on a model it never checked.
+        allowFallback: false,
+        // Fail-closed trust: the local dream cycle must say so explicitly, or
+        // trajectory injection degrades to visibility='world' rows.
+        remote: false,
+        ...(opts.sourceId ? { sourceId: opts.sourceId } : {}),
       });
       // #1698: an empty synthesis (no LLM available / malformed output / empty-JSON answer)
       // must NOT count as complete or advance the cooldown — that is the same silent-success
@@ -175,9 +191,16 @@ export async function runPhaseAutoThink(
       const warnings = [...result.warnings];
       let slug: string | undefined;
       if (config.autoCommit) {
-        const persisted = await persistSynthesis(engine, result);
-        slug = persisted.slug || undefined;  // '' = persist-skip signal (#1698)
-        warnings.push(...persisted.warnings);
+        // GST-3612: a managed save accepted but still publishing is progress (#6052): it publishes under its request id,
+        // so the question counts as synthesized and the paid synthesis is not run again next cycle.
+        const persisted = await persistSynthesis(engine, result, opts.sourceId ? { sourceId: opts.sourceId } : {}).catch(e => {
+          const receipt = acceptedPendingReceipt(e);
+          if (!receipt) throw e;
+          warnings.push(`SAVE_PENDING: ${receipt.request_id}`);
+          return null;
+        });
+        slug = persisted?.slug || undefined;  // '' = persist-skip signal (#1698)
+        warnings.push(...persisted?.warnings ?? []);
       }
       results.push({
         question: q,

@@ -18,6 +18,7 @@ import { loadQuestionBank } from '../src/core/bootstrap/assets.ts';
 import { byteFloors } from '../src/core/bootstrap/render.ts';
 import {
   verifyWorkspace,
+  resolveVerifySourceId,
   VERIFY_PROBE_SLUG,
   VERIFY_PROBE_ENTITY_SLUG,
   VERIFY_MAGIC_TOKEN,
@@ -26,8 +27,11 @@ import {
 } from '../src/core/bootstrap/verify.ts';
 import { listVerifyRuns } from '../src/core/bootstrap/status.ts';
 import type { CapabilityReport } from '../src/core/capability.ts';
+import { _resetWriteThroughCacheForTest } from '../src/core/write-through.ts';
 import { operations, type OperationContext } from '../src/core/operations.ts';
 import { loadCorpusPages, loadCorpusQueries } from './helpers/bootstrap-corpus.ts';
+import { claimWorktree } from '../src/core/persistence/ownership.ts';
+import { disposePersistenceConsumer } from '../src/core/persistence/service.ts';
 
 const KEYLESS: CapabilityReport = {
   embeddings: { available: false },
@@ -88,6 +92,11 @@ beforeAll(async () => {
   expect(confirm(ws, h.hash).ok).toBe(true);
 
   const floors = byteFloors(required.length);
+  writeFileSync(
+    join(ws, 'AGENTS.md'),
+    '⛔ **WRITE IT DOWN — SAME TURN, THROUGH THE BRAIN.**\n\n' +
+      '**Gate 7 — Write-back.** Before ending the turn, persist durable learning.\n',
+  );
   writeFileSync(join(ws, 'SOUL.md'), pad('# Soul\n\nIdentity rendered from answers.\n', floors['SOUL.md'] + 200));
   writeFileSync(join(ws, 'USER.md'), pad('# User\n\nTheir literal words are ground truth.\n', floors['USER.md'] + 100));
   mkdirSync(join(ws, 'brain'), { recursive: true });
@@ -138,12 +147,17 @@ describe('verifyWorkspace — keyless pass', () => {
     expect(check(res.checks, 'doctor_green')[0].ok).toBe(true);
     expect(check(res.checks, 'token_sweep')[0].ok).toBe(true);
     expect(check(res.checks, 'byte_floors')[0].ok).toBe(true);
+    expect(check(res.checks, 'writeback_contract')[0].ok).toBe(true);
     expect(check(res.checks, 'secret_scan')[0].ok).toBe(true);
     expect(check(res.checks, 'deny_globs')[0].ok).toBe(true);
     expect(check(res.checks, 'repo_privacy')[0].ok).toBe(true); // local-only
     // execution_env is informational and NEVER gates [D-cloud].
     expect(check(res.checks, 'execution_env')[0].ok).toBe(true);
     for (const c of check(res.checks, 'roundtrip')) expect(c.ok).toBe(true);
+    // #4287 wiring: the active-plane probe runs on every verify; keyless
+    // installs pass it (no active plane exists to split).
+    expect(check(res.checks, 'embedding_plane')[0].ok).toBe(true);
+    expect(check(res.checks, 'embedding_plane')[0].detail).toContain('keyless');
     expect(check(res.checks, 'graph_floor')[0].ok).toBe(true);
     expect(check(res.checks, 'magic_moment')[0].ok).toBe(true);
     expect(check(res.checks, 'capability_report')[0].detail).toContain('keyless');
@@ -261,6 +275,8 @@ describe('verifyWorkspace — keyless pass', () => {
       const scan = check(res.checks, 'secret_scan')[0];
       expect(scan.ok).toBe(false);
       expect(scan.detail).toContain('openai');
+      expect(scan.detail).toContain(`allowlist only a reviewed false positive by appending its fingerprint to ${join(ws, '.gbrain-scan-allow')}`);
+      expect(scan.detail).toContain('write-refusals.md#secret-scan-refusals-and-redaction');
       // Redaction discipline: the finding detail NEVER carries the secret value.
       expect(scan.detail).not.toContain('sk-AAAAAAAAAAAAAAAAAAAAAAAA');
 
@@ -284,6 +300,80 @@ describe('verifyWorkspace — keyless pass', () => {
       rmSync(githubPath, { force: true });
       writeFileSync(userPath, userOriginal);
       writeFileSync(soulPath, soulOriginal);
+    }
+  }, 240_000);
+});
+
+describe('verifyWorkspace — write-through disabled by config', () => {
+  test('sync.write_through=false → roundtrip WARNs naming the config key; the rest of the family still runs', async () => {
+    await engine.setConfig('sync.write_through', 'false');
+    _resetWriteThroughCacheForTest(); // prior verify runs primed the ~30s per-engine cache
+    try {
+      const res = await verifyWorkspace(engine, ws, {
+        sourceId: 'workspace',
+        gbrainHomeDir: home,
+        capabilities: KEYLESS,
+      });
+      const wtWarn = check(res.checks, 'roundtrip').find((c) => c.detail.includes('sync.write_through'));
+      expect(wtWarn).toBeDefined();
+      expect(wtWarn!.ok).toBe(true);
+      expect(wtWarn!.warn).toBe(true);
+      // The remaining roundtrip-family checks still ran off the DB row.
+      expect(check(res.checks, 'graph_floor')[0].ok).toBe(true);
+      expect(check(res.checks, 'magic_moment')[0].ok).toBe(true);
+      expect(res.ok).toBe(true);
+      // No file materialized under brain/ (DB-only by operator choice).
+      expect(existsSync(join(ws, 'brain', `${VERIFY_PROBE_SLUG}.md`))).toBe(false);
+    } finally {
+      await engine.unsetConfig('sync.write_through');
+      _resetWriteThroughCacheForTest();
+    }
+  }, 240_000);
+});
+
+describe('verifyWorkspace — pending corpus transcripts (#6786)', () => {
+  test('a keyed report in a process that cannot serve the extraction model leaves pending transcripts pending', async () => {
+    const corpusDir = mkdtempSync(join(tmpdir(), 'gb-verify-corpus-'));
+    const spool = join(corpusDir, 'sourced');
+    mkdirSync(spool, { recursive: true });
+    const transcript = join(spool, 'sess-verify-example.src-workspace.txt');
+    writeFileSync(transcript, '[user]\nI keep a written log of every product decision.\n\n[assistant]\nNoted.\n');
+    const KEYED: CapabilityReport = { embeddings: { available: false }, extraction: { available: true, provider: 'anthropic' }, search: 'keyword-only', mode: 'keyed' };
+    await engine.setConfig('dream.synthesize.session_corpus_dir', corpusDir);
+    try {
+      // verify's engine never configures the gateway, so no extraction model is servable.
+      const res = await verifyWorkspace(engine, ws, { sourceId: 'workspace', gbrainHomeDir: home, capabilities: KEYED });
+      expect(check(res.checks, 'graph_floor')[0].ok).toBe(true);
+      expect(existsSync(`${transcript}.ingested`)).toBe(false);
+      expect(existsSync(`${transcript}.progress`)).toBe(false);
+    } finally {
+      await engine.unsetConfig('dream.synthesize.session_corpus_dir');
+      rmSync(corpusDir, { recursive: true, force: true });
+    }
+  }, 240_000);
+});
+
+describe('verifyWorkspace — probe cleanup on an early roundtrip exit (#6001)', () => {
+  test('a roundtrip that fails before its cleanup step still removes both probe pages', async () => {
+    // A DIRECTORY where the second probe's file must go: the entity probe lands (row + file), the
+    // probe page's put_page throws, the roundtrip FAILS at step 1 and returns early, which used to
+    // skip removeProbes and leave the entity probe behind.
+    const inTheWay = join(ws, 'brain', `${VERIFY_PROBE_SLUG}.md`);
+    mkdirSync(inTheWay, { recursive: true });
+    try {
+      const res = await verifyWorkspace(engine, ws, { sourceId: 'workspace', gbrainHomeDir: home, capabilities: KEYLESS, skipHooksSmoke: true });
+      const rt = check(res.checks, 'roundtrip');
+      expect(rt.some((c) => !c.ok && c.detail.includes('put_page failed'))).toBe(true);
+      expect(res.checks.filter((c) => c.id === 'graph_floor')).toEqual([]);
+      expect(res.checks.filter((c) => c.id === 'probe_cleanup')).toEqual([]);
+      const probeRows = await engine.executeRaw<{ n: string }>(
+        `SELECT count(*)::text AS n FROM pages WHERE source_id = 'workspace' AND slug = ANY($1::text[])`,
+        [[VERIFY_PROBE_SLUG, VERIFY_PROBE_ENTITY_SLUG]],
+      );
+      expect(probeRows[0].n).toBe('0');
+      expect(existsSync(join(ws, 'brain', `${VERIFY_PROBE_ENTITY_SLUG}.md`))).toBe(false);
+    } finally {
+      rmSync(inTheWay, { recursive: true, force: true });
     }
   }, 240_000);
 });
@@ -313,6 +403,10 @@ describe('verifyWorkspace — engine-plane side effects', () => {
       expect(check.detail).toContain('world');
       expect(check.detail).toContain('facts.default_visibility');
       expect(check.detail).toContain('gbrain config set');
+      // The key governs extraction-path writes only; `remember` hard-defaults
+      // to 'world' — the message must disclose that carve-out (#5605).
+      expect(check.detail).toContain('`remember`');
+      expect(check.detail).toContain('extraction-path');
 
       // Pre-set explicit value survives verify (set-if-unset, never override).
       await e2.setConfig('facts.default_visibility', 'private');
@@ -327,6 +421,7 @@ describe('verifyWorkspace — engine-plane side effects', () => {
       const check2 = res2.checks.find((c) => c.id === 'facts_visibility')!;
       expect(check2.detail).toContain('private');
       expect(check2.detail).toContain('untouched');
+      expect(check2.detail).toContain('`remember`');
     } finally {
       await e2.disconnect();
       rmSync(ws2, { recursive: true, force: true });
@@ -425,6 +520,97 @@ describe('verifyWorkspace — source_id collision resolution', () => {
   }, 240_000);
 });
 
+describe('verifyWorkspace — workspace source registration (#4328)', () => {
+  test("uninitialized workspace resolves through the source resolver to 'default' and verify passes", async () => {
+    const e2 = new PGLiteEngine();
+    await e2.connect({});
+    await e2.initSchema();
+    const ws2 = mkdtempSync(join(tmpdir(), 'gb-verify-uninit-'));
+    try {
+      mkdirSync(join(ws2, 'brain'), { recursive: true });
+      // Identity files above the 0-answer floors (uninit ws — no interview ran).
+      const floors0 = byteFloors(0);
+      writeFileSync(join(ws2, 'SOUL.md'), pad('# Soul\n\nMinimal identity.\n', floors0['SOUL.md'] + 200));
+      writeFileSync(join(ws2, 'USER.md'), pad('# User\n\nMinimal user notes.\n', floors0['USER.md'] + 100));
+      // The writeback_contract check requires the integrated gate; this test
+      // exercises source resolution, not the contract audit.
+      writeFileSync(
+        join(ws2, 'AGENTS.md'),
+        '⛔ **WRITE IT DOWN — SAME TURN, THROUGH THE BRAIN.**\n\n' +
+          '**Gate 7 — Write-back.** Before ending the turn, persist durable learning.\n',
+      );
+      // No manifest at all — the pre-fix hardcoded 'workspace' fallback made
+      // put_page fail its sources FK on any brain that never registered it.
+      const resolved = await resolveVerifySourceId(e2, ws2);
+      expect(resolved).toBe('default');
+      // The shape `gbrain sources add` leaves behind: the resolved source's
+      // local_path is the workspace brain/ so write-through materializes.
+      // (Direct UPDATE — 'default' is seeded by migration, so add would collide.)
+      await e2.executeRaw(`UPDATE sources SET local_path = $1 WHERE id = 'default'`, [join(ws2, 'brain')]);
+      const res = await verifyWorkspace(e2, ws2, {
+        sourceId: resolved,
+        gbrainHomeDir: home,
+        capabilities: KEYLESS,
+        skipHooksSmoke: true,
+        sweepBudgetMs: 5_000,
+      });
+      if (!res.ok) console.error(res.report);
+      expect(res.ok).toBe(true);
+      for (const c of res.checks) expect(c.detail).not.toContain('foreign key');
+    } finally {
+      await e2.disconnect();
+      rmSync(ws2, { recursive: true, force: true });
+    }
+  }, 240_000);
+
+  test('unregistered workspace source → named actionable FAIL, probe writes + hooks smoke skipped, no raw FK error', async () => {
+    const e2 = new PGLiteEngine();
+    await e2.connect({});
+    await e2.initSchema();
+    const ws2 = mkdtempSync(join(tmpdir(), 'gb-verify-unreg-'));
+    try {
+      mkdirSync(join(ws2, 'brain'), { recursive: true });
+      writeManifest(ws2, {
+        format_version: 1,
+        initialized: true,
+        agent_name: 'Unregistered',
+        created_by: 'test',
+        created_at: new Date().toISOString(),
+        source_id: 'workspace',
+      });
+      // Initialized manifest wins resolution — but 'workspace' was never
+      // `gbrain sources add`-ed on this brain.
+      expect(await resolveVerifySourceId(e2, ws2)).toBe('workspace');
+      const res = await verifyWorkspace(e2, ws2, {
+        sourceId: 'workspace',
+        gbrainHomeDir: home,
+        capabilities: KEYLESS,
+        sweepBudgetMs: 5_000,
+      });
+      expect(res.ok).toBe(false);
+      const rt = check(res.checks, 'roundtrip');
+      expect(rt.length).toBe(1);
+      expect(rt[0].ok).toBe(false);
+      expect(rt[0].detail).toContain(`gbrain sources add workspace --path ${join(ws2, 'brain')}`);
+      // The named FAIL replaces the raw FK violation the put used to surface.
+      for (const c of res.checks) expect(c.detail).not.toContain('foreign key');
+      // put_page was SKIPPED (not attempted-and-failed): zero probe rows.
+      const rows = await e2.executeRaw<{ n: string }>(
+        `SELECT count(*)::text AS n FROM pages WHERE slug = ANY($1::text[])`,
+        [[VERIFY_PROBE_SLUG, VERIFY_PROBE_ENTITY_SLUG]],
+      );
+      expect(rows[0].n).toBe('0');
+      // The hooks smoke binds the workspace source id — skipped with the same pointer.
+      const hooks = check(res.checks, 'hooks_smoke')[0];
+      expect(hooks.ok).toBe(true);
+      expect(hooks.detail).toContain('not registered');
+    } finally {
+      await e2.disconnect();
+      rmSync(ws2, { recursive: true, force: true });
+    }
+  }, 240_000);
+});
+
 describe('verifyWorkspace — real corpus graph floor + qrels recall', () => {
   test('auto-link builds real multi-entity edges; verify passes on the populated brain; gold queries recall the expected pages', async () => {
     // Seed the synthetic world into the SAME workspace source verify checks,
@@ -479,4 +665,124 @@ describe('verifyWorkspace — real corpus graph floor + qrels recall', () => {
     }
     expect(misses).toEqual([]);
   }, 240_000);
+});
+
+describe('verifyWorkspace — managed brain (#5280)', () => {
+  test('verify runs on a managed brain and purges its probes through the coordinator', async () => {
+    await claimWorktree(engine, 'workspace', join(ws, 'brain'));
+    await engine.executeRaw('UPDATE persistence_brain SET enabled=true WHERE singleton=1');
+    try {
+      const res = await verifyWorkspace(engine, ws, { sourceId: 'workspace', gbrainHomeDir: home, capabilities: KEYLESS, skipHooksSmoke: true });
+      for (const c of check(res.checks, 'roundtrip')) expect(c.ok).toBe(true);
+      expect(res.checks.filter((c) => c.id === 'probe_cleanup')).toEqual([]);
+      const probeRows = await engine.executeRaw<{ n: string }>(
+        `SELECT count(*)::text AS n FROM pages WHERE source_id = 'workspace' AND slug = ANY($1::text[])`,
+        [[VERIFY_PROBE_SLUG, VERIFY_PROBE_ENTITY_SLUG]],
+      );
+      expect(probeRows[0].n).toBe('0');
+      expect(existsSync(join(ws, 'brain', `${VERIFY_PROBE_SLUG}.md`))).toBe(false);
+      const purged = await engine.executeRaw<{ slug: string }>(
+        `SELECT slug FROM persistence_requests WHERE source_id = 'workspace' AND operation = 'delete_page' AND state = 'committed'
+            AND outcome->>'status' = 'purged' AND slug = ANY($1::text[]) ORDER BY slug`,
+        [[VERIFY_PROBE_SLUG, VERIFY_PROBE_ENTITY_SLUG]],
+      );
+      expect(new Set(purged.map((r) => r.slug))).toEqual(new Set([VERIFY_PROBE_SLUG, VERIFY_PROBE_ENTITY_SLUG]));
+      expect(await engine.executeRaw(`SELECT id FROM facts WHERE source_id = 'workspace' AND source_markdown_slug = ANY($1::text[])`,
+        [[VERIFY_PROBE_SLUG, VERIFY_PROBE_ENTITY_SLUG]])).toEqual([]);
+    } finally {
+      await disposePersistenceConsumer(engine);
+      await engine.executeRaw('UPDATE persistence_brain SET enabled=false WHERE singleton=1');
+    }
+  }, 240_000);
+});
+
+describe('verifyWorkspace — managed brain, repeated runs (#6634)', () => {
+  // Adapted from PR #6634 (@Masashi-Ono0611). The probe bodies stay constant; verify clears its own purge tombstones
+  // instead of carrying a per-run nonce, so page_purges does not grow by a row per probe per run.
+  test('verify can roundtrip twice after purging both probe pages, leaving no probe tombstones', async () => {
+    await claimWorktree(engine, 'workspace', join(ws, 'brain'));
+    await engine.executeRaw('UPDATE persistence_brain SET enabled=true WHERE singleton=1');
+    const probeTombstones = async () => ({
+      pages: (await engine.executeRaw<{ n: number }>(`SELECT count(*)::int AS n FROM page_purges WHERE source_id = 'workspace' AND slug = ANY($1::text[])`,
+        [[VERIFY_PROBE_SLUG, VERIFY_PROBE_ENTITY_SLUG]]))[0]!.n,
+      facts: (await engine.executeRaw<{ n: number }>(`SELECT count(*)::int AS n FROM fact_purges WHERE source_id = 'workspace' AND request_id IN (
+        SELECT request_id FROM persistence_requests WHERE source_id = 'workspace' AND operation = 'delete_page' AND slug = ANY($1::text[]))`,
+        [[VERIFY_PROBE_SLUG, VERIFY_PROBE_ENTITY_SLUG]]))[0]!.n,
+    });
+    try {
+      const opts = { sourceId: 'workspace', gbrainHomeDir: home, capabilities: KEYLESS, skipHooksSmoke: true };
+      const first = await verifyWorkspace(engine, ws, opts);
+      expect(check(first.checks, 'roundtrip').filter((c) => !c.ok)).toEqual([]);
+      expect(await probeTombstones()).toEqual({ pages: 0, facts: 0 });
+
+      const second = await verifyWorkspace(engine, ws, opts);
+      const secondRoundtrip = check(second.checks, 'roundtrip');
+      expect(secondRoundtrip.length).toBeGreaterThan(0);
+      expect(secondRoundtrip.filter((c) => !c.ok)).toEqual([]);
+      expect(await probeTombstones()).toEqual({ pages: 0, facts: 0 });
+      const refused = await engine.executeRaw(`SELECT 1 FROM persistence_requests WHERE source_id = 'workspace' AND error_code = 'purged_content'
+          AND slug = ANY($1::text[])`, [[VERIFY_PROBE_SLUG, VERIFY_PROBE_ENTITY_SLUG]]);
+      expect(refused).toEqual([]);
+    } finally {
+      await disposePersistenceConsumer(engine);
+      await engine.executeRaw('UPDATE persistence_brain SET enabled=false WHERE singleton=1');
+    }
+  }, 240_000);
+
+  test('probe tombstones an earlier verify left behind are swept before the probes are written', async () => {
+    await claimWorktree(engine, 'workspace', join(ws, 'brain'));
+    await engine.executeRaw('UPDATE persistence_brain SET enabled=true WHERE singleton=1');
+    // Keep a copy of every tombstone verify clears, so the test can put back exactly what an older verify left.
+    await engine.executeRaw(`CREATE TABLE w6634_kept (LIKE page_purges)`);
+    await engine.executeRaw(`CREATE FUNCTION w6634_keep() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN INSERT INTO w6634_kept SELECT OLD.*; RETURN OLD; END $$`);
+    await engine.executeRaw(`CREATE TRIGGER w6634_keep BEFORE DELETE ON page_purges FOR EACH ROW EXECUTE FUNCTION w6634_keep()`);
+    try {
+      const opts = { sourceId: 'workspace', gbrainHomeDir: home, capabilities: KEYLESS, skipHooksSmoke: true };
+      expect(check((await verifyWorkspace(engine, ws, opts)).checks, 'roundtrip').filter((c) => !c.ok)).toEqual([]);
+      await engine.executeRaw(`DROP TRIGGER w6634_keep ON page_purges`);
+      await engine.executeRaw(`INSERT INTO page_purges SELECT * FROM w6634_kept`);
+      const left = await engine.executeRaw<{ slug: string }>(`SELECT slug FROM page_purges WHERE source_id = 'workspace' AND slug = ANY($1::text[])`,
+        [[VERIFY_PROBE_SLUG, VERIFY_PROBE_ENTITY_SLUG]]);
+      expect(new Set(left.map((r) => r.slug))).toEqual(new Set([VERIFY_PROBE_SLUG, VERIFY_PROBE_ENTITY_SLUG]));
+      const second = await verifyWorkspace(engine, ws, opts);
+      expect(check(second.checks, 'roundtrip').filter((c) => !c.ok)).toEqual([]);
+    } finally {
+      await engine.executeRaw(`DROP TRIGGER IF EXISTS w6634_keep ON page_purges`);
+      await engine.executeRaw(`DROP FUNCTION IF EXISTS w6634_keep()`);
+      await engine.executeRaw(`DROP TABLE IF EXISTS w6634_kept`);
+      await disposePersistenceConsumer(engine);
+      await engine.executeRaw('UPDATE persistence_brain SET enabled=false WHERE singleton=1');
+    }
+  }, 240_000);
+});
+
+describe('bootstrap verify write wait (#6356)', () => {
+  test('the probe ctx waits as long as a CLI write: 30 s by default, GBRAIN_WRITE_WAIT_MS when set', async () => {
+    const verify = await import('../src/core/bootstrap/verify.ts') as Record<string, unknown>;
+    const localCtx = verify.localCtx as (engine: unknown, sourceId: string) => OperationContext;
+    expect(typeof localCtx).toBe('function');
+    const saved = process.env.GBRAIN_WRITE_WAIT_MS;
+    try {
+      delete process.env.GBRAIN_WRITE_WAIT_MS;
+      expect(localCtx({}, 'default').writeWaitMs).toBe(30_000);
+      process.env.GBRAIN_WRITE_WAIT_MS = '45000';
+      expect(localCtx({}, 'default').writeWaitMs).toBe(45_000);
+    } finally {
+      if (saved === undefined) delete process.env.GBRAIN_WRITE_WAIT_MS; else process.env.GBRAIN_WRITE_WAIT_MS = saved;
+    }
+  });
+
+  test('an admitted, still-pending probe write names its request and the poll command', async () => {
+    const verify = await import('../src/core/bootstrap/verify.ts') as Record<string, unknown>;
+    const detail = verify.putPageFailureDetail as (e: unknown, waitMs: number | undefined) => string;
+    expect(typeof detail).toBe('function');
+    const pending = { message: 'write pending', toJSON: () => ({ error: 'write_pending', write_request: { request_id: '0b6f6f0e-2c1a-4d8e-9f3a-5e2b7c9d1a44', state: 'queued', retry_after_ms: 1000 } }) };
+    const text = detail(pending, 30_000);
+    expect(text).toContain('still pending after 30s');
+    expect(text).toContain('0b6f6f0e-2c1a-4d8e-9f3a-5e2b7c9d1a44');
+    expect(text).toContain('gbrain write-request -- 0b6f6f0e-2c1a-4d8e-9f3a-5e2b7c9d1a44');
+    expect(text).toContain('GBRAIN_WRITE_WAIT_MS');
+    expect(detail(new Error('boom'), 30_000)).toBe('put_page failed: boom');
+  });
 });

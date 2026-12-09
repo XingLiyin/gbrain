@@ -9,7 +9,7 @@
  */
 
 import { afterEach, describe, expect, test } from 'bun:test';
-import { formatResult, captureRetrievalMeta, resetRetrievalMetaForTests } from '../src/cli.ts';
+import { formatResult, captureRetrievalMeta, resetRetrievalMetaForTests } from '../src/cli/main.ts';
 import { unpackToolResult, extractResponseMeta } from '../src/core/mcp-client.ts';
 
 afterEach(() => resetRetrievalMetaForTests());
@@ -34,7 +34,12 @@ describe('formatResult empty-result rendering (T15)', () => {
 
   test('clean-miss meta → clean miss named', () => {
     captureRetrievalMeta('retrieval', { returned_count: 0, retrieved_count: 0, degraded: [] });
-    expect(formatResult('search', [], {})).toContain('clean miss — no retrieval degradation');
+    expect(formatResult('search', [], {})).toContain('retrieval healthy; try the display name or --match hybrid before concluding the brain has nothing');
+  });
+
+  test('a ranking-only stage (reranker_skipped) is not a retrieval degradation on the empty-result line', () => {
+    captureRetrievalMeta('retrieval', { returned_count: 0, retrieved_count: 0, degraded: [{ stage: 'reranker_skipped', reason: 'no_key' }] });
+    expect(formatResult('search', [], {})).toContain('retrieval healthy; try the display name or --match hybrid before concluding the brain has nothing');
   });
 
   test('non-retrieval keys are ignored by the capture', () => {

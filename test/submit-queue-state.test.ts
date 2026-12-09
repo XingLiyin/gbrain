@@ -26,6 +26,7 @@ import { probeQueueState } from '../src/core/minions/supervisor.ts';
 import { autopilotPausedMarkerPath } from '../src/core/autopilot-paths.ts';
 import { operationsByName } from '../src/core/operations.ts';
 
+
 let engine: PGLiteEngine;
 
 beforeAll(async () => {
@@ -51,8 +52,8 @@ async function seedJob(opts: {
   lockUntilSql?: string;
 } = {}): Promise<void> {
   await engine.executeRaw(
-    `INSERT INTO minion_jobs (name, status, data, queue, priority, created_at, lock_until)
-     VALUES ($1, $2, '{}'::jsonb, $3, 0, ${opts.createdAtSql ?? 'now()'}, ${opts.lockUntilSql ?? 'NULL'})`,
+    `INSERT INTO minion_jobs (name, status, data, queue, priority, created_at, lock_until, submission_authority)
+     VALUES ($1, $2, '{}'::jsonb, $3, 0, ${opts.createdAtSql ?? 'now()'}, ${opts.lockUntilSql ?? 'NULL'}, '{"version":1,"kind":"application"}'::jsonb)`,
     [opts.name ?? 'embed', opts.status ?? 'waiting', opts.queue ?? 'default'],
   );
 }
@@ -68,6 +69,21 @@ describe('probeQueueState — dead/degraded lane signals', () => {
       expect(state.oldest_waiting_age_seconds).toBeGreaterThanOrEqual(7000);
       expect(state.warning).toContain("no live worker detected for queue 'default'");
       expect(state.warning).toContain('gbrain jobs work --queue default');
+    });
+  });
+
+  it('unreadable worker registry: worker_alive omitted (unknown) and the warning names the errno, never "no live worker"', async () => {
+    await seedJob({ createdAtSql: "now() - interval '2 hours'" });
+    const home = emptyHome();
+    mkdirSync(`${home}/.gbrain`, { recursive: true });
+    writeFileSync(`${home}/.gbrain/workers`, 'not a directory');
+    await withEnv({ GBRAIN_HOME: home }, async () => {
+      const state = await probeQueueState(engine, 'default', ['embed']);
+      expect(state.probe_failed).toBeUndefined();
+      expect('worker_alive' in state).toBe(false);
+      expect(state.warning).toContain("worker liveness unknown for queue 'default'");
+      expect(state.warning).toContain('ENOTDIR');
+      expect(state.warning).not.toContain('no live worker detected');
     });
   });
 
@@ -144,7 +160,7 @@ describe('submit_job wiring — probe never blocks a successful enqueue', () => 
       config: {},
       logger: console,
       dryRun: false,
-      remote: true,
+      remote: false,
     };
   }
 
@@ -162,18 +178,12 @@ describe('submit_job wiring — probe never blocks a successful enqueue', () => 
   });
 
   it('a throwing probe degrades to queue_state {probe_failed: true} — the enqueue still succeeds', async () => {
-    // Delegate everything to the real engine EXCEPT the wedge-signal query
-    // (identified by its waiting_claimable alias), which the probe — and only
-    // the probe — runs.
+    // Delegate everything to the real engine EXCEPT the wedge-signal read
+    // (the readWedgeSignals member), which the probe — and only the probe — runs.
     const throwOnWedge: any = new Proxy(engine, {
       get(target, prop) {
-        if (prop === 'executeRaw') {
-          return async (sql: string, ...rest: unknown[]) => {
-            if (typeof sql === 'string' && sql.includes('waiting_claimable')) {
-              throw new Error('probe-only failure');
-            }
-            return (target as any).executeRaw(sql, ...rest);
-          };
+        if (prop === 'readWedgeSignals') {
+          return async () => { throw new Error('probe-only failure'); };
         }
         const v = Reflect.get(target as object, prop, target);
         return typeof v === 'function' ? (v as (...a: unknown[]) => unknown).bind(target) : v;

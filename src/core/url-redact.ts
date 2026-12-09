@@ -12,11 +12,13 @@
  * build if any new code path emits an unredacted postgresql:// URL.
  */
 
-const PG_URL_RE = /^(postgres(?:ql)?:\/\/)([^@/?]*@)?([^?]*)(\?.*)?$/i;
+const PG_URL_RE = /^(postgres(?:ql)?:\/\/)([^/?]*@)?([^?]*)(\?.*)?$/i;
 
 /**
  * Returns the URL with userinfo replaced by `***`. Preserves scheme, host,
- * port, db, and query string.
+ * port, db, and query string. Userinfo runs to the LAST `@` before the path
+ * or query, which is where the driver splits it, so a raw `@` inside a
+ * password is redacted whole instead of leaking the password's tail.
  *
  * Examples:
  *   redactPgUrl('postgresql://user:pass@host:5432/db')
@@ -61,6 +63,27 @@ export function redactUrlsInText(text: string): string {
       // quoted forms before the bare-token form.
       .replace(/\b(password|sslpassword)\s*=\s*('[^']*'|"[^"]*"|\S+)/gi, '$1=***')
   );
+}
+
+/**
+ * Strip every credential-bearing part (userinfo, query string, fragment) from
+ * URLs of any scheme embedded in free text, keeping scheme, host, port and
+ * path: `demo://user:pw@host.example/mcp?token=x#y` becomes
+ * `demo://host.example/mcp`. For bridge-built diagnostics, where any part of
+ * a remote URL past its path can carry a secret; host results never pass here.
+ */
+export function stripUrlSecrets(text: string): string {
+  return text.replace(/(\w[\w+.-]*:\/\/)([^\s/?#]*@)?([^\s/?#@]*)([^\s?#]*)(?:[?#]\S*)?/g, (_m, scheme: string, _user, host: string, path: string) => `${scheme}${host}${path}`);
+}
+
+/** `stripUrlSecrets` over every string inside a value (objects and arrays recursively); other values pass through. */
+export function stripUrlSecretsDeep<T>(value: T): T {
+  if (typeof value === 'string') return stripUrlSecrets(value) as unknown as T;
+  if (Array.isArray(value)) return value.map(stripUrlSecretsDeep) as unknown as T;
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([k, v]) => [k, stripUrlSecretsDeep(v)])) as T;
+  }
+  return value;
 }
 
 /**

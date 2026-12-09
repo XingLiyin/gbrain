@@ -10,8 +10,10 @@
 
 import { describe, test, expect } from 'bun:test';
 import { operations } from '../src/core/operations.ts';
-import { buildToolDefs, paramDefToSchema } from '../src/mcp/tool-defs.ts';
-import type { ParamDef } from '../src/core/operations.ts';
+import { OPERATION_MANIFEST } from '../src/core/operation-manifest.generated.ts';
+import { STARTER_OPS } from '../src/mcp/surface.ts';
+import { buildToolDefs, paramDefToSchema, toolAnnotations } from '../src/mcp/tool-defs.ts';
+import type { Operation, ParamDef } from '../src/core/operations.ts';
 
 // Reference shape — mirrors the canonical `paramDefToSchema` helper from
 // src/mcp/tool-defs.ts. Drift between the helper and this reference fails
@@ -28,19 +30,35 @@ import type { ParamDef } from '../src/core/operations.ts';
 // every existing operation, but new ops that add a default get it on the
 // wire automatically.
 type ParamDefLike = {
-  type: 'string' | 'number' | 'boolean' | 'object' | 'array';
+  type: 'string' | 'number' | 'integer' | 'boolean' | 'object' | 'array';
   description?: string;
   enum?: string[];
   default?: unknown;
   items?: ParamDefLike;
+  required?: boolean;
+  properties?: Record<string, ParamDefLike>;
+  anyOf?: ParamDefLike[];
 };
+// #5616 (O-DX-3): object members map to closed `properties` + `required`.
 function referenceParamDefToSchema(p: ParamDefLike): Record<string, unknown> {
+  if (p.anyOf?.length) {
+    return {
+      anyOf: p.anyOf.map(branch => referenceParamDefToSchema(branch)),
+      ...(p.description ? { description: p.description } : {}),
+      ...(p.default !== undefined ? { default: p.default } : {}),
+    };
+  }
   return {
     type: p.type === 'array' ? 'array' : p.type,
     ...(p.description ? { description: p.description } : {}),
     ...(p.enum ? { enum: p.enum } : {}),
     ...(p.default !== undefined ? { default: p.default } : {}),
     ...(p.items ? { items: referenceParamDefToSchema(p.items) } : {}),
+    ...(p.properties ? {
+      properties: Object.fromEntries(Object.entries(p.properties).map(([k, v]) => [k, referenceParamDefToSchema(v)])),
+      required: Object.entries(p.properties).filter(([, v]) => v.required).map(([k]) => k),
+      additionalProperties: false,
+    } : {}),
   };
 }
 function legacyInlineMap(ops: typeof operations) {
@@ -56,11 +74,23 @@ function legacyInlineMap(ops: typeof operations) {
         .filter(([, v]) => v.required)
         .map(([k]) => k),
     },
-    // MEMORY_VERBS v1: ToolAnnotations passthrough, emitted ONLY when the op
-    // defines them. The byte-stability contract is per-op: ops WITHOUT
-    // annotations keep the exact pre-v1 shape (pinned explicitly below).
-    ...(op.annotations ? { annotations: op.annotations } : {}),
+    // MEMORY_VERBS v1: curated ToolAnnotations pass through; #5037 derives
+    // read/write hints from explicit `mutating` tags; an untagged op without
+    // annotations keeps the exact pre-v1 shape (pinned explicitly below).
+    ...(referenceAnnotations(op) ? { annotations: referenceAnnotations(op) } : {}),
   }));
+}
+function referenceAnnotations(op: (typeof operations)[number]) {
+  if (op.annotations) return op.annotations;
+  if (op.mutating === true) {
+    return {
+      readOnlyHint: false,
+      ...(typeof op.destructive === 'boolean' ? { destructiveHint: op.destructive } : {}),
+      ...(op.idempotent === true ? { idempotentHint: true } : {}),
+    };
+  }
+  if (op.mutating === false) return { readOnlyHint: true };
+  return undefined;
 }
 
 describe('buildToolDefs', () => {
@@ -76,14 +106,38 @@ describe('buildToolDefs', () => {
     expect(JSON.stringify(buildToolDefs(operations, { strictParams: false }))).toBe(base);
   });
 
-  test('ops without annotations keep the pre-annotations shape exactly (no annotations key)', () => {
+  test('ops without annotations or a mutating tag keep the pre-annotations shape exactly (no annotations key; none exist today)', () => {
     const extracted = buildToolDefs(operations);
     for (const def of extracted) {
       const op = operations.find(o => o.name === def.name)!;
-      if (!op.annotations) {
+      if (!op.annotations && op.mutating === undefined) {
         expect('annotations' in def).toBe(false);
         expect(Object.keys(def)).toEqual(['name', 'description', 'inputSchema']);
       }
+    }
+  });
+
+  test('#5037: annotations derive conservatively from the required mutating/idempotent tags', () => {
+    const base = { name: 'x', description: 'x', params: {}, handler: async () => null, outputRedaction: 'no_stored_text' } as const;
+    expect(toolAnnotations({ ...base, scope: 'read', mutating: false })).toEqual({ readOnlyHint: true });
+    expect(toolAnnotations({ ...base, scope: 'admin', mutating: false, idempotent: true })).toEqual({ readOnlyHint: true });
+    expect(toolAnnotations({ ...base, scope: 'read' })).toBeUndefined();
+    expect(toolAnnotations({ ...base, scope: 'write', mutating: true })).toEqual({ readOnlyHint: false });
+    expect(toolAnnotations({ ...base, scope: 'write', mutating: true, destructive: false })).toEqual({ readOnlyHint: false, destructiveHint: false });
+    expect(toolAnnotations({ ...base, scope: 'write', mutating: true, destructive: true })).toEqual({ readOnlyHint: false, destructiveHint: true });
+    expect(toolAnnotations({ ...base, scope: 'write', mutating: true, destructive: false, idempotent: true })).toEqual({ readOnlyHint: false, destructiveHint: false, idempotentHint: true });
+    expect(toolAnnotations({ ...base, scope: 'write', mutating: true, idempotent: true })).toEqual({ readOnlyHint: false, idempotentHint: true });
+    expect(toolAnnotations({ ...base, mutating: true, annotations: { title: 'curated', idempotentHint: true } })).toEqual({ title: 'curated', idempotentHint: true });
+    const defs = new Map(buildToolDefs(operations).map(def => [def.name, def]));
+    expect(defs.get('put_page')?.annotations).toEqual({ readOnlyHint: false, destructiveHint: false, idempotentHint: true });
+    expect(defs.get('submit_job')?.annotations).toEqual({ readOnlyHint: false, destructiveHint: true });
+    expect(defs.get('delete_page')?.annotations).toEqual({ readOnlyHint: false, destructiveHint: true, idempotentHint: true });
+    expect(defs.get('recall')?.annotations?.readOnlyHint).toBe(true);
+    for (const name of ['get_page', 'fetch', 'list_pages', 'search', 'query', 'assemble_evidence', 'search_modes', 'get_links', 'traverse_graph']) {
+      expect({ name, readOnlyHint: defs.get(name)?.annotations?.readOnlyHint }).toEqual({ name, readOnlyHint: true });
+    }
+    for (const op of operations) {
+      if (op.mutating === true && !op.annotations) expect(defs.get(op.name)?.annotations?.readOnlyHint).toBe(false);
     }
   });
 
@@ -109,6 +163,58 @@ describe('buildToolDefs', () => {
       expect(Array.isArray(def.inputSchema.required)).toBe(true);
     }
   });
+
+  test('put_page warns that content is a whole-page replacement and requires a canonical read first', () => {
+    const putPage = buildToolDefs(operations).find(def => def.name === 'put_page');
+    expect(putPage).toBeDefined();
+
+    expect(putPage!.description).toContain('expected_revision');
+    expect(putPage!.description).toContain('request_id');
+    const content = putPage!.inputSchema.properties.content as { description?: string };
+    for (const description of [putPage!.description, content.description]) {
+      expect(description?.toLowerCase()).toContain('complete');
+      expect(description).toContain('get_page');
+      expect(description).toContain('include_content:true');
+    }
+  });
+
+  test('GBRAIN_MCP_INSTRUCTIONS carries the same put_page contract phrases (triple-home tie)', async () => {
+    // The whole-page-replacement contract lives in THREE client-visible homes:
+    // the put_page tool description, its content-param description (both
+    // pinned above), and the initialize-handshake instructions. A client that
+    // reads only the instructions must get the same guidance — this ties the
+    // third home to the same phrase set so they cannot drift apart.
+    const { GBRAIN_MCP_INSTRUCTIONS } = await import('../src/mcp/instructions.ts');
+    for (const phrase of [
+      'REPLACES the entire page',
+      'not a partial edit',
+      'get_page',
+      'include_content:true',
+    ]) {
+      expect(GBRAIN_MCP_INSTRUCTIONS).toContain(phrase);
+    }
+  });
+
+  test('delete_page / restore_page descriptions disclose the on-disk file side effect (#4829)', async () => {
+    // delete_page unlinks the page's markdown file from the source working tree
+    // (#4022, so a sync can't resurrect it) and restore_page re-renders it.
+    // op.description is the single home for the MCP tool def, `gbrain delete
+    // --help`, and the TOOL_CATALOG cell (first sentence only) — so the side
+    // effect must be in the description AND lead it.
+    const { firstSentence } = await import('../src/mcp/tool-catalog.ts');
+    const defs = buildToolDefs(operations);
+    const del = defs.find(def => def.name === 'delete_page');
+    const restore = defs.find(def => def.name === 'restore_page');
+    expect(del).toBeDefined();
+    expect(restore).toBeDefined();
+
+    expect(del!.description).toMatch(/markdown file/);
+    expect(del!.description).toContain('local_path');
+    expect(del!.description).toContain('restore_page');
+    expect(firstSentence(del!.description)).toMatch(/\bfile\b/);
+
+    expect(restore!.description).toMatch(/\bfile\b/);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -121,6 +227,124 @@ describe('buildToolDefs', () => {
 // strip them from arguments. Both emission states are pinned here; the
 // default state's byte-identity is pinned above.
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// #5952 (#5037), ported to the agent-contract rule: hints derive from the
+// required `mutating`/`idempotent` tags, not from scope.
+// ---------------------------------------------------------------------------
+
+describe('default ToolAnnotations (#5952, ported)', () => {
+  const defs = new Map(buildToolDefs(operations).map(d => [d.name, d]));
+  const synthetic = (name: string, extra: Partial<Operation>): Operation => ({
+    name,
+    description: `${name} test op`,
+    params: {},
+    handler: async () => null,
+    outputRedaction: 'no_stored_text',
+    ...extra,
+  });
+
+  test('writes never carry readOnlyHint: true', () => {
+    for (const name of ['put_page', 'delete_page', 'add_link', 'submit_job']) {
+      expect(defs.get(name)!.annotations?.readOnlyHint, name).toBe(false);
+    }
+  });
+
+  test('a read-scoped op that declares mutating is never marked read-only', () => {
+    const readScopedWriters = operations.filter(o => o.scope === 'read' && o.mutating === true);
+    expect(readScopedWriters.map(o => o.name)).toContain('think');
+    for (const op of readScopedWriters) {
+      expect(defs.get(op.name)!.annotations?.readOnlyHint, op.name).not.toBe(true);
+    }
+  });
+
+  test('an untagged synthetic op stays unannotated', () => {
+    const [write, read] = buildToolDefs([synthetic('w', { scope: 'write' }), synthetic('r', { scope: 'read', mutating: false })]);
+    expect('annotations' in write).toBe(false);
+    expect(read.annotations).toEqual({ readOnlyHint: true });
+  });
+
+  test("an op's own annotations win verbatim, with nothing merged in", () => {
+    const [def] = buildToolDefs([synthetic('r', { scope: 'read', mutating: false, annotations: { title: 'custom' } })]);
+    expect(def.annotations).toEqual({ title: 'custom' });
+    expect(defs.get('forget')!.annotations).toEqual(operations.find(o => o.name === 'forget')!.annotations!);
+  });
+
+  test('every derived readOnlyHint sits on a non-mutating op', () => {
+    for (const def of defs.values()) {
+      const op = operations.find(o => o.name === def.name)!;
+      if (op.annotations || def.annotations?.readOnlyHint !== true) continue;
+      expect(op.mutating, def.name).toBe(false);
+    }
+  });
+
+  test('GST-4935: every mutating op emits an explicit boolean destructiveHint matching op.destructive; read-only ops omit it', () => {
+    const missingMutating: string[] = [];
+    const mismatchedMutating: string[] = [];
+    const badReadOnly: string[] = [];
+    for (const op of operations) {
+      const ann = defs.get(op.name)?.annotations;
+      if (op.mutating === true) {
+        if (typeof ann?.destructiveHint !== 'boolean') missingMutating.push(op.name);
+        else if (ann.destructiveHint !== op.destructive) mismatchedMutating.push(op.name + ': ann=' + String(ann.destructiveHint) + ' op=' + String(op.destructive));
+      } else {
+        if (ann?.readOnlyHint !== true || ann?.destructiveHint !== undefined) {
+          badReadOnly.push(op.name + ': ' + JSON.stringify(ann));
+        }
+      }
+    }
+    expect(missingMutating).toEqual([]);
+    expect(mismatchedMutating).toEqual([]);
+    expect(badReadOnly).toEqual([]);
+  });
+
+  test('GST-5199: routine versioned/additive memory writes emit destructiveHint: false; genuinely destructive ops emit true (live + manifest)', () => {
+    const manifestDefs = new Map(buildToolDefs(OPERATION_MANIFEST).map(d => [d.name, d]));
+    const expectedTrue = [
+      'delete_page', 'purge_deleted_pages', 'forget', 'forget_fact', 'purge_fact',
+      'unpurge_page', 'delete_skill', 'prune_skill_revisions', 'sources_remove',
+      'remove_tag', 'remove_link', 'takes_remove', 'takes_rebuild',
+      'entity_identity_unlink', 'extraction_review', 'cancel_write_request',
+      'abort_page_upload', 'cancel_job', 'pause_job', 'unwatch', 'leave_brain',
+      'join_brain', 'questions_unpin', 'loops_close', 'loops_mute', 'onboarding_off',
+      'revert_version', 'learned_undo', 'log_action', 'put_raw_data', 'file_upload',
+      'file_register', 'set_skill_policy', 'set_memory_writeback', 'storage_update',
+      'household_add', 'household_mark', 'household_replace', 'sync_brain',
+      'submit_job', 'retry_job', 'resume_job', 'replay_job',
+      'code_traversal_cache_clear', 'migrate_embeddings', 'schema_apply_mutations',
+    ];
+    for (const name of expectedTrue) {
+      expect(defs.get(name)?.annotations?.destructiveHint, name + ' live destructiveHint').toBe(true);
+      expect(manifestDefs.get(name)?.annotations?.destructiveHint, name + ' manifest destructiveHint').toBe(true);
+    }
+    const expectedFalse = [
+      'remember', 'put_page', 'put_pages', 'capture', 'edit_page', 'append_page',
+      'request_tools', 'add_link', 'confirm_memory', 'extract_facts', 'extract_entities',
+      'commit_page_upload', 'correct', 'think', 'restore_page', 'ontology_propose',
+      'questions_pin', 'questions_refresh', 'sources_add', 'put_skill',
+      'import_skill_proposal', 'propose_decide', 'connector_sync', 'chronicle_backfill',
+      'submit_agent', 'run_onboard', 'takes_update', 'takes_supersede', 'run_skillopt',
+      'entity_identity_link', 'sync_brain_skills',
+      'add_tag', 'add_timeline_entry', 'promote_guest_note', 'memory_write',
+      'memory_propose', 'policy_reserve', 'memory_conversation_mode', 'mute_notice',
+      'takes_add', 'takes_resolve', 'storage_register', 'learned_keep', 'loops_unmute',
+      'watch_job', 'begin_page_upload', 'upload_page_part', 'rate_answer', 'log_ingest',
+    ];
+    for (const name of expectedFalse) {
+      expect(defs.get(name)?.annotations?.destructiveHint, name + ' live destructiveHint').toBe(false);
+      expect(manifestDefs.get(name)?.annotations?.destructiveHint, name + ' manifest destructiveHint').toBe(false);
+    }
+    for (const name of ['get_page', 'search', 'query', 'recall', 'entity', 'synthesize', 'list_pages', 'whoami', 'context_pack', 'delta']) {
+      expect(defs.get(name)?.annotations?.readOnlyHint, name + ' readOnlyHint').toBe(true);
+      expect(defs.get(name)?.annotations?.destructiveHint, name + ' destructiveHint').toBeUndefined();
+    }
+    // Starter surface regression guard: routine memory writes never deadlock behind destructiveHint: true.
+    const destructiveStarters = [...STARTER_OPS]
+      .filter(name => defs.get(name)?.annotations?.destructiveHint === true)
+      .sort();
+    expect(destructiveStarters).toEqual(['cancel_job', 'cancel_write_request', 'forget']);
+  });
+});
 
 describe('buildToolDefs strictParams emission (WP3/D14.1)', () => {
   const strictDefs = buildToolDefs(operations, { strictParams: true });
@@ -146,7 +370,7 @@ describe('buildToolDefs strictParams emission (WP3/D14.1)', () => {
     expect(props.dry_run.description).toBe(op.params.dry_run.description);
   });
 
-  test('strict mode changes ONLY additionalProperties + the two passthrough keys', () => {
+  test('strict mode changes ONLY additionalProperties + the passthrough keys (_meta, dry_run, room)', () => {
     const base = buildToolDefs(operations);
     for (let i = 0; i < base.length; i++) {
       const strict = strictDefs[i];
@@ -158,7 +382,7 @@ describe('buildToolDefs strictParams emission (WP3/D14.1)', () => {
       }
       const extraKeys = Object.keys(strict.inputSchema.properties)
         .filter(k => !(k in loose.inputSchema.properties));
-      expect(extraKeys.sort()).toEqual(['_meta', 'dry_run'].filter(k => !(k in loose.inputSchema.properties)).sort());
+      expect(extraKeys.sort()).toEqual(['_meta', 'dry_run', 'room'].filter(k => !(k in loose.inputSchema.properties)).sort());
       expect(strict.inputSchema.required).toEqual(loose.inputSchema.required);
     }
   });
@@ -195,7 +419,7 @@ describe('param description completeness (WP3)', () => {
 
   // WP4 (amendment 22): every non-localOnly op must carry an `area` — the
   // request_tools catalog groups by it, and an op missing from the central
-  // OP_AREAS map in operations.ts would silently land in the 'other' bucket.
+  // OP_AREAS map in operation-load.ts would silently land in the 'other' bucket.
   // Area NAMES are non-contractual; presence is not.
   test('every non-localOnly op carries a non-empty area (WP4)', () => {
     const violations: string[] = [];
@@ -226,6 +450,7 @@ interface SchemaNode {
   type?: unknown;
   properties?: Record<string, SchemaNode>;
   items?: SchemaNode;
+  anyOf?: SchemaNode[];
   [k: string]: unknown;
 }
 
@@ -248,6 +473,11 @@ function findArrayWithoutItems(node: SchemaNode, path: string[]): string[] {
     }
     if (node.items && typeof node.items === 'object' && node.type !== 'array') {
       violations.push(...findArrayWithoutItems(node.items, [...path, 'items']));
+    }
+    if (Array.isArray(node.anyOf)) {
+      node.anyOf.forEach((branch, i) => {
+        violations.push(...findArrayWithoutItems(branch, [...path, `anyOf[${i}]`]));
+      });
     }
   }
   return violations;

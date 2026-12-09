@@ -189,8 +189,9 @@ async function runConformanceCommand(args: string[]): Promise<void> {
         isError?: boolean;
         content?: Array<{ type?: string; text?: string }>;
       };
-      const text = (res.content ?? []).map(c => (typeof c.text === 'string' ? c.text : '')).join('\n');
-      return { isError: res.isError, text };
+      // The protocol body is content[0] alone (D3); later blocks are model-visible notices.
+      const first = res.content?.[0];
+      return { isError: res.isError, text: typeof first?.text === 'string' ? first.text : '' };
     },
   };
 
@@ -205,6 +206,13 @@ async function runConformanceCommand(args: string[]): Promise<void> {
         console.log(`  ${mark} ${r.name}${r.detail ? ` — ${r.detail}` : ''}`);
       }
       console.log(`\n${report.passed} passed, ${report.failed} failed, ${report.skipped} skipped`);
+      if (report.cleanup.page === 'failed' || report.cleanup.page === 'skipped') {
+        console.log(`Cleanup: did not delete the synthetic conformance page (${report.cleanup.detail}); delete it with gbrain delete.`);
+      } else if (report.cleanup.page === 'seed_pending') {
+        console.log(`Cleanup: synthetic conformance page creation is still pending (${report.cleanup.detail}); once it commits, delete it with gbrain delete.`);
+      } else if (report.cleanup.page === 'pending') {
+        console.log(`Cleanup: synthetic conformance page deletion is pending (${report.cleanup.detail}).`);
+      }
       console.log(report.ok ? 'CONFORMANT' : 'NOT CONFORMANT');
     }
     // [ship P1.3] non-conformant target MUST exit non-zero so CI fails. The

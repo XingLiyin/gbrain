@@ -22,7 +22,7 @@ writes_to:
   - people/
   - companies/
   - concepts/
-upstream: correction-pipeline@fc834ee
+when_to_use: "Use when the user asks: \"that's wrong\", \"that's not true\", \"I never said that\", \"where did you get that\", \"you got that wrong\"."
 ---
 
 # Correction Pipeline
@@ -58,10 +58,12 @@ gbrain search "<relevant terms>" --limit 10
 ```
 
 For concept-shaped or synonym-phrased claims, escalate to `gbrain query
-"<question>"` (LLM expansion recovers phrasings `search` misses). Also grep
-the brain repo checkout directly — resolve it once from config:
+"<question>"` (LLM expansion recovers phrasings `search` misses). To list
+every indexed page carrying the claim, use a keyword search (it pages every
+match); grep the checkout only for edits not yet synced:
 
 ```bash
+gbrain search '"<wrong claim terms>"' --match keyword
 BRAIN_DIR=$(gbrain config get sync.repo_path)
 grep -ri "<wrong claim terms>" "$BRAIN_DIR/people/" "$BRAIN_DIR/companies/" "$BRAIN_DIR/concepts/" 2>/dev/null
 ```
@@ -112,8 +114,8 @@ Is there a wrong fact with high confidence? Note its fact id.
 | **BRAIN_ERROR** | Wrong fact exists in a brain page | Edit the page in the brain repo, commit, re-sync |
 | **MEMORY_ERROR** | Wrong fact exists in memory files | Fix the memory file |
 | **SOUL_USER_ERROR** | Misleading passage in SOUL.md or USER.md | Fix the ANSWER BANK, re-render — never the rendered file |
-| **FACTS_TABLE_ERROR** | Wrong fact in the gbrain facts table | `recall` → `forget <fact-id>` → `remember` the correction |
-| **HALLUCINATION** | No source — LLM confabulated from partial signals | Name the contamination vector (what partial signals led to it), write a guard fact |
+| **FACTS_TABLE_ERROR** | Wrong fact in the gbrain facts table | `recall` → `correct` (rule + fact_id + corrected_fact) |
+| **HALLUCINATION** | No source — LLM confabulated from partial signals | Name the contamination vector (what partial signals led to it), save a standing rule with `correct` |
 | **STALE_DATA** | Fact was once true but is no longer | Update the source with current truth; supersede the stale fact |
 | **CROSS_CONTAMINATION** | Correct fact about person A attributed to person B | Fix attribution in the source — on BOTH entities |
 
@@ -121,7 +123,7 @@ Is there a wrong fact with high confidence? Note its fact id.
 
 - **BRAIN_ERROR:** Edit the page file in the brain repo. Include
   `[Source: user correction, YYYY-MM-DD]` on the corrected line. Commit, then
-  `gbrain sync` so the DB reflects the fix. (Editing the DB row without the
+  verify with `gbrain get <slug>` (when autopilot is live, or nudge via `gbrain sync trigger --source <id>`) or run `gbrain sync --source <id> --no-pull` without autopilot so the DB reflects the fix. (Editing the DB row without the
   repo file — or vice versa — leaves the two out of agreement until the next
   sync overwrites one of them.)
 - **MEMORY_ERROR:** Edit the memory file. Add a correction note with date.
@@ -138,19 +140,23 @@ Is there a wrong fact with high confidence? Note its fact id.
   The full interview discipline (read-back ritual, verbatim answers, backup
   behavior) lives in `skills/soul-audit/SKILL.md` — route through it for
   anything beyond a single-key fix.
-- **FACTS_TABLE_ERROR:** Expire the wrong row and write the correction with
-  provenance:
+- **FACTS_TABLE_ERROR:** One `correct` call saves the user's rule, replaces the
+  wrong fact (or withdraws it when there is no corrected fact) and returns a
+  receipt; branch on its `state` and relay `next.user_message` when `next.who`
+  is `owner`:
   ```bash
   gbrain recall <entity-slug>                                  # find the fact id
-  gbrain forget <fact-id>                                      # expire the wrong fact
-  gbrain remember "<correct fact>" \
-    --provenance "user correction, YYYY-MM-DD" --entity <entity-slug>
+  gbrain correct "<the user's rule>" --fact-id <fact-id> \
+    --corrected-fact "<correct fact>" --entity <entity-slug>
   ```
+  When the user fixed the fact but stated no standing rule, don't invent one:
+  call `remember` with the correct `fact` and `replaces: <fact-id>` instead
+  (`correct` refuses without `rule` and its refusal names that call).
 - **HALLUCINATION:** There is no source to fix. Identify the partial signal
-  that seeded the confabulation, then write a guard so it can't reseed:
+  that seeded the confabulation, then save the user's correction as a standing
+  rule so it can't reseed (`correct` with `rule` and `entity`, no fact id):
   ```bash
-  gbrain remember "WRONG: <what was said>. RIGHT: <what is true>. Guard: <instruction to prevent recurrence>" \
-    --provenance "user correction, YYYY-MM-DD (hallucination guard)" --entity <entity-slug>
+  gbrain correct "<what is true; never say what was said>" --entity <entity-slug>
   ```
 - **STALE_DATA:** Update the source page with current truth (BRAIN_ERROR
   flow), and supersede any stale facts rows (`forget` + `remember` with the
@@ -166,8 +172,8 @@ The wrong fact may have propagated into OTHER brain pages, synthesis output,
 or memory files.
 
 ```bash
-grep -ri "<wrong claim terms>" "$BRAIN_DIR" 2>/dev/null | grep -v ".git"
-gbrain search "<wrong claim terms>" --limit 20
+gbrain search '"<wrong claim terms>"' --match keyword
+grep -ri "<wrong claim terms>" "$BRAIN_DIR" 2>/dev/null | grep -v ".git"   # edits not yet synced
 ```
 
 Fix ALL instances, not just the first one found. Re-sync after repo edits.
@@ -190,7 +196,7 @@ Short report:
 |------|-------------|--------|
 | **S1 — Identity error** | Wrong facts about the user's family, heritage, history, core identity | Fix immediately. These contaminate EVERYTHING — every synthesis, every book mirror, every conversation. |
 | **S2 — Entity error** | Wrong facts about a person, company, deal in the brain | Fix brain page, check propagation |
-| **S3 — Context error** | Wrong inference about the user's current state, feelings, situation | Guard fact via `remember`. Usually hallucination. |
+| **S3 — Context error** | Wrong inference about the user's current state, feelings, situation | Standing rule via `correct`. Usually hallucination. |
 | **S4 — Minor factual** | Wrong date, wrong number, wrong detail | Fix source, no propagation check needed |
 
 ## Recurring Error Patterns to Watch
@@ -229,8 +235,7 @@ This skill guarantees:
 - Propagation is checked (whole-brain grep + `gbrain search`)
 - The user gets a clear report of what was wrong, why, and what was fixed
 - Routing matches the canonical triggers in the frontmatter
-- Privacy contract preserved: no real names, no fork-specific filesystem path
-  literals, no upstream-fork references
+- Examples use placeholder names and paths.
 
 ## Output Format
 
@@ -257,6 +262,14 @@ answer bank).
   citation-fixer.
 - frontmatter-guard (host-side) — structural page validation (YAML shape),
   not claim truth.
+
+## When it fails
+
+Follow the [agent operator protocol](../conventions/agent-operator-protocol.md) for any gbrain error `code`, exit code, `[AGENT]` block or notice block. Specific to this skill:
+
+- `forget <fact-id>` / `remember` returns `fact_not_found` or `fact_already_expired`: re-run `recall` to get the current fact id; never forget by guessing an id.
+- A page fix returns `revision_conflict`: re-read the page, apply the correction to the current text, and save with the new revision.
+- `write_pending` (exit 10): the correction is accepted but not committed; poll `gbrain write-request <request_id>` before telling the user it is fixed.
 
 ## Anti-Patterns
 

@@ -1,6 +1,6 @@
 # gbrain 服务端部署与验收
 
-适用于 Netlive Cowork 地端和云端接入同一套 gbrain。核对日期为 2026-12-08，服务端代码来自 `feat/gitolite-kb-integration`，宿主来自 NetliveCoworkPy 的 `codex/gbrain-integration`。下文从空库安装到首个工作区完成索引。[gbrain 架构图与权限模型](../../docs/architecture/netlive-cowork.md)
+适用于 Netlive Cowork 地端和云端接入同一套 gbrain。上游基线为 `v0.60.824.0`，服务端代码来自 `feat/gitolite-kb-integration`，宿主来自 NetliveCoworkPy 的 `codex/gbrain-integration`。下文从空库安装到首个工作区完成索引。[gbrain 架构图与权限模型](../../docs/architecture/netlive-cowork.md)
 
 ## 1. 部署前确定三个地址
 
@@ -15,6 +15,8 @@
 Netlive 网关须向后端传递用户 Bearer JWT，后端须能访问 Substrate 的桌面授权清单或云端套件授权。gbrain 和两种 Netlive 部署均须信任各自访问地址的 TLS 证书。Netlive 的 MCP 客户端直接向已配置的 gbrain 地址换令牌。若另接依赖 OAuth discovery 的客户端，检查元数据中的 `issuer`；当前容器入口脚本没有把 `GBRAIN_PUBLIC_URL` 同时传给 `serve --public-url`，部署这类客户端时应给服务启动命令显式加上该参数。
 
 ## 2. 首次安装
+
+下方 Compose 的数据库仅在同机 Docker 私有网络中开放，连接串显式使用 `sslmode=disable`。使用外部数据库时启用 TLS，并按部署证书配置 `sslmode=verify-full`。
 
 以下示例在 Linux 部署机上使用 Docker Compose、同一服务器 IP 上的 Git SSH 2222、同机 HTTPS 反代和可达的 Ollama `bge-m3` 服务。数据库示例为 PostgreSQL 16 + pgvector。仓内通用 [Compose 模板](docker-compose.yml) 的默认值是 `postgres:16`、`2222:22`，也没有向容器传入新的授权地址。**Netlive 首次安装使用下方完整 Compose**。
 
@@ -66,7 +68,7 @@ services:
       db:
         condition: service_healthy
     environment:
-      DATABASE_URL: "postgres://gbrain:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@db:5432/gbrain"
+      DATABASE_URL: "postgres://gbrain:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@db:5432/gbrain?sslmode=disable"
       GBRAIN_PUBLIC_URL: "https://brain.example.org"
       GBRAIN_COWORK_AUTHORITY_URL: "https://cowork.example.org"
       GBRAIN_GITOLITE_PUBLIC_HOST: "${GBRAIN_GITOLITE_PUBLIC_HOST:?set public Git host}"
@@ -146,6 +148,8 @@ curl -fsSG "$GBRAIN_URL/api/provision/workspace-status" \
   -H "Authorization: Bearer $NETLIVE_JWT" \
   --data-urlencode "cowork_id=$COWORK_ID" --data-urlencode "wsid=$WSID"
 ```
+
+本机可用 `tests/docker/netlive-cowork-e2e.py` 对构建镜像执行同名页面隔离回归。它使用独立的 Docker 网络、数据库和 SSH 密钥，授权回查由测试服务提供。命令和镜像名称见脚本开头。
 
 ## 5. 运行维护与故障定位
 

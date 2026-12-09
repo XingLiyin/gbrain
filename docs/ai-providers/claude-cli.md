@@ -1,30 +1,34 @@
 # claude-cli — the `claude-cli` recipe (routes chat/toolLoop through the local `claude` CLI)
 
-This page documents the `claude-cli` recipe as it already ships (added in
-v0.42.66.0, PR #3310 — see `CHANGELOG.md`) — it is not proposing new
-behavior. The implementation lives at `src/core/ai/recipes/claude-cli.ts`
-and `src/core/ai/providers/claude-cli-language-model.ts`; neither
-`README.md` nor `docs/` mentioned this recipe before this page, so the only
-description of how it behaves lived in those source comments.
+This page documents the `claude-cli` recipe as it ships. The implementation
+lives at `src/core/ai/recipes/claude-cli.ts` and
+`src/core/ai/providers/claude-cli-language-model.ts`.
 
 `claude-cli` routes `gateway.chat()` and `gateway.toolLoop()` through the
 `claude` CLI binary as a subprocess (`claude --print ...`) instead of through
-the Anthropic SDK. It sits alongside the existing `anthropic` recipe as a
+the Anthropic SDK. It sits alongside the `anthropic` recipe as a
 second `Recipe` entry with the same touchpoint shape; which one a given
 model string resolves to is a per-call choice: `anthropic:claude-sonnet-5`
 resolves to the `native-anthropic` implementation (SDK + `ANTHROPIC_API_KEY`),
 `claude-cli:claude-sonnet-5` resolves to `ClaudeCliLanguageModel` (subprocess,
 CLI-managed auth).
 
-**Chat-only — no embedding.** `gateway.embed()` throws immediately for
+**Chat + query expansion — no embedding.** Query expansion runs through the
+same `claude --print` subprocess as chat, on the schemaless text path (the CLI
+cannot carry a JSON schema, so the fenced JSON it answers with is parsed back),
+so a brain whose utility tier points at `claude-cli:` keeps the multi-query
+recall arm. `gateway.embed()` throws immediately for
 `claude-cli` models (`claude-cli has no embedding model. Use openai or google
 for embeddings.`). Claude has no first-party embedding model regardless of
 transport; pair this recipe with `openai`, `google`, or `voyage` for
-embeddings the same way the `anthropic` recipe's docs already recommend.
+embeddings the same way the `anthropic` recipe's docs recommend.
 
 ## Setup
 
-1. Install Claude Code (the `claude` CLI) and run `claude` once to log in.
+1. Install Claude Code 2.0.60 or newer (the `claude` CLI) and run `claude`
+   once to log in. Older CLIs reject the provider's flags, and the call fails
+   with `claude CLI 2.0.60 or newer required (found <version>); upgrade
+   Claude Code`.
    If the binary is not on `PATH`, point the gateway at it explicitly:
 
    ```bash
@@ -52,30 +56,67 @@ recipe — it has no base URL, only a subprocess binary path
 
 ## What actually happens on a call
 
-Each `doGenerate` call spawns `claude --print --output-format json --model
-<id> --disable-slash-commands --tools '' --strict-mcp-config` as a
+Each `doGenerate` call spawns `claude --print --output-format json --verbose
+--model <id> --disable-slash-commands --tools '' --strict-mcp-config --settings
+'{"disableAllHooks":true}'` as a
 subprocess, with `cwd` set to a per-process directory under the OS tmpdir
 (`join(tmpdir(), 'gbrain-claude-cli-cwd-' + process.pid)`, created via
 `mkdirSync(..., { recursive: true })` if missing — code doesn't otherwise
 touch or inspect its contents), and pipes the rendered prompt to it on
 stdin:
 
+- `--verbose` makes stdout the session's event array rather than the bare
+  result envelope. When a response hits its output cap, Claude Code continues
+  it on its own with a second request, and the envelope's `result` holds only
+  the text after that point. The adapter rebuilds the full answer from the
+  call's assistant events. When it cannot prove the rebuilt text is the whole
+  answer, the call returns no text and no tool calls, finishes `length` (so
+  callers retry or escalate, as for any capped answer) and reports
+  `providerMetadata['claude-cli'].code = 'continuation_unproven'` with its
+  reason. The gateway keeps that result as it is: the `chat_fallback_chain`
+  does not resend it (only thrown errors, and refusals when
+  `chat_fallback_on_refusal` is true, move to the next model), and `toolLoop` stops `length` without dispatching a tool.
 - `--tools ''` disables every built-in tool (Bash/Read/WebSearch/…) — the
   subprocess must behave like a raw LLM, not a full agent.
 - `--strict-mcp-config` skips loading the user's MCP servers. Without it,
   every call would boot the user's configured MCP servers — including
   gbrain's own MCP, which would recurse and contend for the PGLite
   single-writer lock.
-- The subprocess env is a copy of gbrain's own process env with exactly
-  three keys deleted before spawn: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`,
-  `ANTHROPIC_BASE_URL`. Everything else in gbrain's environment is inherited
-  as-is. The recipe's source comment states the intent (stop an
-  `ANTHROPIC_API_KEY` present in gbrain's own env from being picked up by the
-  subprocess), scoped to those three variables specifically — the doc does
-  not claim this rules out every other way `claude` could end up billing
-  through a non-subscription path (e.g. other env-based auth switches the CLI
-  itself may support); that is between the installed `claude` binary and its
-  own configuration, not something this recipe's code inspects.
+- `--settings '{"disableAllHooks":true}'` stops the child from running your
+  Claude Code hooks (user and project settings). Without it, gbrain's own
+  Stop hook would bank every claude-cli call's prompt as one of your
+  conversations, and extracting facts from it would spawn another call.
+  Your login is unaffected: credentials are not settings. Hooks from a
+  managed policy file (`/etc/claude-code/managed-settings.json` on Linux)
+  are a different case. Claude Code 2.1.287 still runs them, because policy
+  wins over `--settings`; 2.0.60 suppressed them too (probed with a managed
+  SessionStart and Stop hook on Linux). A managed policy that installs
+  gbrain's own hooks therefore still fires inside claude-cli calls; gbrain's
+  Stop hook, the serve-side harvest and the sweep all skip those
+  self-captures, so nothing is extracted from them.
+- A call with an output cap carries it as `CLAUDE_CODE_MAX_OUTPUT_TOKENS` in
+  both the `--settings` env and the child env. Claude Code thinks by default
+  on Claude 5 models, and the API needs a thinking budget of at least 1024
+  tokens below that cap, so a call capped at 1024 tokens or fewer (the
+  `models doctor` probe, query-intent and classification calls) also sets
+  `MAX_THINKING_TOKENS=0` in both places and reports
+  `providerMetadata['claude-cli'].thinking = 'disabled_below_floor'`. A larger
+  cap leaves thinking to the CLI.
+- The subprocess env is a copy of gbrain's own process env with the
+  cloud-auth routing variables scrubbed before spawn: the three direct-API
+  keys (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`)
+  plus every `CLAUDE_CODE_USE_*` backend-switch flag (a prefix wipe, not a
+  denylist — Bedrock, Vertex AI, and the other cloud backends are each gated
+  by one of these, take priority over subscription OAuth when set, and route
+  billing through a cloud account; clearing the switch is sufficient because
+  the provider-specific credentials are inert without it). Everything else in
+  gbrain's environment is inherited as-is. Subscription-only is the recipe's
+  contract: children always authenticate with the CLI's own login state. If
+  you intentionally route a workload through a cloud backend, use the
+  `anthropic` recipe with cloud credentials instead — the scrub means
+  claude-cli children will not inherit that routing. Whatever auth/billing
+  configuration the installed `claude` binary carries in its own config files
+  (not env) remains between it and its login state.
 - Beyond that env-scrub, auth resolution is entirely up to the installed
   `claude` binary — the recipe does not manage or forward credentials
   itself. Whatever `claude` is already logged in / authenticated with on
@@ -84,15 +125,32 @@ stdin:
 
 `--bare` (which would skip loading the user-level `~/.claude/CLAUDE.md`
 entirely) is not among the flags passed, because it also forces
-`ANTHROPIC_API_KEY` auth (per the recipe's source comment). One effect of
-not passing it: the user-level `~/.claude/CLAUDE.md` still loads and gets
-cached tokens on every call.
+`ANTHROPIC_API_KEY` auth (per the recipe's source comment). On Claude Code
+2.1.314 or newer the child gets `--setting-sources ""` instead, so your
+user-level `~/.claude/CLAUDE.md`, memory and `settings.json` stay out of
+every call and the login is kept (gbrain reads `claude --version` once per
+binary per process). An older CLI still loads them on every call.
+
+Trade-off: `--setting-sources ""` loads no settings source at all, so the
+`env` block, `apiKeyHelper` and permission rules in your `settings.json` don't
+reach the child either. The subscription (OAuth) login is kept, but a claude
+login or proxy that depends on `settings.json` doesn't apply to gbrain's
+claude-cli calls on these versions. To load them again, set
+`GBRAIN_CLAUDE_CLI_USER_SETTINGS=1` in the environment gbrain runs in (your
+shell or `~/.gbrain/.env`; a project `.env` can't set it): the child then gets
+no `--setting-sources` flag and gbrain skips the version probe.
 
 The adapter does not use `claude`'s own agentic tool-calling — it injects a
 fenced instruction block into the system prompt teaching the model a
 `<use_tools>[{id,name,input}, ...]</use_tools>` JSON emission format
 (`buildToolUseInstructions`), then parses that block back out of the plain
-text response into ai-sdk tool-call parts (`extractToolCalls`). This
+text response into ai-sdk tool-call parts (`extractToolCalls`). Tool-call
+ids are minted locally (`toolu_claude_cli_<counter>_<random>`), never
+trusted from the model: each `--print` turn is a fresh subprocess with no
+memory of prior ids, so model-chosen ids repeat across turns and would
+collide with the per-job tool-id uniqueness constraint; nothing ever echoes
+the original id back to the subprocess, so the substitution is transparent
+to the tool-result pairing. This
 protocol-over-text approach is what lets `supports_subagent_loop: true`
 work through the `--print`, no-built-in-tools subprocess shape described
 above.
@@ -105,46 +163,70 @@ above.
 | Streaming | Not implemented. `doStream()` throws. `gateway.toolLoop()` (the main caller) is non-streaming already, so this is not a practical limitation for subagent dispatch, but any caller that expects a streaming chat surface cannot use `claude-cli`. |
 | Tool use | JSON emission via a system-prompt-injected protocol, not the CLI's native tool-call mechanism. Parallel tool calls in one turn round-trip correctly. |
 | Multimodal | Not supported over the subprocess path. File/image message parts are rendered as a `[file <mediaType>]` text stub, not sent as actual content. |
-| Prompt caching | The recipe declares `supports_prompt_cache: false`. The CLI manages its own caching internally but does not expose it through gbrain's `cache_control` control plane, so from the gateway's point of view this model does not support prompt caching. |
-| Usage / token counts | Reported `usage.input_tokens` / `usage.output_tokens` are read straight from the CLI's `--output-format json` envelope (`result.usage?.input_tokens` / `output_tokens`); gbrain does not independently count tokens for this path. |
-| Cost figures | The recipe declares `cost_per_1m_input_usd: 3.0` / `cost_per_1m_output_usd: 15.0` — the same Sonnet-class figures the `anthropic` recipe declares (`price_last_verified: 2026-06-17`) — purely so gbrain's budget ledger has a number to attribute per call. Neither the recipe nor the adapter code checks what you're actually billed; treat these as the ledger's nominal per-call number, not a verified charge. |
-| User-level CLAUDE.md | `~/.claude/CLAUDE.md` still loads on every call (see above) — only the working directory changes (see "What actually happens on a call" for exactly what that directory is and isn't). |
+| Prompt caching | The recipe declares `supports_prompt_cache: true`: Claude Code caches prompt prefixes itself on every `--print` run (Anthropic's Claude Code docs put `-p` runs in the main-conversation TTL bucket — one hour on a subscription, five minutes on an API key). gbrain cannot place `cache_control` breakpoints on this path — the adapter renders messages to stdin text and ignores `providerOptions` — so caching is automatic rather than gateway-driven, and `doctor`'s `subagent_capability` does not grade a claude-cli subagent tier `degraded:no_caching`. `cache_read_input_tokens` is surfaced as `usage.cachedInputTokens` (next row). |
+| Usage / token counts | Reported `usage.input_tokens` / `usage.output_tokens` are read straight from the CLI's `--output-format json` envelope (`result.usage?.input_tokens` / `output_tokens`); gbrain does not independently count tokens for this path. The envelope's `cache_read_input_tokens` is surfaced as `usage.cachedInputTokens`, so cache reads are counted in gbrain's usage accounting; `cache_creation_input_tokens` is not surfaced (the AI SDK's usage shape has no corresponding field). |
+| Cost figures | The recipe declares `cost_per_1m_input_usd: 3.0` / `cost_per_1m_output_usd: 15.0` — the same Sonnet-class figures the `anthropic` recipe declares (`price_last_verified: 2026-06-17`) — purely so gbrain's budget ledger has a number to attribute per call. Neither the recipe nor the adapter code checks what you're actually billed; treat these as the ledger's nominal per-call number, not a verified charge. The `--max-usd` / `--max-cost` budget gate does not read them either: it prices `claude-cli:<model>` at the nominal Anthropic rate for that model, and a short alias (`claude-cli:haiku`) prices identically to the dated id it resolves to; `pricing.overrides` forces $0 or a real rate for any `claude-cli:*` string, and on a subscription one line prices every claude-cli model: `gbrain pricing set 'claude-cli:*' --rate 0` (an exact model entry still wins; at $0 no cap limits claude-cli calls). |
+| User-level CLAUDE.md | Kept out on Claude Code 2.1.314 or newer (`--setting-sources ""`); an older CLI loads `~/.claude/CLAUDE.md` on every call (see above). Otherwise only the working directory changes (see "What actually happens on a call" for exactly what that directory is and isn't). |
 
-## Known doctor caveat: cold-start subprocess vs the fixed 5s probe timeout
+## Doctor probe timeout: per-recipe, 30s for claude-cli
 
 `gbrain models doctor`'s chat reachability probe (`probeModel` in
-`src/commands/models.ts`) wraps every chat call in a fixed 5-second
-`AbortController` timeout, independent of any per-recipe timeout the recipe
-itself declares (`claude-cli` does not declare a `default_timeout_ms`).
-Spawning the `claude` binary and letting it start up is generally fast, but
-is not instantaneous — a slow first invocation (cold process cache, slow
-disk, contended machine) can outrun that 5-second window.
+`src/commands/models.ts`) resolves its timeout per model: the recipe
+touchpoint's declared `default_timeout_ms` when present, else a flat 5000ms
+default (the right number for a plain HTTP round-trip). The `claude-cli`
+recipe declares `default_timeout_ms: 30_000` because each call spawns a
+`claude -p` subprocess (CLI cold start + user-level CLAUDE.md load) that
+routinely takes 5-6 seconds even when the CLI and subscription are perfectly
+healthy; a flat 5s abort would false-fail the probe on every run with
+`status: unknown` (`claude-cli adapter aborted`) while `chat()` succeeds
+at normal call sites.
 
-When that happens, the probe's `AbortController` fires, the subprocess is
-killed (`child.kill('SIGTERM')`), and the adapter's abort handler rejects
-with a fixed message (`claude-cli adapter aborted`). `classifyError` in
-`src/commands/models.ts` only maps a message to `status: network` if it
-matches `/timeout|network|econn|fetch failed|enotfound/`; `claude-cli
-adapter aborted` matches none of those, so it falls through to
-`status: unknown` — the classifier's catch-all — instead of `status:
-network`, which is what a plain slow/unreachable HTTP provider would map
-to on the same probe timeout. So a `status: unknown` result on a
-`claude-cli:` model is not necessarily a broken configuration on its own;
-a cold subprocess start outrunning the fixed 5s window is one thing that
-can produce it (the same class of first-call cold-start the embedding
-reachability probe's own code comment already calls out for local
-embedders), and re-running the probe is a reasonable first thing to try.
-`status: unknown` on its own doesn't distinguish that from any other
-unclassified failure, so if a re-run keeps producing it, treat it as an
-unclassified error worth investigating rather than assuming cold-start.
+30 seconds gives the subprocess room to start without masking a truly
+dead or unauthenticated CLI for long. A probe that still outruns 30s kills
+the subprocess (`child.kill('SIGTERM')`) and reports `status: unknown` —
+the adapter's abort message doesn't match `classifyError`'s network
+patterns, so it lands in the catch-all. A persistent `unknown` is worth
+investigating directly (run the same model via `gbrain models doctor
+--json` or call `claude` by hand) rather than assuming cold-start.
+
+## Falling back to an API model at the subscription limit
+
+When the Claude subscription's usage window is used up, the CLI reports
+`claude-cli API error 429: You've hit your session limit · resets <time>`.
+`chat_fallback_chain` retries the same call on the next model in the chain
+instead of failing it:
+
+```bash
+gbrain config set chat_fallback_chain "anthropic:claude-sonnet-4-6"
+gbrain doctor --only chat_fallback_chain --json
+```
+
+**Say to your agent:** *"When my Claude subscription runs out, fall back to an API model instead of failing."*
+
+The [chat fallback guide](../guides/chat-fallback.md) covers the chain for
+every provider: prerequisites, the env / `config.json` / database planes and
+their precedence, refusal fallback and `chat_fallback_on_refusal`, the doctor
+check, removal and hosted brains. Two points are specific to `claude-cli`:
+
+- The subscription limit arrives as a provider error (`apiErrorStatus` 429),
+  so the chain treats it like any outage; when every entry fails, the
+  claude-cli error is the one reported.
+- Every call still tries the claude-cli model first, so during the limit
+  window each call pays one failed CLI spawn before the fallback runs.
 
 ## Troubleshooting
 
-| Symptom | Where it comes from | Try |
-|---|---|---|
-| `claude-cli spawn failed: ...` / stdin write failure | `spawn()`'s `error` event or a failed `stdin.write` — commonly means the `claude` binary was not found on `PATH` | Install Claude Code, or set `GBRAIN_CLAUDE_CLI_BIN` to the binary's path |
-| `claude-cli exited <code>: ...` | Non-zero exit from the `claude` subprocess itself; the message is whatever the CLI wrote to stderr/stdout | Run `claude` interactively with the same model to see the underlying CLI error directly (e.g. not logged in, model unavailable) |
-| `claude-cli output not JSON: ...` | `JSON.parse(stdout)` threw (stdout wasn't valid JSON at all) | Confirm the installed `claude` CLI version still supports `--print --output-format json`; this adapter's JSON handling was verified against CLI 2.1.145 |
-| `claude-cli JSON event array had no "result" event` | stdout parsed as a JSON array (the `"verbose": true` event-stream shape in `~/.claude/settings.json`) but none of the events had `type: "result"` | Check `~/.claude/settings.json` for `"verbose": true`; the adapter tolerates the array shape but still needs a `result` event in it |
-| `gbrain models doctor` reports `chat` as `status: unknown` for a `claude-cli:` model | See "Known doctor caveat" above — `classifyError` falls through to `unknown` for the adapter's abort message | Re-run the probe; if it persists, treat it as an unclassified failure and investigate directly (e.g. run the same model via `gbrain models doctor --json` or call `claude` by hand) |
-| A call bills through the Anthropic API instead of the local session | The adapter deletes `ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_BASE_URL` from the subprocess env — this covers gbrain's own env leaking into the call. It does not inspect any other auth/billing switch the installed `claude` CLI itself may support | If billing looks wrong, check the `claude` CLI's own auth/billing configuration on this machine, not just gbrain's env |
+<a id="claude-cli-troubleshooting"></a>
+
+| Symptom | Where it comes from | Try | Who acts | Consent | Verify |
+|---|---|---|---|---|---|
+| `claude-cli spawn failed: ...` / stdin write failure | `spawn()`'s `error` event or a failed `stdin.write` — commonly means the `claude` binary was not found on `PATH` | Install Claude Code, or set `GBRAIN_CLAUDE_CLI_BIN` to the binary's path | user | `persistent_install` (installs Claude Code) | `gbrain models doctor --json` (one tiny call per model) |
+| `claude-cli API error <status>: <message>` | The CLI reported an API failure in its result envelope (`is_error: true` with `api_error_status`, e.g. 429 on a spend/rate limit) — surfaced whether the subprocess exited non-zero or zero. The error is a `ClaudeCliProcessError` carrying `apiErrorStatus` + `exitCode` for programmatic handling | Read the message — it's the CLI's own human-readable explanation (e.g. a spend-limit notice with the fix URL) | user (a spend or rate limit is theirs to lift) | none | `gbrain models doctor --json` (one tiny call per model) |
+| `claude-cli reported error: <message>` | Same envelope-reported failure (`is_error: true`) but without an `api_error_status` field | As above — the message is the CLI's own explanation | user | none | `gbrain models doctor --json` (one tiny call per model) |
+| `claude CLI 2.0.60 or newer required (found <version>); upgrade Claude Code` | The installed CLI's argument parser rejected one of the provider's flags (`error: unknown option …` after the `--- raw ---` marker); 2.0.59 and older reject `--disable-slash-commands` | Upgrade Claude Code (`claude update`, or reinstall), then rerun | user | `persistent_install` | `claude --version` |
+| `claude-cli exited <code>` + `--- raw ---` blob | Non-zero exit from the `claude` subprocess where stdout carried no parseable result envelope; the CLI's stderr/stdout follows the `--- raw ---` marker (kept behind the marker so error classifiers never phrase-match model-derived text) | Run `claude` interactively with the same model to see the underlying CLI error directly (e.g. not logged in, model unavailable) | user (log in, pick an available model) | `credentials` when logging in | `gbrain models doctor --json` (one tiny call per model) |
+| `claude-cli output not JSON: ...` | `JSON.parse(stdout)` threw (stdout wasn't valid JSON at all) | Confirm the installed `claude` CLI version still supports `--print --output-format json`; this adapter's JSON handling was verified against CLI 2.1.145 | agent | none | `claude --version` |
+| `claude-cli JSON event array had no "result" event` | stdout parsed as the `--verbose` event array but none of the events had `type: "result"` (the run ended before reporting) | Run `claude --print --output-format json --verbose` by hand with the same model to see where it stops | agent | none | `gbrain models doctor --json` (one tiny call per model) |
+| `[claude-cli] continuation_unproven (<reason>)` on stderr (once per reason per process); the call finishes `length` with no text | The answer hit its output cap and Claude Code continued it, and stdout could not prove the full text: the bare envelope without the event array (`events_missing`), an event array with no assistant message (`no_assistant_events`), or assistant segments that do not provably make up this answer (`segments_unmatched`) | Callers treat it as a capped answer and retry or escalate. `events_missing` and `no_assistant_events`: upgrade the claude CLI so `--output-format json --verbose` prints the session's assistant events. `segments_unmatched`: raise the caller's output cap (the setting its truncation warning names) | agent | none | rerun the call; a raised cap or an upgraded CLI finishes `stop` |
+| `gbrain models doctor` reports `chat` as `status: unknown` for a `claude-cli:` model | The probe allows 30s for the subprocess (see "Doctor probe timeout" above); a persistent `unknown` means the call genuinely failed or outran even that window — `classifyError` falls through to `unknown` for the adapter's abort message | Investigate directly: run the same model via `gbrain models doctor --json` or call `claude` by hand (e.g. not logged in, model unavailable) | agent | none | `gbrain models doctor --json` (one tiny call per model) |
+| A call bills through the Anthropic API or a cloud backend instead of the local session | The adapter deletes `ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_BASE_URL` and every `CLAUDE_CODE_USE_*` backend-switch flag from the subprocess env — this covers gbrain's own env leaking into the call. It does not inspect billing switches the installed `claude` CLI carries in its own config files | If billing looks wrong, check the `claude` CLI's own auth/billing configuration on this machine, not just gbrain's env. For intentional cloud routing, use the `anthropic` recipe instead | user | none | the `claude` CLI's own auth status on this machine |

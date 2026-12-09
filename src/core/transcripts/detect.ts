@@ -22,6 +22,7 @@ import { claudeCodeAdapter } from './claude-code.ts';
 import { codexAdapter } from './codex.ts';
 import { openclawAdapter } from './openclaw.ts';
 import { hermesAdapter } from './hermes.ts';
+import { grokAdapter } from './grok.ts';
 import { chatgptExportAdapter } from './chatgpt-export.ts';
 import { claudeExportAdapter } from './claude-export.ts';
 
@@ -50,6 +51,13 @@ export function harnessRoots(overrides?: HarnessRoot[]): HarnessRoot[] {
       root: process.env.HERMES_HOME ?? join(home, '.hermes'),
       extension: '.db',
     },
+    // Grok Build keeps one chat_history.jsonl per session under
+    // <grok home>/sessions/<url-encoded-cwd>/<uuid>/ (GROK_HOME honored).
+    {
+      format: 'grok',
+      root: join(process.env.GROK_HOME ?? join(home, '.grok'), 'sessions'),
+      extension: '.jsonl',
+    },
   ];
 }
 
@@ -57,11 +65,13 @@ export function harnessRoots(overrides?: HarnessRoot[]): HarnessRoot[] {
 
 /**
  * Detection order: SQLite magic is unambiguous; JSONL first-line shapes are
- * mutually exclusive (session_meta / session-header / claude keys); the two
- * monolithic-JSON exports are sniffed by their distinguishing keys. Every
- * adapter registers here unconditionally; any format-level scoping belongs
- * to callers.
- *
+ * mutually exclusive (session_meta / session-header / claude keys / grok
+ * system-head); the two monolithic-JSON exports are sniffed by their
+ * distinguishing keys. claude-code detects BEFORE grok: a claude session can
+ * lead with a `type:'system'` row (string content), which is grok's head
+ * shape — grok's sniff also rejects claude-family keys, so the ordering is
+ * belt-and-braces, not the only defence. Every adapter registers here
+ * unconditionally; any format-level scoping belongs to callers.
  */
 export function transcriptAdapters(): TranscriptAdapter[] {
   return [
@@ -69,6 +79,7 @@ export function transcriptAdapters(): TranscriptAdapter[] {
     openclawAdapter,
     codexAdapter,
     claudeCodeAdapter,
+    grokAdapter,
     claudeExportAdapter,
     chatgptExportAdapter,
   ];
@@ -90,34 +101,41 @@ export function readSample(path: string, bytes = SAMPLE_BYTES): Buffer {
 
 export type DetectResult =
   | { ok: true; adapter: TranscriptAdapter }
-  | { ok: false; reason: 'unreadable' | 'symlink' | 'unknown_format'; tried: TranscriptFormat[] };
+  | { ok: false; reason: 'unreadable' | 'symlink' | 'unknown_format'; tried: TranscriptFormat[]; errno?: string };
+
+function unreadable(e: unknown): DetectResult {
+  const errno = (e as NodeJS.ErrnoException | null)?.code;
+  return { ok: false, reason: 'unreadable', tried: [], ...(typeof errno === 'string' ? { errno } : {}) };
+}
 
 /**
- * Detect the adapter for a path. `explicitFormat` (from the CLI flag) wins
- * without sniffing; unknown formats report every detector tried so the error
- * is actionable.
+ * Detect the adapter for a path. Filesystem admission comes first for every
+ * path: a symlink is refused (never followed) and an unreadable path reports
+ * its errno. `explicitFormat` (from the CLI flag) then wins without
+ * sniffing; unknown formats report every detector tried so the error is
+ * actionable.
  */
 export function detectAdapter(
   path: string,
   opts: { explicitFormat?: TranscriptFormat; adapters?: TranscriptAdapter[] } = {},
 ): DetectResult {
   const adapters = opts.adapters ?? transcriptAdapters();
+  try {
+    const st = lstatSync(path);
+    if (st.isSymbolicLink()) return { ok: false, reason: 'symlink', tried: [] };
+  } catch (e) {
+    return unreadable(e);
+  }
   if (opts.explicitFormat) {
     const adapter = adapters.find((a) => a.format === opts.explicitFormat);
     if (adapter) return { ok: true, adapter };
     return { ok: false, reason: 'unknown_format', tried: adapters.map((a) => a.format) };
   }
-  try {
-    const st = lstatSync(path);
-    if (st.isSymbolicLink()) return { ok: false, reason: 'symlink', tried: [] };
-  } catch {
-    return { ok: false, reason: 'unreadable', tried: [] };
-  }
   let sample: Buffer;
   try {
     sample = readSample(path);
-  } catch {
-    return { ok: false, reason: 'unreadable', tried: [] };
+  } catch (e) {
+    return unreadable(e);
   }
   for (const adapter of adapters) {
     if (adapter.detect(path, sample)) return { ok: true, adapter };

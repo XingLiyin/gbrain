@@ -16,7 +16,7 @@ services:
     image: gbrain-server:latest
     depends_on: [db]
     environment:
-      DATABASE_URL: postgres://gbrain:${POSTGRES_PASSWORD}@db:5432/gbrain
+      DATABASE_URL: postgres://gbrain:${POSTGRES_PASSWORD}@db:5432/gbrain?sslmode=disable
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       VOYAGE_API_KEY: ${VOYAGE_API_KEY:-}
       GBRAIN_GITOLITE_PUBLIC_HOST: "${GBRAIN_GITOLITE_PUBLIC_HOST:-git@localhost}"

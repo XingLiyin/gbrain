@@ -25,12 +25,14 @@ function snap(over: Partial<LockSnapshot>): LockSnapshot {
     id: 'gbrain-supervisor:default',
     holder_pid: 4242,
     holder_host: 'box',
+    acquisition_token: '00000000-0000-4000-8000-000000000001',
     acquired_at: new Date(),
     ttl_expires_at: new Date(),
     age_ms: 1000,
     ttl_expired: false,
     last_refreshed_at: new Date(),
     ms_since_last_refresh: 0,
+    db_now: new Date(),
     ...over,
   };
 }
@@ -217,6 +219,7 @@ describe('#1849 refresh-failure fails safe (F1A)', () => {
     const failingLock: DbLockHandle = {
       id: 'x',
       acquiredAt: 'test-fence',
+      acquisitionToken: '00000000-0000-4000-8000-000000000001',
       refresh: async () => { refreshCalls++; throw new Error('pooler down'); },
       release: async () => {},
     };
@@ -246,6 +249,7 @@ describe('#1849 refresh-failure fails safe (F1A)', () => {
     const flakyLock: DbLockHandle = {
       id: 'x',
       acquiredAt: 'test-fence',
+      acquisitionToken: '00000000-0000-4000-8000-000000000001',
       refresh: async () => { if (mode === 'fail') throw new Error('blip'); return true; },
       release: async () => {},
     };
@@ -277,6 +281,7 @@ describe('#1849 refresh-failure fails safe (F1A)', () => {
     const stolenLock: DbLockHandle = {
       id: 'x',
       acquiredAt: 'test-fence',
+      acquisitionToken: '00000000-0000-4000-8000-000000000001',
       refresh: async () => { refreshCalls++; return false; },
       release: async () => {},
     };

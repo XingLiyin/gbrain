@@ -24,10 +24,15 @@ import {
   type ChatOpts,
   type ChatResult,
 } from '../src/core/ai/gateway.ts';
+import { APICallError, RetryError } from 'ai';
+import { normalizeAIError } from '../src/core/ai/errors.ts';
 import type { ChunkInput } from '../src/core/types.ts';
+import { MARKDOWN_CHUNKER_VERSION } from '../src/core/chunkers/recursive.ts';
+import { mockEmbedProjectionEngine } from './helpers/embed-projection-mock.ts';
 import { withEnv } from './helpers/with-env.ts';
 
 const TEST_DIMS = 1536;
+const TEST_EMBEDDING_MODEL = 'openai:text-embedding-3-large';
 
 afterEach(() => {
   __setChatTransportForTests(null);
@@ -120,19 +125,27 @@ describe('computeCorpusGeneration', () => {
 
 describe('inline import contextual synopsis containment', () => {
   test('uses the shared default without starting paid synopsis generation', () => {
+    // The inline import's mode resolution lives in import-contextual-mode.ts (#5621 peel, shared with repair).
     const importSource = readFileSync(
       new URL('../src/core/import-file.ts', import.meta.url),
       'utf8',
     );
+    // test-reads-source-ok[structural]: the #5621 peel moved the inline mode resolution here; pins the paid-synopsis containment.
+    const resolverSource = readFileSync(
+      new URL('../src/core/import-contextual-mode.ts', import.meta.url),
+      'utf8',
+    );
 
-    expect(importSource).toContain(
+    expect(importSource).toContain('await resolveImportContextualMode(');
+    expect(resolverSource).toContain(
       "import { DEFAULT_SYNOPSIS_MODEL } from './page-summary.ts';",
     );
-    expect(importSource).toContain('synopsisModel: DEFAULT_SYNOPSIS_MODEL');
-    expect(importSource).toContain(
+    expect(resolverSource).toContain('synopsisModel: DEFAULT_SYNOPSIS_MODEL');
+    expect(resolverSource).toContain(
       "effectiveCRMode = resolution.mode === 'per_chunk_synopsis' ? 'title' : resolution.mode;",
     );
     expect(importSource).not.toContain('generatePerChunkSynopsis');
+    expect(resolverSource).not.toContain('generatePerChunkSynopsis');
   });
 });
 
@@ -336,6 +349,40 @@ describe('per-chunk synopsis concurrency', () => {
     expect(started).toBeLessThanOrEqual(3);
   });
 
+  // #5964: chat() hands the service a normalized error with the provider's
+  // status on a wrapped layer. A provider outage must leave the page's mode
+  // alone (transient, retried by the job), while a request-shaped 400 still
+  // takes the page-level fall-back.
+  const exhaustedRetries = (statusCode: number) => normalizeAIError(new RetryError({
+    message: `Failed after 2 attempts (${statusCode})`,
+    reason: 'maxRetriesExceeded',
+    errors: [1, 2].map(() => new APICallError({
+      message: `upstream said ${statusCode}`, url: 'https://llm.example.invalid/v1', requestBodyValues: {},
+      statusCode, isRetryable: statusCode >= 500,
+    })),
+  }), 'chat(anthropic:claude-haiku-4-5)');
+
+  test('a provider 503 behind RetryError stays transient and embeds nothing (#5964)', async () => {
+    const out = await runWithChatStub({
+      chunks: makeChunks(['chunk-a', 'chunk-b', 'chunk-c']),
+      concurrency: 1,
+      chat: async () => { throw exhaustedRetries(503); },
+    });
+
+    expect(out.result).toMatchObject({ kind: 'transient_error', cause: 'provider_5xx' });
+    expect(out.embeddedChunks).toEqual([]);
+  });
+
+  test('control: a request-shaped 400 behind RetryError still falls back at page level', async () => {
+    const out = await runWithChatStub({
+      chunks: makeChunks(['chunk-a', 'chunk-b']),
+      concurrency: 1,
+      chat: async () => { throw exhaustedRetries(400); },
+    });
+
+    expect(out.result.kind).toBe('page_fallback');
+  });
+
   test('fenced code chunks bypass synopsis calls and leases', async () => {
     let chatCalls = 0;
     let leaseCalls = 0;
@@ -410,7 +457,7 @@ async function runWithChatStub(opts: {
   releaseSynopsisLease?: (lease?: unknown) => Promise<void>;
 }) {
   configureGateway({
-    embedding_model: 'openai:text-embedding-3-large',
+    embedding_model: TEST_EMBEDDING_MODEL,
     embedding_dimensions: TEST_DIMS,
     env: { OPENAI_API_KEY: 'sk-test' },
   });
@@ -432,7 +479,7 @@ async function runWithChatStub(opts: {
     return chatSuccess(`Synopsis for ${chunk}`);
   }));
 
-  const engine = makeServiceEngine(opts.chunks);
+  const { engine, embeddedChunks } = makeServiceEngine(opts.chunks);
   const result = await reembedPageWithContextualRetrieval({
     engine,
     pageSlug: 'wiki/concepts/concurrency-test',
@@ -448,13 +495,18 @@ async function runWithChatStub(opts: {
   return {
     result,
     embedInputs: embedInputs.flat(),
-    embeddedChunks: engine.embeddedChunks as ChunkInput[],
+    embeddedChunks,
   };
 }
 
 function makeServiceEngine(chunks: ChunkInput[]) {
-  const engine: any = {
-    embeddedChunks: [] as ChunkInput[],
+  const embeddedChunks: ChunkInput[] = [];
+  // Model an existing sealed projection, including stable row identities.
+  // The shared fake supplies coherent snapshots and re-entrant transactions.
+  const storedChunks = chunks.map((chunk, index) => ({
+    ...chunk, id: index + 1, page_id: 1, embedded_at: null, embedded_text_hash: null,
+  }));
+  const engine = mockEmbedProjectionEngine({
     async getPage() {
       return {
         id: 1,
@@ -470,8 +522,34 @@ function makeServiceEngine(chunks: ChunkInput[]) {
         deleted_at: null,
       };
     },
-    async executeRaw() {
-      return [{
+    async executeRaw(sql: string) {
+      if (sql.includes('FROM config')) return [
+        { key: 'embedding_columns', value: JSON.stringify({ embedding: {
+          type: 'vector', dimensions: TEST_DIMS, provider: TEST_EMBEDDING_MODEL,
+        } }) },
+        { key: 'embedding_dimensions', value: String(TEST_DIMS) },
+        { key: 'embedding_model', value: TEST_EMBEDDING_MODEL },
+      ];
+      if (sql.startsWith('SELECT chunker_version')) {
+        return [{ chunker_version: MARKDOWN_CHUNKER_VERSION, corpus_generation: null }];
+      }
+      throw new Error(`Unexpected fixture SQL: ${sql}`);
+    },
+    // installPageEmbeddings writes each vector batch through the typed member.
+    async installChunkEmbeddings(pageId: number, _column: unknown, batch: string) {
+      for (const row of JSON.parse(batch) as Array<{ id: number; chunk_text: string; embedding: string | null; model: string | null }>) {
+        const original = storedChunks.find(chunk => chunk.id === row.id);
+        if (!original || pageId !== original.page_id || row.chunk_text !== original.chunk_text) {
+          throw new Error('Embedding update must address the existing chunk row and text');
+        }
+        embeddedChunks.push({ ...original,
+          embedding: row.embedding == null ? undefined : new Float32Array(JSON.parse(row.embedding)),
+          model: typeof row.model === 'string' ? row.model : undefined,
+        });
+      }
+    },
+    async getSource() {
+      return {
         id: 'default',
         name: 'Default',
         local_path: null,
@@ -481,26 +559,24 @@ function makeServiceEngine(chunks: ChunkInput[]) {
         created_at: new Date('2026-01-01T00:00:00Z'),
         contextual_retrieval_mode: null,
         trust_frontmatter_overrides: false,
-      }];
+      };
     },
     async getChunks() {
-      return chunks;
+      return storedChunks;
     },
-    async transaction(fn: (tx: any) => Promise<void>) {
-      await fn({
-        upsertChunks: async (_slug: string, embedded: ChunkInput[]) => {
-          engine.embeddedChunks = embedded;
-        },
-        updatePageContextualRetrievalState: async () => {},
-      });
+    async upsertChunks() {
+      throw new Error('Embedding must not replace canonical chunks');
     },
     async updatePageContextualRetrievalState() {},
-  };
-  return engine;
+  });
+  return { engine, embeddedChunks };
 }
 
 function extractChunk(opts: ChatOpts): string {
-  const content = String(opts.messages[0]?.content ?? '');
+  // The synopsis prompt is two text blocks (page, chunk) since PR #6341;
+  // joined with '\n' they render as the former single string.
+  const raw = opts.messages[0]?.content ?? '';
+  const content = typeof raw === 'string' ? raw : raw.map(b => (b.type === 'text' ? b.text : '')).join('\n');
   return content.match(/<chunk>\n([\s\S]*?)\n<\/chunk>/)?.[1] ?? '';
 }
 

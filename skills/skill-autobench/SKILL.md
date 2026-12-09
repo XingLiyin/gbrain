@@ -27,7 +27,6 @@ mutating: true
 writes_pages: false
 writes_to:
   - skills/<name>/eval/
-upstream: skill-autobench@fc834ee + panel-integrity@fc834ee + fail-improve-loop@fc834ee (taxonomy only)
 ---
 
 # skill-autobench — write the eval from lived usage
@@ -224,6 +223,13 @@ failure_mode_to_catch: ...
 ## Fail-improve classification
 - case-03 → DETERMINISTIC-CODIFIABLE (same date-format fallback, 4 windows)
 ```
+
+## When it fails
+
+Follow the [agent operator protocol](../conventions/agent-operator-protocol.md) for any gbrain error `code`, exit code, `[AGENT]` block or notice block. Specific to this skill:
+
+- No substrate yields a real invocation of the skill: FAIL-CLOSED. Report it and write no eval; never synthesize cases from imagination.
+- `gbrain eval cross-modal` or the judge run lacks a key or hits `no_pricing`: say the eval was not judged; leave the draft as PENDING-HUMAN-APPROVAL.
 
 ## Anti-Patterns
 

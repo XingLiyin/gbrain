@@ -62,9 +62,6 @@ writes_to:
   - guides/
   - research/
 filing_exempt: true
-# The auto-fire gate section below was merged from an upstream
-# deep-analysis auto-filing skill:
-upstream: deep-analysis-brain-auto
 distinct_from:
   - name: brain-taxonomist
     reason: "brain-taxonomist classifies individual pages at write time (the filing GATE). EIIRP orchestrates the full post-work LIFECYCLE — inventory + taxonomy + schema + skillify + verify."
@@ -73,9 +70,10 @@ distinct_from:
   - name: skillify
     reason: "skillify is the meta-skill for turning a feature into a tested skill. EIIRP calls skillify when Phase 5 identifies a reusable pattern."
   - name: signal-detector
-    reason: "signal-detector ambiently captures the USER's ideas + entity mentions on every inbound message. EIIRP's auto-fire gate files the AGENT's own deliverable analysis at reply time. Both are always-on; they watch opposite directions of the conversation."
+    reason: "signal-detector (after explicit automatic-capture opt-in) ambiently captures the USER's ideas + entity mentions on every inbound message. EIIRP's auto-fire gate files the AGENT's own deliverable analysis at reply time. signal-detector runs only after the user's explicit automatic-capture opt-in; EIIRP's gate is always-on. They watch opposite directions of the conversation."
   - name: meeting-ingestion
     reason: "meeting-ingestion (like idea-ingest, media-ingest, voice-note-ingest, book-mirror) is a dedicated pipeline with its own brain-write logic. The auto-fire gate EXEMPTS dedicated-pipeline content — it never double-files."
+when_to_use: "Use when the user asks: \"everything in its right place\", \"eiirp\", \"store this research\", \"put this in the brain\", \"file this properly\"."
 ---
 
 # EIIRP — Everything In Its Right Place
@@ -314,8 +312,7 @@ For each entity mentioned:
 - If not: create with enrichment.
 
 ### 4c. Commit and verify
-After ALL pages are written, run `gbrain sync` (or commit + push in the
-brain repo). Verify every link resolves.
+After ALL pages are written, commit and push in the brain repo; when autopilot is live, verify via `gbrain get <slug>` or `gbrain sync trigger --source <id>`, otherwise run `gbrain sync --source <id> --no-pull`. Verify every link resolves.
 
 ## Phase 5: SKILL GRAPH AUDIT — DRY + MECE on capabilities
 
@@ -397,7 +394,7 @@ Confirm:
 - [ ] No DRY violations (no duplicated logic across skills)
 - [ ] No MECE violations (no ambiguous routing between skills)
 - [ ] Active schema pack updated if new content types emerged
-- [ ] `gbrain doctor` reports `schema_pack_consistency: ok`
+- [ ] `gbrain schema review-orphans --json` reports `orphan_count: 0` (no untyped pages and no undeclared types)
 
 ## Phase 7: REPORT — Summary
 
@@ -423,7 +420,7 @@ Confirm:
 - DRY check: [clean]
 - MECE audit: [clean]
 - Active pack: [name] v[version]
-- schema_pack_consistency: [ok / warn — pct untyped]
+- schema review-orphans: [orphan_count 0 / N untyped + M undeclared-type pages]
 ```
 
 ## Output Format
@@ -449,12 +446,20 @@ EIIRP produces a single Phase 7 report block. Plain markdown:
 - DRY check: [clean|N violations]
 - MECE audit: [clean|N overlaps]
 - Active pack: [name] v[version]
-- schema_pack_consistency: [ok|warn — N% untyped]
+- schema review-orphans: [0 orphans|N untyped + M undeclared-type pages]
 ```
 
 Always machine-readable: stable section headers + bullet-per-item. The
 report doubles as a sync checkpoint for downstream skills (skillpack-check
 reads it; doctor cross-references the pack version).
+
+## When it fails
+
+Follow the [agent operator protocol](../conventions/agent-operator-protocol.md) for any gbrain error `code`, exit code, `[AGENT]` block or notice block. Specific to this skill:
+
+- A schema change (`gbrain schema add-type`, `gbrain schema use`) needs the user's confirmation; present it and stop if they decline.
+- `gbrain schema suggest` runs heuristic-only without an API key: say the suggestions are heuristic, not LLM-refined.
+- A filing write returns `revision_conflict` or `write_pending` (exit 10): re-read and merge, or poll `gbrain write-request <request_id>`; the Phase 7 report lists pending writes as pending.
 
 ## Anti-Patterns
 
@@ -511,11 +516,10 @@ reads it; doctor cross-references the pack version).
   analysis on a user-shared document is about to be delivered, file the
   brain page first, then deliver analysis + link in that same reply.
 - Filing routes through brain-taxonomist (active schema pack) +
-  `gbrain capture` instead of the donor's git-commit mechanics; the
-  donor's direct GitHub-API link check was dropped in favor of the
+  `gbrain capture` instead of the original skill's git-commit mechanics;
+  its direct GitHub-API link check was dropped in favor of the
   brain-link-discipline skill's link format + verify step.
-- Donor examples and origin story genericized per CLAUDE.md privacy
-  rules; added dedicated-pipeline exemptions and the per-user
+- Examples use placeholder names; added dedicated-pipeline exemptions and the per-user
   storage-policy off switch.
 
 ### v1.0.0 — gbrain v0.39.0.0
@@ -526,5 +530,7 @@ reads it; doctor cross-references the pack version).
   `brain/schema.md`.
 - Phase 5 SKILL GRAPH AUDIT calls `gbrain check-resolvable` instead of
   upstream `scripts/skill-dry-check.mjs`.
-- Phase 6 verification uses `gbrain doctor`'s schema_pack_consistency
-  check (T7) for the persistent surface.
+- Phase 6 verification uses `gbrain schema review-orphans` (untyped pages
+  plus undeclared types, the same classification as `schema lint
+  --with-db`); over MCP, `run_doctor`'s schema_pack_consistency check
+  carries the same verdict.

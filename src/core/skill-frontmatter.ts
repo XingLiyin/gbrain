@@ -27,7 +27,9 @@
  * not a silent failure to exempt.
  */
 
-import { FAILSAFE_SCHEMA, safeLoad as yamlSafeLoad } from 'js-yaml';
+import { FAILSAFE_SCHEMA } from 'js-yaml';
+import { loadBoundedYaml as yamlLoad } from './data-frontmatter.ts';
+import { isDeprecated, yamlFields } from './skills/resolver/frontmatter.ts';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -48,6 +50,8 @@ export interface ParsedFrontmatter {
   tools?: string[];
   /** Routing triggers list. */
   triggers?: string[];
+  /** `deprecated: true`: the skill loads when named and is left out of the trigger index. */
+  deprecated?: boolean;
   /**
    * Machine-checkable preconditions this skill needs before it can run;
    * each is a `kind:arg` token — see skillpack/preconditions.ts.
@@ -106,6 +110,8 @@ export function parseSkillFrontmatter(content: string): ParsedFrontmatter | null
   const mutMatch = raw.match(/^mutating:\s*(true|false)\s*$/m);
   if (mutMatch) out.mutating = mutMatch[1] === 'true';
 
+  if (/^\s*["']?deprecated["']?\s*:/m.test(raw)) out.deprecated = isDeprecated(yamlFields(raw), raw);
+
   // --- writes_to / tools / triggers (arrays, inline or block) ---
   out.writes_to = parseArrayField(raw, 'writes_to');
   out.tools = parseArrayField(raw, 'tools');
@@ -137,7 +143,7 @@ export function parseSkillFrontmatter(content: string): ParsedFrontmatter | null
  */
 function parseArrayField(raw: string, field: string): string[] | undefined {
   try {
-    const parsed = yamlSafeLoad(raw, { schema: FAILSAFE_SCHEMA });
+    const parsed = yamlLoad(raw, { schema: FAILSAFE_SCHEMA });
     if (parsed && typeof parsed === 'object' && Object.hasOwn(parsed, field)) {
       const value = (parsed as Record<string, unknown>)[field];
       if (!Array.isArray(value)) return undefined;

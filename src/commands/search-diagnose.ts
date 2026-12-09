@@ -59,12 +59,16 @@ export async function runSearchDiagnose(engine: BrainEngine, args: string[]): Pr
 
   // Vector layer (skip if no embedding provider).
   let vector: LayerProbe;
-  const { isAvailable, embedQuery } = await import('../core/ai/gateway.ts');
-  if (!isAvailable('embedding')) {
+  const { isAvailable } = await import('../core/ai/gateway.ts');
+  const { embedQueryWithPrefix } = await import('../core/search/query-prefix.ts');
+  const { factEmbeddingDisabled } = await import('../core/embedding-disabled.ts');
+  if (await factEmbeddingDisabled(engine)) {
+    vector = { rank: null, score: null, top_slug: null, note: 'skipped — embeddings are off on this brain by choice (embedding_disabled); no query text was sent to a provider. `gbrain doctor --json` names the enable command if the user wants semantic search.' };
+  } else if (!isAvailable('embedding')) {
     vector = { rank: null, score: null, top_slug: null, note: 'skipped — no embedding provider configured' };
   } else {
     try {
-      const qvec = await embedQuery(query);
+      const qvec = await embedQueryWithPrefix(engine, query);
       const vec = await engine.searchVector(qvec, { limit, ...scope });
       vector = {
         rank: rankOf(vec.map(r => r.slug), target),
@@ -110,14 +114,14 @@ export async function runSearchDiagnose(engine: BrainEngine, args: string[]): Pr
       ? `target is rank ${hybrid.rank} in hybrid — NOT rank 1. Strongest layer: ${surfacing.join(', ') || 'none'}`
       : `target ABSENT from hybrid top-${limit}. keyword rank=${keyword.rank ?? 'absent'}, vector rank=${vector.rank ?? 'absent'}, alias=${aliasMatch}`;
 
-  const report = { query, target, source_id: sourceId ?? 'default', keyword, vector, alias_match: aliasMatch, hybrid, verdict };
+  const report = { query, target, source_id: sourceId ?? null, keyword, vector, alias_match: aliasMatch, hybrid, verdict };
 
   if (json) {
     console.log(JSON.stringify(report, null, 2));
     return;
   }
 
-  console.log(`Diagnose: "${query}"  →  target ${target}\n`);
+  console.log(`Diagnose: "${query}"  →  target ${target}  (source filter: ${sourceId ?? 'none, every source'})\n`);
   console.log(`  keyword:  rank=${keyword.rank ?? 'absent'}  score=${fmt(keyword.score)}  (top: ${keyword.top_slug ?? '—'})`);
   console.log(`  vector:   rank=${vector.rank ?? 'absent'}  score=${fmt(vector.score)}  (top: ${vector.top_slug ?? '—'})${vector.note ? `  [${vector.note}]` : ''}`);
   console.log(`  alias:    ${aliasMatch ? 'query IS a registered alias of the target' : 'no alias match'}`);

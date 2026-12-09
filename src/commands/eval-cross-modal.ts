@@ -22,13 +22,17 @@ import { tmpdir } from 'os';
 import { createHash } from 'crypto';
 
 import { gbrainPath, loadConfig } from '../core/config.ts';
-import { configureGateway, isAvailable } from '../core/ai/gateway.ts';
+import { configureGateway, getChatFallbackChain, getChatModel, isAvailable } from '../core/ai/gateway.ts';
+import { getRecipe } from '../core/ai/recipes/index.ts';
+import { PROVIDER_TIER_DEFAULTS } from '../core/model-config.ts';
+import { buildGatewayConfig } from '../core/ai/build-gateway-config.ts';
 import { runWithLimit } from '../core/worker-pool.ts';
 import { resolveCycleDefault, cycleDefaultSuffix } from '../core/eval/cycle-default.ts';
 import {
   DEFAULT_DIMENSIONS,
   DEFAULT_SLOTS,
   estimateCost,
+  estimateSlotCallMicros,
   runEval,
 } from '../core/cross-modal-eval/runner.ts';
 import type {
@@ -36,6 +40,8 @@ import type {
   RunEvalResult,
   SlotConfig,
 } from '../core/cross-modal-eval/runner.ts';
+import type { ParsedModelResult } from '../core/cross-modal-eval/json-repair.ts';
+import { splitProviderModelId } from '../core/model-id.ts';
 
 const HELP = `gbrain eval cross-modal — multi-model quality gate
 
@@ -56,7 +62,7 @@ REQUIRED (batch mode, v0.40.1.0 Track D / T3):
                            are filtered out. Mutually exclusive with --task.
 
 BATCH FLAGS:
-  --limit N                Slice the first N rows (default 10).
+  --limit N                Slice the first N rows (default up to 10, capped to fit --max-usd when --limit and --yes are omitted).
   --concurrent N           Semaphore cap; max N questions in-flight at once
                            (default 3, ceiling = 3 questions x 3 model slots =
                            9 parallel API calls). Per D6.
@@ -76,9 +82,9 @@ FLAGS:
                            dimensions (goal, depth, sourcing, specificity, useful).
   --cycles N               1-3. Default: 3 in TTY, 1 in non-TTY (T11). Each
                            cycle is 3 model calls; verdict aggregates over them.
-  --slot-a-model <id>      Override default 'openai:gpt-5.2'.
-  --slot-b-model <id>      Override default 'anthropic:claude-opus-4-7'.
-  --slot-c-model <id>      Override default 'deepseek:deepseek-v4-pro'.
+  --slot-a-model <id>      Override default '${DEFAULT_SLOTS[0]!.model}'.
+  --slot-b-model <id>      Override default '${DEFAULT_SLOTS[1]!.model}'.
+  --slot-c-model <id>      Override default '${DEFAULT_SLOTS[2]!.model}'.
   --receipt-dir <path>     Default: gbrainPath('eval-receipts').
   --max-tokens N           Output token budget per call. Default: 4000.
   --json                   Emit final aggregate as JSON to stdout (progress to stderr).
@@ -280,17 +286,126 @@ function configureGatewayForCli(): boolean {
     });
     return true;
   }
-  configureGateway({
-    embedding_model: config.embedding_model,
-    embedding_dimensions: config.embedding_dimensions,
-    expansion_model: config.expansion_model,
-    chat_model: config.chat_model,
-    chat_fallback_chain: config.chat_fallback_chain,
-    base_urls: config.provider_base_urls,
-    provider_chat_options: config.provider_chat_options,
-    env: { ...process.env },
-  });
+  configureGateway(buildGatewayConfig(config));
   return true;
+}
+
+/**
+ * #4636: the default slots are three DISTINCT frontier providers, which a
+ * single-provider install can never serve — the 3-slot panel misses its
+ * 2-model quorum and every nightly quality-probe run lands as a false
+ * ERROR/INCONCLUSIVE. For each slot the caller did NOT explicitly override,
+ * substitute the gateway's configured chat model when the slot default's
+ * provider is unusable (missing key / unknown recipe) AND the configured
+ * model itself is usable. Explicit `--slot-*-model` flags always win, an
+ * install with all three default providers keyed is untouched, and when no
+ * configured model is usable either the defaults stay (the run surfaces the
+ * existing no-provider error). Call only once the gateway is configured
+ * (configureGatewayForCli(), or the caller's own under useConfiguredGateway).
+ * `log` receives the one line per substituted slot (default: stderr).
+ *
+ * Exported for the hermetic unit test (the batch DI seam skips gateway
+ * configuration entirely, so the policy is pinned at this boundary) and for
+ * `gbrain models`, which reports the nightly probe's panel with a silent log.
+ */
+export function substituteUnavailableDefaultSlots(
+  slots: SlotConfig[],
+  explicit: Record<string, string | undefined>,
+  log: (line: string) => void = line => { process.stderr.write(line); },
+): SlotConfig[] {
+  let fallback: string | null = null;
+  let fallbackChain: string[] = [];
+  try {
+    const configured = getChatModel();
+    if (isAvailable('chat', configured)) fallback = configured;
+    fallbackChain = getChatFallbackChain().filter(m => isAvailable('chat', m));
+  } catch {
+    /* gateway unconfigured — leave the defaults in place */
+  }
+  if (!fallback) return slots;
+
+  const providerFamily = (modelId: string): string | null => {
+    const p = splitProviderModelId(modelId).provider;
+    return p === 'claude-cli' ? 'anthropic' : p;
+  };
+  const canonicalModelKey = (modelId: string): string => {
+    const { provider, model } = splitProviderModelId(modelId);
+    const resolvedModel = (provider ? getRecipe(provider)?.aliases?.[model] : undefined) ?? model;
+    const fam = providerFamily(modelId);
+    return fam ? `${fam}:${resolvedModel}` : resolvedModel;
+  };
+
+  const usedModelKeys = new Set<string>();
+  const usedProviders = new Set<string>();
+  for (const s of slots) {
+    if (explicit[s.id] || isAvailable('chat', s.model)) {
+      usedModelKeys.add(canonicalModelKey(s.model));
+      const p = providerFamily(s.model);
+      if (p) usedProviders.add(p);
+    }
+  }
+
+  const providerDeepDefaults: string[] = [];
+  const providerReasoningDefaults: string[] = [];
+  const availableFamilies = new Set<string>();
+  for (const s of slots) {
+    if (isAvailable('chat', s.model)) {
+      const fam = providerFamily(s.model);
+      if (fam) availableFamilies.add(fam);
+    }
+  }
+  for (const entry of PROVIDER_TIER_DEFAULTS) {
+    const deep = entry.tiers('deep');
+    if (isAvailable('chat', deep)) {
+      providerDeepDefaults.push(deep);
+      const fam = providerFamily(deep);
+      if (fam) availableFamilies.add(fam);
+    }
+    const reasoning = entry.tiers('reasoning');
+    if (isAvailable('chat', reasoning)) providerReasoningDefaults.push(reasoning);
+  }
+  const hasMultiKeyedProviders = availableFamilies.size >= 2;
+
+  const pickSubstitute = (): { model: string; viaConfigured: boolean } => {
+    // 1. Prefer an available model from a provider family not yet on the panel
+    //    so multi-provider installs (e.g. OpenAI + Anthropic) keep distinct
+    //    judges instead of duplicating the configured chat model across slots.
+    for (const candidate of [fallback!, ...fallbackChain, ...providerDeepDefaults]) {
+      const p = providerFamily(candidate);
+      if (p && !usedProviders.has(p) && !usedModelKeys.has(canonicalModelKey(candidate))) {
+        return { model: candidate, viaConfigured: candidate === fallback };
+      }
+    }
+    // 2. Next, prefer a configured/fallback model (and secondary tier when
+    //    multiple provider families are keyed, e.g. Google + Anthropic) whose
+    //    canonical model is not yet assigned to another slot.
+    const distinctCandidates = hasMultiKeyedProviders
+      ? [fallback!, ...fallbackChain, ...providerDeepDefaults, ...providerReasoningDefaults]
+      : [fallback!, ...fallbackChain];
+    for (const candidate of distinctCandidates) {
+      if (!usedModelKeys.has(canonicalModelKey(candidate))) {
+        return { model: candidate, viaConfigured: candidate === fallback };
+      }
+    }
+    // 3. Single-provider last resort: use the configured chat model (#4636).
+    return { model: fallback!, viaConfigured: true };
+  };
+
+  return slots.map(s => {
+    if (explicit[s.id] || isAvailable('chat', s.model)) return s;
+    const chosen = pickSubstitute();
+    usedModelKeys.add(canonicalModelKey(chosen.model));
+    const chosenProvider = providerFamily(chosen.model);
+    if (chosenProvider) usedProviders.add(chosenProvider);
+    const desc = chosen.viaConfigured
+      ? `the configured chat model ${chosen.model}`
+      : `available provider model ${chosen.model}`;
+    log(
+      `[eval cross-modal] slot ${s.id} default ${s.model} has no usable provider here; ` +
+      `using ${desc} instead (#4636).\n`,
+    );
+    return { ...s, model: chosen.model };
+  });
 }
 
 /**
@@ -301,6 +416,45 @@ function configureGatewayForCli(): boolean {
  */
 export interface RunCrossModalOpts {
   runEval?: typeof runEval;
+  /**
+   * #5872: the caller already configured the gateway from its brain (the
+   * nightly probe inside the autopilot daemon). Skip configureGatewayForCli(),
+   * which would rebuild the process-global gateway from the file plane and
+   * drop the brain-resolved chat model; the chat-provider gate and the #4636
+   * substitution still run, in batch mode even with an injected `runEval`.
+   */
+  useConfiguredGateway?: boolean;
+  /**
+   * #6486: the brain's `models.eval.cross_modal.slot_{a,b,c}` pins, read
+   * only when some slot has no `--slot-*-model` flag. `src/cli/main.ts`
+   * passes a fail-open probe-only read of the configured brain; a reader
+   * that throws (no brain, brain busy) leaves the defaults in place.
+   */
+  slotConfig?: () => Promise<Partial<Record<'A' | 'B' | 'C', string>>>;
+}
+
+type SlotFlags = Pick<ParsedArgs, 'slotAModel' | 'slotBModel' | 'slotCModel'>;
+type SlotPins = Partial<Record<'A' | 'B' | 'C', string>>;
+
+/** Per slot: `--slot-<x>-model` flag → brain pin → DEFAULT_SLOTS (#6486). */
+export function resolveSlotModels(flags: SlotFlags, pins: SlotPins): SlotConfig[] {
+  const pin = (id: 'A' | 'B' | 'C') => pins[id]?.trim() || undefined;
+  return [
+    { id: 'A', model: flags.slotAModel ?? pin('A') ?? DEFAULT_SLOTS[0]!.model },
+    { id: 'B', model: flags.slotBModel ?? pin('B') ?? DEFAULT_SLOTS[1]!.model },
+    { id: 'C', model: flags.slotCModel ?? pin('C') ?? DEFAULT_SLOTS[2]!.model },
+  ];
+}
+
+/** The pins to consult: none when every slot is flagged, and a throwing reader counts as no pins. */
+async function readSlotPins(flags: SlotFlags, read: RunCrossModalOpts['slotConfig']): Promise<SlotPins> {
+  if (!read || (flags.slotAModel && flags.slotBModel && flags.slotCModel)) return {};
+  try {
+    return await read();
+  } catch (err) {
+    process.stderr.write(`[eval cross-modal] could not read models.eval.cross_modal.slot_* from the brain (${err instanceof Error ? err.message : String(err)}); using the default slots.\n`);
+    return {};
+  }
 }
 
 export async function runEvalCrossModal(args: string[], opts: RunCrossModalOpts = {}): Promise<number> {
@@ -353,16 +507,13 @@ export async function runEvalCrossModal(args: string[], opts: RunCrossModalOpts 
   const receiptDir = parsed.receiptDir ?? gbrainPath('eval-receipts');
   const maxTokens = parsed.maxTokens ?? 4000;
 
-  const slots: SlotConfig[] = [
-    { id: 'A', model: parsed.slotAModel ?? DEFAULT_SLOTS[0]!.model },
-    { id: 'B', model: parsed.slotBModel ?? DEFAULT_SLOTS[1]!.model },
-    { id: 'C', model: parsed.slotCModel ?? DEFAULT_SLOTS[2]!.model },
-  ];
+  const pins = await readSlotPins(parsed, opts.slotConfig);
+  let slots: SlotConfig[] = resolveSlotModels(parsed, pins);
 
   // Configure the AI gateway. Without this, every chat() call throws
   // "AI gateway is not configured" because the cli.ts no-DB branch skips
   // connectEngine (T3=A).
-  configureGatewayForCli();
+  if (!opts.useConfiguredGateway) configureGatewayForCli();
 
   // Probe whether the gateway can serve `chat`. If not, we can't run.
   if (!isAvailable('chat')) {
@@ -373,6 +524,11 @@ export async function runEvalCrossModal(args: string[], opts: RunCrossModalOpts 
     );
     return 1;
   }
+  // #4636: swap unusable frontier defaults for the configured chat model
+  // (before the cost estimate so the banner prices what actually runs).
+  slots = substituteUnavailableDefaultSlots(slots, {
+    A: parsed.slotAModel ?? pins.A, B: parsed.slotBModel ?? pins.B, C: parsed.slotCModel ?? pins.C,
+  });
 
   // Cost estimate (T11=B).
   const cost = estimateCost(slots, cycles, maxTokens);
@@ -524,6 +680,12 @@ export interface BatchSummary {
   verdict: 'pass' | 'fail' | 'inconclusive' | 'error';
   est_cost_usd: number;
   slots: SlotConfig[];
+  /**
+   * The judges that scored (#5506): distinct models and providers among
+   * the slots that scored at least one question, and per slot in slot
+   * order the questions whose last cycle it scored.
+   */
+  panel: { distinct_models: number; distinct_providers: number; slot_scored_questions: number[] };
   cycles_per_question: number;
   concurrent: number;
   per_question: Array<{
@@ -531,7 +693,67 @@ export interface BatchSummary {
     verdict: 'pass' | 'fail' | 'inconclusive' | 'error' | 'upstream_error';
     error?: string;
     final_aggregate?: unknown;
+    /** Per dimension, one score per slot in slot order (null: that slot gave none). */
+    slot_scores?: Record<string, Array<number | null>>;
   }>;
+}
+
+/**
+ * The judge panel that scored: distinct models and distinct providers (the
+ * `splitProviderModelId` provider) among the slots that scored at least one
+ * question, each such model holding two or more of those slots (its votes
+ * then count more than once in the aggregate), and the silent slots, which
+ * scored none (for example an explicit slot key whose provider is not
+ * usable here).
+ */
+function describeJudgePanel(slots: SlotConfig[], scoredQuestions: number[]): {
+  panel: BatchSummary['panel'];
+  shared: Array<{ model: string; slotIds: string[] }>;
+  silent: SlotConfig[];
+} {
+  const judged = slots.filter((_, i) => (scoredQuestions[i] ?? 0) > 0);
+  const slotIdsByModel = new Map<string, string[]>();
+  for (const s of judged) slotIdsByModel.set(s.model, [...(slotIdsByModel.get(s.model) ?? []), s.id]);
+  const providers = new Set(judged.map(s => splitProviderModelId(s.model).provider ?? ''));
+  return {
+    panel: {
+      distinct_models: slotIdsByModel.size,
+      distinct_providers: providers.size,
+      slot_scored_questions: scoredQuestions,
+    },
+    shared: [...slotIdsByModel].filter(([, ids]) => ids.length > 1).map(([model, slotIds]) => ({ model, slotIds })),
+    silent: slots.filter((_, i) => (scoredQuestions[i] ?? 0) === 0),
+  };
+}
+
+/** Per position in the last cycle's slot list, whether that judge returned a finite score. */
+function lastCycleScoredSlots(result: RunEvalResult): boolean[] {
+  const last = result.cycles[result.cycles.length - 1];
+  return (last?.slots ?? []).map(slot => {
+    const scores = slot.ok ? (slot.parsed as ParsedModelResult | undefined)?.scores : undefined;
+    return Object.values(scores ?? {}).some(e => typeof e?.score === 'number' && Number.isFinite(e.score));
+  });
+}
+
+/**
+ * Each dimension's scores by position in the last cycle's slot list, null
+ * for a slot that errored or gave no score for it. The aggregate keeps only
+ * the scores that arrived, so its `scores` shift onto the wrong judge as
+ * soon as one slot misses. Dimension names match the aggregate's
+ * (trimmed, lowercased). Undefined when no cycle receipt came back.
+ */
+function lastCycleSlotScores(result: RunEvalResult): Record<string, Array<number | null>> | undefined {
+  const last = result.cycles[result.cycles.length - 1];
+  if (!last) return undefined;
+  const out: Record<string, Array<number | null>> = {};
+  for (const dim of Object.keys(result.finalAggregate.dimensions)) {
+    out[dim] = last.slots.map(slot => {
+      const scores = slot.ok ? (slot.parsed as ParsedModelResult | undefined)?.scores : undefined;
+      const entry = Object.entries(scores ?? {}).find(([name]) => name.trim().toLowerCase() === dim)?.[1];
+      return typeof entry?.score === 'number' && Number.isFinite(entry.score) ? entry.score : null;
+    });
+  }
+  return out;
 }
 
 function readBatchRows(path: string): BatchReadResult {
@@ -615,20 +837,49 @@ function readBatchRows(path: string): BatchReadResult {
   return { rows, upstream_errors, malformed_count };
 }
 
+/**
+ * Gate batch correction retries against the remaining --max-usd headroom when
+ * --yes was not passed so a malformed slot retry cannot push spend above cap.
+ * Uses unrounded integer microdollars for both baseline and retries and denies
+ * retries when the retrying slot or any baseline slot is unpriced.
+ */
+function makeBatchRetryBudgetGate(
+  maxUsd: number,
+  slots: SlotConfig[],
+  rowsCount: number,
+  cycles: number,
+  maxTokens: number,
+): (slot: SlotConfig) => boolean {
+  if (!Number.isFinite(maxUsd) || maxUsd <= 0) return () => false;
+  const maxMicros = Math.floor(maxUsd * 1_000_000 + 1e-6);
+  let baselinePerCycleMicros = 0;
+  for (const s of slots) {
+    const micros = estimateSlotCallMicros(s, maxTokens);
+    if (micros === null) return () => false;
+    baselinePerCycleMicros += micros;
+  }
+  const effectiveCycles = Math.min(3, Math.max(1, Math.floor(cycles)));
+  let remainingMicros = Math.max(0, maxMicros - baselinePerCycleMicros * effectiveCycles * rowsCount);
+  return (slot: SlotConfig) => {
+    const retryMicros = estimateSlotCallMicros(slot, maxTokens);
+    if (retryMicros === null || retryMicros > remainingMicros) return false;
+    remainingMicros -= retryMicros;
+    return true;
+  };
+}
+
 async function runBatchMode(parsed: ParsedArgs, opts: RunCrossModalOpts): Promise<number> {
   // Defaults specific to batch mode.
-  const limit = parsed.limit ?? 10;
+  const DEFAULT_BATCH_LIMIT = 10;
+  let limit = parsed.limit ?? DEFAULT_BATCH_LIMIT;
   const concurrent = parsed.concurrent ?? 3;
   const cycles = parsed.cycles ?? 1; // default 1 in batch to bound cost
   const dimensions = parsed.dimensions ?? DEFAULT_DIMENSIONS;
   const maxTokens = parsed.maxTokens ?? 4000;
   const maxUsd = parsed.maxUsd ?? 5.0;
 
-  const slots: SlotConfig[] = [
-    { id: 'A', model: parsed.slotAModel ?? DEFAULT_SLOTS[0]!.model },
-    { id: 'B', model: parsed.slotBModel ?? DEFAULT_SLOTS[1]!.model },
-    { id: 'C', model: parsed.slotCModel ?? DEFAULT_SLOTS[2]!.model },
-  ];
+  const pins = await readSlotPins(parsed, opts.slotConfig);
+  let slots: SlotConfig[] = resolveSlotModels(parsed, pins);
 
   // v0.40.1.0 Track D (codex CDX-2): --limit must be >= 1. Passing
   // --limit 0 would let an empty result fall through to PASS with
@@ -639,9 +890,15 @@ async function runBatchMode(parsed: ParsedArgs, opts: RunCrossModalOpts): Promis
     );
     return 1;
   }
+  if (cycles < 1 || cycles > 3) {
+    process.stderr.write(
+      `Error: --cycles must be between 1 and 3 (got ${cycles}).\n`,
+    );
+    return 1;
+  }
 
-  // Read + slice rows BEFORE configuring the gateway so a malformed batch
-  // file fails fast without spending any setup time.
+  // Read rows BEFORE configuring the gateway so a malformed batch file
+  // fails fast without spending any setup time.
   let rows: BatchRow[];
   let upstreamErrors: UpstreamErrorRow[];
   let malformedCount: number;
@@ -661,16 +918,63 @@ async function runBatchMode(parsed: ParsedArgs, opts: RunCrossModalOpts): Promis
     process.stderr.write(`Error: --batch file has zero usable rows\n`);
     return 1;
   }
+
+  // Configure gateway (same path as single-task mode). When runEval is
+  // injected (test mode), skip the gateway availability gate — the injected
+  // function handles its own backend, so requiring an API key here would
+  // make hermetic unit tests impossible — unless the caller configured the
+  // gateway itself (useConfiguredGateway), whose gate and substitution
+  // still run. Runs BEFORE the cost estimate so the #4636 slot
+  // substitution below prices what actually runs.
+  if (!opts.runEval || opts.useConfiguredGateway) {
+    if (!opts.useConfiguredGateway) configureGatewayForCli();
+    if (!isAvailable('chat')) {
+      process.stderr.write(
+        'Error: AI gateway has no usable chat provider. ' +
+        'Configure one of OPENAI_API_KEY / ANTHROPIC_API_KEY / GOOGLE_GENERATIVE_AI_API_KEY.\n',
+      );
+      return 1;
+    }
+    // #4636: swap unusable frontier defaults for the configured chat model.
+    slots = substituteUnavailableDefaultSlots(slots, {
+      A: parsed.slotAModel ?? pins.A, B: parsed.slotBModel ?? pins.B, C: parsed.slotCModel ?? pins.C,
+    });
+  }
+
+  // Pre-flight cost estimate. When --limit and --yes are both omitted, fit the
+  // implicit batch size under --max-usd (keeping the $5 default guard intact,
+  // while explicit --limit and --yes runs such as the nightly probe keep 10).
+  const perQuestion = estimateCost(slots, cycles, maxTokens);
+  if (parsed.limit === undefined && !parsed.yes && perQuestion.perRunMaxUSD > 0) {
+    const perQMicros = Math.round(perQuestion.perRunMaxUSD * 1e6);
+    const maxMicros = Math.floor(maxUsd * 1e6 + 1e-6);
+    let budgetFit = Number.isFinite(maxMicros) && perQMicros > 0
+      ? Math.min(limit, Math.floor(maxMicros / perQMicros))
+      : limit;
+    while (budgetFit > 0 && Math.round(budgetFit * perQuestion.perRunMaxUSD * 1e6) / 1e6 > maxUsd) {
+      budgetFit--;
+    }
+    if (budgetFit >= 1 && budgetFit < limit) {
+      if (rows.length > budgetFit) {
+        process.stderr.write(
+          `[eval cross-modal batch] capping implicit --limit from ${limit} to ${budgetFit} to fit --max-usd $${maxUsd.toFixed(2)} ` +
+          `(pass --limit ${limit} --yes or raise --max-usd to score all ${Math.min(limit, rows.length)}).\n`,
+        );
+      }
+      limit = budgetFit;
+    }
+  }
   if (limit < rows.length) rows = rows.slice(0, limit);
 
-  // Pre-flight cost estimate. Refuse if over --max-usd without --yes.
-  const perQuestion = estimateCost(slots, cycles, maxTokens);
-  const estTotal = perQuestion.perRunMaxUSD * rows.length;
+  const estTotal = Math.round(perQuestion.perRunMaxUSD * rows.length * 1e6) / 1e6;
   process.stderr.write(
     `[eval cross-modal batch] estimated cost: ~$${estTotal.toFixed(2)} ` +
     `for ${rows.length} questions x ${cycles} cycle(s) x 3 slots ` +
     `(per-question ~$${perQuestion.perRunMaxUSD.toFixed(2)}, concurrent=${concurrent})\n`,
   );
+  for (const note of perQuestion.notes) {
+    process.stderr.write(`[eval cross-modal batch] note: ${note}\n`);
+  }
   if (estTotal > maxUsd && !parsed.yes) {
     process.stderr.write(
       `Error: estimated cost $${estTotal.toFixed(2)} exceeds --max-usd $${maxUsd.toFixed(2)}; ` +
@@ -679,25 +983,11 @@ async function runBatchMode(parsed: ParsedArgs, opts: RunCrossModalOpts): Promis
     return 1;
   }
 
-  // Configure gateway (same path as single-task mode). When runEval is
-  // injected (test mode), skip the gateway availability gate — the injected
-  // function handles its own backend, so requiring an API key here would
-  // make hermetic unit tests impossible.
-  if (!opts.runEval) {
-    configureGatewayForCli();
-    if (!isAvailable('chat')) {
-      process.stderr.write(
-        'Error: AI gateway has no usable chat provider. ' +
-        'Configure one of OPENAI_API_KEY / ANTHROPIC_API_KEY / GOOGLE_GENERATIVE_AI_API_KEY.\n',
-      );
-      return 1;
-    }
-  }
-
   // Per-question receipts land in a tempdir; we delete the tempdir at the
   // end of the batch (per D10 — keeps ~/.gbrain/eval-receipts/ clean).
   const batchTempDir = mkdtempSync(join(tmpdir(), 'gbrain-batch-receipts-'));
   const runEvalFn = opts.runEval ?? runEval;
+  const canRetry = parsed.yes ? undefined : makeBatchRetryBudgetGate(maxUsd, slots, rows.length, cycles, maxTokens);
 
   try {
     const results = await runWithLimit({
@@ -718,6 +1008,7 @@ async function runBatchMode(parsed: ParsedArgs, opts: RunCrossModalOpts): Promis
           cycles,
           receiptDir: batchTempDir,
           maxTokens,
+          ...(canRetry ? { canRetry } : {}),
         });
       },
     });
@@ -725,6 +1016,7 @@ async function runBatchMode(parsed: ParsedArgs, opts: RunCrossModalOpts): Promis
     // Aggregate verdicts.
     let pass = 0, fail = 0, inconclusive = 0, errored = 0;
     const perQuestionResults: BatchSummary['per_question'] = [];
+    const slotScoredQuestions = slots.map(() => 0);
     for (let i = 0; i < results.length; i++) {
       const r = results[i]!;
       const qid = rows[i]!.question_id;
@@ -740,10 +1032,15 @@ async function runBatchMode(parsed: ParsedArgs, opts: RunCrossModalOpts): Promis
       if (v === 'pass') pass++;
       else if (v === 'fail') fail++;
       else inconclusive++;
+      lastCycleScoredSlots(r.value).forEach((scored, idx) => {
+        if (scored && idx < slotScoredQuestions.length) slotScoredQuestions[idx]!++;
+      });
+      const slotScores = lastCycleSlotScores(r.value);
       perQuestionResults.push({
         question_id: qid,
         verdict: v,
         final_aggregate: r.value.finalAggregate,
+        ...(slotScores ? { slot_scores: slotScores } : {}),
       });
     }
 
@@ -780,6 +1077,7 @@ async function runBatchMode(parsed: ParsedArgs, opts: RunCrossModalOpts): Promis
     else if (inconclusive > 0) { batchVerdict = 'inconclusive'; exitCode = 2; }
     else { batchVerdict = 'pass'; exitCode = 0; }
 
+    const judgePanel = describeJudgePanel(slots, slotScoredQuestions);
     const summary: BatchSummary = {
       schema_version: 1,
       kind: 'cross_modal_batch_summary',
@@ -794,6 +1092,7 @@ async function runBatchMode(parsed: ParsedArgs, opts: RunCrossModalOpts): Promis
       verdict: batchVerdict,
       est_cost_usd: estTotal,
       slots,
+      panel: judgePanel.panel,
       cycles_per_question: cycles,
       concurrent,
       per_question: perQuestionResults,
@@ -816,8 +1115,25 @@ async function runBatchMode(parsed: ParsedArgs, opts: RunCrossModalOpts): Promis
       `\n[eval cross-modal batch] verdict=${batchVerdict} ` +
       `pass=${pass} fail=${fail} inconclusive=${inconclusive} ` +
       `error=${errored} upstream_error=${upstreamErrorCount} malformed=${malformedCount} ` +
-      `(total ${totalDenom})\n`,
+      `(total ${totalDenom}) distinct_judge_models=${judgePanel.panel.distinct_models} ` +
+      `distinct_judge_providers=${judgePanel.panel.distinct_providers}\n`,
     );
+    for (const { model, slotIds } of judgePanel.shared) {
+      process.stderr.write(
+        `[eval cross-modal batch] judge ${model} holds slots ${slotIds.join(', ')}, ` +
+        `so its votes count more than once.\n`,
+      );
+    }
+    for (const { model, id } of judgePanel.silent) {
+      process.stderr.write(
+        `[eval cross-modal batch] judge ${model} in slot ${id} scored no question, so it did not judge.\n`,
+      );
+    }
+    if (judgePanel.panel.distinct_providers < 3) {
+      process.stderr.write(
+        `[eval cross-modal batch] fewer than 3 providers judged, so this panel is not cross-modal.\n`,
+      );
+    }
     process.stderr.write(`[eval cross-modal batch] summary receipt: ${summaryPath}\n`);
 
     if (parsed.json) {
