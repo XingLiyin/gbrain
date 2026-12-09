@@ -1,0 +1,1113 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>gbrain 运行机制与 Netlive Cowork 集成</title>
+<style>
+:root {
+  --bg: #f7f7f4;
+  --fg: #1a1f2b;
+  --muted: #5b6472;
+  --card: #ffffff;
+  --border: #e0dfd9;
+  --border-strong: #c9c8c0;
+  --accent: #0f766e;
+  --accent-fg: #ffffff;
+  --accent-soft: #e3f1ef;
+  --accent-glow: rgba(15, 118, 110, 0.18);
+  --code-bg: #eeede7;
+  --layer1: #edf3fb;   --layer1-border: #9dbcE2;
+  --layer2: #ecf7ee;   --layer2-border: #96cba2;
+  --layer3: #f6effa;   --layer3-border: #c4a5da;
+  --lane: #f1f0eb;
+  --shadow: 0 1px 3px rgba(20,24,34,.06);
+  --shadow-lift: 0 6px 24px rgba(20,24,34,.12);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #13161d;
+    --fg: #e6e8ee;
+    --muted: #98a1b1;
+    --card: #1c202a;
+    --border: #2d3341;
+    --border-strong: #3d4556;
+    --accent: #2dd4bf;
+    --accent-fg: #06211e;
+    --accent-soft: #123330;
+    --accent-glow: rgba(45, 212, 191, 0.22);
+    --code-bg: #242938;
+    --layer1: #1b2634;  --layer1-border: #3b5878;
+    --layer2: #1a2b1f;  --layer2-border: #3c6847;
+    --layer3: #281f31;  --layer3-border: #684e80;
+    --lane: #181c25;
+    --shadow: 0 1px 3px rgba(0,0,0,.35);
+    --shadow-lift: 0 8px 28px rgba(0,0,0,.5);
+  }
+}
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", system-ui, sans-serif;
+  line-height: 1.7;
+  font-size: 15.5px;
+}
+code, .mono {
+  font-family: "Cascadia Code", Consolas, ui-monospace, monospace;
+  font-size: 0.87em;
+}
+code { background: var(--code-bg); border-radius: 4px; padding: 0.08em 0.35em; }
+a { color: var(--accent); }
+.container { max-width: 1400px; margin: 0 auto; padding: 0 1.4rem; }
+
+/* ---------- header ---------- */
+header.hero { padding: 2.6rem 0 1.4rem; }
+.kicker {
+  display: inline-block;
+  font-size: 0.74rem; font-weight: 700;
+  letter-spacing: 0.12em; text-transform: uppercase;
+  color: var(--accent); margin-bottom: 0.35rem;
+}
+header.hero h1 { font-size: 1.75rem; margin: 0 0 0.6rem; line-height: 1.35; }
+header.hero p { color: var(--muted); max-width: 52em; margin: 0; }
+.hint {
+  display: inline-flex; align-items: center; gap: 0.45rem;
+  margin-top: 0.9rem;
+  font-size: 0.85rem;
+  background: var(--accent-soft); color: var(--accent);
+  border: 1px solid var(--accent);
+  border-radius: 99px;
+  padding: 0.25rem 0.9rem;
+  font-weight: 600;
+}
+.hint::before { content: "👆"; }
+
+/* ---------- section shell: diagram + panel ---------- */
+section.dg-section { margin: 2.2rem 0 4rem; }
+.sec-head { margin-bottom: 1rem; }
+.sec-head h2 { font-size: 1.3rem; margin: 0 0 0.25rem; }
+.sec-head h2 .no { color: var(--accent); font-weight: 800; margin-right: 0.5rem; }
+.sec-head p { margin: 0; color: var(--muted); font-size: 0.92rem; max-width: 62em; }
+.dg-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 350px;
+  gap: 1.2rem;
+  align-items: start;
+}
+.stage {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 1.3rem;
+  overflow-x: auto;
+  box-shadow: var(--shadow);
+}
+
+/* ---------- detail panel ---------- */
+.panel-wrap { position: sticky; top: 1rem; }
+.panel {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  box-shadow: var(--shadow);
+  padding: 1.15rem 1.25rem 1.3rem;
+  min-height: 200px;
+  max-height: calc(100vh - 2rem);
+  overflow-y: auto;
+}
+.panel .p-close { display: none; }
+.panel .p-tag {
+  display: inline-block;
+  font-size: 0.7rem; font-weight: 700;
+  letter-spacing: 0.09em; text-transform: uppercase;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-radius: 99px;
+  padding: 0.12rem 0.65rem;
+  margin-bottom: 0.5rem;
+}
+.panel h4 { margin: 0 0 0.5rem; font-size: 1.05rem; line-height: 1.4; }
+.panel p { margin: 0.5rem 0; font-size: 0.88rem; }
+.panel ul, .panel ol { margin: 0.5rem 0; padding-left: 1.25rem; font-size: 0.88rem; }
+.panel li { margin: 0.28rem 0; }
+.panel .p-note {
+  margin-top: 0.8rem;
+  padding: 0.55rem 0.8rem;
+  background: var(--accent-soft);
+  border-left: 3px solid var(--accent);
+  border-radius: 0 6px 6px 0;
+  font-size: 0.84rem;
+}
+.panel table { border-collapse: collapse; width: 100%; font-size: 0.8rem; margin: 0.6rem 0; }
+.panel th, .panel td { border: 1px solid var(--border); padding: 0.3rem 0.5rem; text-align: left; }
+.panel th { background: var(--code-bg); }
+.panel .fade { animation: fadein 0.22s ease; }
+@keyframes fadein { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+
+/* ---------- generic clickable node ---------- */
+[data-d] { cursor: pointer; transition: border-color .15s, box-shadow .15s, opacity .2s; }
+[data-d]:hover { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-glow); }
+[data-d]:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+[data-d].active {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-glow);
+}
+[data-d].active::after {
+  content: "●";
+  color: var(--accent);
+  font-size: 0.55rem;
+  position: absolute;
+  top: 0.45rem; right: 0.55rem;
+}
+.nd { position: relative; }
+
+/* scenario dimming */
+.scn-on [data-d]:not(.lit) { opacity: 0.22; }
+.scn-on [data-d].lit { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-glow); }
+
+/* ---------- diagram building blocks ---------- */
+.lane {
+  background: var(--lane);
+  border: 1px dashed var(--border-strong);
+  border-radius: 12px;
+  padding: 0.9rem 1rem 1rem;
+  margin: 0 0 0.4rem;
+}
+.lane-title {
+  font-size: 0.72rem; font-weight: 700;
+  letter-spacing: 0.1em; text-transform: uppercase;
+  color: var(--muted);
+  margin: 0 0 0.6rem;
+  display: flex; align-items: center; gap: 0.5rem;
+}
+.lane-title::before { content: ""; width: 8px; height: 8px; border-radius: 2px; background: var(--accent); display: inline-block; }
+.node {
+  background: var(--card);
+  border: 1.5px solid var(--border-strong);
+  border-radius: 10px;
+  padding: 0.6rem 0.9rem;
+  font-size: 0.85rem;
+}
+.node h5 { margin: 0; font-size: 0.9rem; display: flex; align-items: center; gap: 0.45rem; flex-wrap: wrap; }
+.node h5 .mini-tag {
+  font-size: 0.66rem; font-weight: 700;
+  color: var(--muted);
+  background: var(--code-bg);
+  border-radius: 99px;
+  padding: 0.05rem 0.5rem;
+  letter-spacing: 0.03em;
+}
+.node ul {
+  margin: 0.35rem 0 0; padding-left: 1.15rem;
+  font-size: 0.78rem; color: var(--muted);
+  line-height: 1.55;
+}
+.node ul li { margin: 0.1rem 0; }
+.varrow {
+  display: flex; flex-direction: column; align-items: center;
+  color: var(--muted); font-size: 0.74rem;
+  padding: 0.18rem 0; line-height: 1.3;
+}
+.varrow::after { content: "▼"; font-size: 0.62rem; color: var(--accent); margin-top: 0.05rem; }
+.varrow .lbl {
+  background: var(--code-bg); border-radius: 99px;
+  padding: 0.02rem 0.6rem;
+  border: 1px solid transparent;
+}
+.varrow .lbl[data-d] { position: relative; }
+.varrow .lbl[data-d]:hover, .varrow .lbl[data-d].active { border-color: var(--accent); }
+.col-flow { display: flex; flex-direction: column; }
+.col-flow > .node { align-self: stretch; }
+
+/* diagram A: two big columns */
+.dgA { display: grid; grid-template-columns: 1fr 1.15fr; gap: 1.1rem; min-width: 780px; }
+.dgA .bridge {
+  grid-column: 1 / -1;
+  text-align: center;
+  font-size: 0.78rem;
+  color: var(--muted);
+  border-top: 2px dashed var(--border-strong);
+  margin-top: 0.2rem;
+  padding-top: 0.4rem;
+}
+.split2 { display: grid; grid-template-columns: 1fr 1fr; gap: 0.7rem; }
+.layerbox { border-radius: 10px; border: 1.5px solid; padding: 0.6rem 0.85rem; font-size: 0.83rem; background: var(--card); }
+.layerbox h5 { margin: 0 0 0.15rem; font-size: 0.88rem; }
+.layerbox .tno {
+  display: inline-flex; width: 1.25rem; height: 1.25rem;
+  border-radius: 50%; align-items: center; justify-content: center;
+  font-size: 0.72rem; font-weight: 800; color: var(--accent-fg);
+  background: var(--accent); margin-right: 0.4rem;
+}
+.layerbox ul { margin: 0.3rem 0 0; padding-left: 1.1rem; font-size: 0.76rem; color: var(--muted); line-height: 1.5; }
+.layerbox.l1 { background: var(--layer1); border-color: var(--layer1-border); }
+.layerbox.l2 { background: var(--layer2); border-color: var(--layer2-border); }
+.layerbox.l3 { background: var(--layer3); border-color: var(--layer3-border); }
+
+/* recall arms / worker rows */
+.arms { display: grid; grid-template-columns: 1fr 1fr; gap: 0.5rem; margin-top: 0.5rem; }
+.arm {
+  background: var(--bg);
+  border: 1.5px solid var(--border-strong);
+  border-radius: 8px;
+  padding: 0.4rem 0.65rem;
+  font-size: 0.78rem;
+}
+.arm b { display: block; font-size: 0.82rem; color: var(--fg); }
+.arm span { color: var(--muted); font-size: 0.74rem; }
+.workers { display: flex; flex-direction: column; gap: 0.4rem; margin-top: 0.55rem; }
+
+/* pills row */
+.pills { display: flex; flex-wrap: wrap; gap: 0.5rem; margin: 0.6rem 0 0; }
+.pill {
+  border: 1.5px solid var(--border-strong);
+  background: var(--card);
+  border-radius: 99px;
+  padding: 0.22rem 0.85rem;
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+.pill.q::before { content: "？ "; color: var(--accent); font-weight: 800; }
+
+/* scenario bar */
+.scnbar { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; margin-top: 0.8rem; }
+.scn-label {
+  font-size: 0.74rem; font-weight: 700;
+  letter-spacing: 0.08em; text-transform: uppercase;
+  color: var(--muted);
+}
+.scn-btn {
+  font: inherit;
+  font-size: 0.82rem; font-weight: 650;
+  color: var(--fg);
+  background: var(--card);
+  border: 1.5px solid var(--accent);
+  border-radius: 99px;
+  padding: 0.24rem 0.95rem;
+  cursor: pointer;
+  transition: background .15s, color .15s;
+}
+.scn-btn:hover { background: var(--accent-soft); }
+.scn-btn.active { background: var(--accent); color: var(--accent-fg); }
+.scn-tip { font-size: 0.76rem; color: var(--muted); }
+
+/* diagram B: loop topology */
+.dgB { display: grid; grid-template-columns: minmax(260px, 1fr) 112px minmax(280px, 1.2fr); gap: 0.9rem; min-width: 760px; }
+.dgB .bcol { display: flex; flex-direction: column; gap: 0; }
+.dgB .col-cap {
+  text-align: center;
+  font-size: 0.74rem; font-weight: 700;
+  letter-spacing: 0.08em; text-transform: uppercase;
+  color: var(--muted);
+  padding-bottom: 0.55rem;
+}
+.dgB .mid {
+  display: flex; flex-direction: column;
+  justify-content: space-around;
+  align-items: stretch;
+  padding-top: 2.4rem;
+}
+.harrow {
+  text-align: center;
+  font-size: 0.72rem;
+  color: var(--muted);
+  line-height: 1.35;
+  border: 1.5px solid var(--border-strong);
+  border-radius: 10px;
+  background: var(--card);
+  padding: 0.45rem 0.3rem;
+}
+.harrow .sym { display: block; font-size: 1.05rem; color: var(--accent); font-weight: 700; }
+
+/* stations */
+.station {
+  background: var(--lane);
+  border: 1.5px solid var(--border-strong);
+  border-radius: 12px;
+  padding: 0.65rem 0.75rem 0.75rem;
+}
+.st-head {
+  display: flex; align-items: center; gap: 0.5rem;
+  font-size: 0.86rem; font-weight: 700;
+  border: 1.5px solid transparent;
+  border-radius: 8px;
+  padding: 0.25rem 0.5rem;
+  margin: -0.15rem -0.25rem 0.45rem;
+}
+.st-head .stno {
+  display: inline-flex; width: 1.35rem; height: 1.35rem;
+  border-radius: 50%; align-items: center; justify-content: center;
+  font-size: 0.76rem; font-weight: 800;
+  color: var(--accent-fg); background: var(--accent);
+  flex: none;
+}
+.st-head .st-sub { font-size: 0.7rem; font-weight: 600; color: var(--muted); }
+.chips2 { display: flex; flex-wrap: wrap; gap: 0.4rem; margin-top: 0.55rem; }
+.chip2 {
+  font-size: 0.72rem; font-weight: 600;
+  border: 1.5px solid var(--border-strong);
+  background: var(--card);
+  border-radius: 99px;
+  padding: 0.12rem 0.6rem;
+  color: var(--muted);
+}
+.loopnote {
+  font-size: 0.73rem; font-weight: 650;
+  color: var(--accent);
+  text-align: center;
+  margin: 0.55rem 0 0;
+}
+.node.bypass { border-style: dashed; margin-top: 0.9rem; }
+.filetree {
+  margin: 0.4rem 0 0;
+  font-size: 0.76rem;
+  line-height: 1.6;
+  color: var(--muted);
+  background: var(--code-bg);
+  border-radius: 6px;
+  padding: 0.45rem 0.7rem;
+  white-space: pre;
+  overflow-x: auto;
+  font-family: "Cascadia Code", Consolas, ui-monospace, monospace;
+}
+.acl { display: flex; flex-direction: column; gap: 0.15rem; margin-top: 0.4rem; font-size: 0.74rem; }
+.acl .r {
+  display: grid; grid-template-columns: 5.6em 1fr;
+  gap: 0.5em;
+  font-family: "Cascadia Code", Consolas, ui-monospace, monospace;
+}
+.acl .r b { color: var(--accent); font-weight: 700; }
+
+/* bottom strips */
+.prov {
+  margin-top: 1rem;
+  border-top: 2px dashed var(--border-strong);
+  padding-top: 1rem;
+  min-width: 760px;
+}
+.prov .prov-title { font-size: 0.72rem; font-weight: 700; letter-spacing: 0.1em; text-transform: uppercase; color: var(--muted); margin: 0 0 0.55rem; }
+.prov .prow { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 0.7rem; align-items: stretch; }
+.prov .pstep {
+  background: var(--card);
+  border: 1.5px solid var(--border-strong);
+  border-radius: 10px;
+  padding: 0.5rem 0.8rem;
+  font-size: 0.78rem;
+}
+.prov .pstep b { display: block; font-size: 0.8rem; }
+.prov .pstep span { color: var(--muted); font-size: 0.73rem; }
+
+/* footer */
+footer {
+  border-top: 1px solid var(--border);
+  margin-top: 2rem;
+  padding: 1.2rem 0 2.5rem;
+  font-size: 0.84rem;
+  color: var(--muted);
+}
+
+/* ---------- narrow screens: panel becomes bottom drawer ---------- */
+@media (max-width: 1020px) {
+  .dg-grid { grid-template-columns: 1fr; }
+  .panel-wrap {
+    position: fixed;
+    left: 0; right: 0; bottom: 0;
+    z-index: 60;
+    transform: translateY(108%);
+    transition: transform 0.25s ease;
+    padding: 0 0.6rem 0.6rem;
+  }
+  .panel-wrap.open { transform: none; }
+  .panel {
+    max-height: 55vh;
+    box-shadow: var(--shadow-lift);
+    border-radius: 14px 14px 10px 10px;
+  }
+  .panel .p-close {
+    display: flex;
+    position: absolute;
+    top: 0.6rem; right: 0.7rem;
+    width: 1.8rem; height: 1.8rem;
+    align-items: center; justify-content: center;
+    border-radius: 50%;
+    border: 1px solid var(--border);
+    background: var(--code-bg);
+    color: var(--fg);
+    font-size: 1rem;
+    cursor: pointer;
+  }
+  .panel-wrap { pointer-events: none; }
+  .panel-wrap.open { pointer-events: auto; }
+}
+</style>
+</head>
+<body>
+<div class="container">
+
+<header class="hero">
+  <span class="kicker">gbrain × cowork</span>
+  <h1>gbrain 运行机制与 Netlive Cowork 集成</h1>
+  <p>
+    Netlive 将当前工作区的文件与会话发布到 Git，gbrain 在授权范围内提供检索。图一说明索引如何工作，图二展示桌面和云端从开通到读回的完整链路。
+  </p>
+  <span class="hint">点击图中任意组件，右侧浮现对应介绍</span>
+</header>
+
+<!-- ================= 图 A：gbrain 运行机制全景 ================= -->
+<section class="dg-section" id="secA" data-default="a-overview">
+  <div class="sec-head">
+    <h2><span class="no">图 1</span>gbrain 运行机制全景</h2>
+    <p>左半是<strong>索引侧</strong>（内容怎么从 git 仓变成三层索引），右半是<strong>检索侧</strong>（一次 query 怎么穿过整条管线）。候选来自不同索引，具体检索路径由查询和配置决定。</p>
+  </div>
+  <div class="dg-grid">
+    <div class="stage">
+      <div class="dgA">
+
+        <!-- ======== 左列：索引侧 ======== -->
+        <div class="lane">
+          <p class="lane-title">索引侧 · 写路径（sync 时发生）</p>
+          <div class="col-flow">
+            <div class="node nd" data-d="a-src" tabindex="0" role="button">
+              <h5>内容来源（sources）<span class="mini-tag">按源寻址</span></h5>
+              <ul>
+                <li>工作区镜像由 Git 管理，能力目录通过 MCP 更新</li>
+                <li>一个 brain（数据库）挂多个 source</li>
+                <li>设备、授权和索引进度持久化在数据库</li>
+              </ul>
+            </div>
+            <div class="varrow"><span class="lbl nd" data-d="a-sync" tabindex="0" role="button">gbrain sync · 增量 / 去重 / 断点续传</span></div>
+            <div class="layerbox l1 nd" data-d="a-files" tabindex="0" role="button">
+              <h5><span class="tno">①</span>文件层 · pages / chunks</h5>
+              <ul>
+                <li>路径 → slug：<span class="mono">files/docs/notes.md → files/docs/notes</span></li>
+                <li>schema pack 按路径前缀推断页面 type</li>
+                <li>正文切块后保留页面与来源信息</li>
+              </ul>
+            </div>
+            <div class="varrow"><span class="lbl">extract + embed · 从文件层派生</span></div>
+            <div class="split2">
+              <div class="layerbox l2 nd" data-d="a-vector" tabindex="0" role="button">
+                <h5><span class="tno">②</span>向量库层</h5>
+                <ul>
+                  <li>chunk embedding<br>（pgvector HNSW）</li>
+                  <li>关键词索引<br>（含 CJK 查询路径）</li>
+                </ul>
+              </div>
+              <div class="layerbox l3 nd" data-d="a-graph" tabindex="0" role="button">
+                <h5><span class="tno">③</span>实体图谱层</h5>
+                <ul>
+                  <li>links：四种链接形状建边</li>
+                  <li>facts 表 / timeline 索引</li>
+                  <li>链接及时间线可从文档抽取</li>
+                </ul>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- ======== 右列：检索侧 ======== -->
+        <div class="lane">
+          <p class="lane-title">检索侧 · 读路径（一次 query 的旅程）</p>
+          <div class="col-flow">
+            <div class="node nd" data-d="a-intent" tabindex="0" role="button">
+              <h5>意图分类 <span class="mini-tag">确定性 · 无 LLM</span></h5>
+              <ul><li>entity / temporal / event / general → 各自路由排序旋钮</li></ul>
+            </div>
+            <div class="varrow"></div>
+            <div class="node nd" data-d="a-recall" tabindex="0" role="button">
+              <h5>混合检索 · 候选与融合</h5>
+              <div class="arms">
+                <div class="arm nd" data-d="a-arm-vector" tabindex="0" role="button"><b>向量</b><span>HNSW 语义相似</span></div>
+                <div class="arm nd" data-d="a-arm-bm25" tabindex="0" role="button"><b>关键词</b><span>关键词字面精确</span></div>
+                <div class="arm nd" data-d="a-arm-rel" tabindex="0" role="button"><b>关系召回</b><span>种子实体 + 走边</span></div>
+                <div class="arm nd" data-d="a-arm-rrf" tabindex="0" role="button"><b>RRF 融合</b><span>合并候选名次</span></div>
+              </div>
+            </div>
+            <div class="varrow"></div>
+            <div class="node nd" data-d="a-augment" tabindex="0" role="button">
+              <h5>图增强</h5>
+              <ul><li>按检索模式和关系信号调整候选</li></ul>
+            </div>
+            <div class="varrow"></div>
+            <div class="node nd" data-d="a-rerank" tabindex="0" role="button">
+              <h5>Cross-encoder 重排序 <span class="mini-tag">可选</span></h5>
+              <ul><li>启用时由配置的重排模型对候选重新评分</li></ul>
+            </div>
+            <div class="varrow"></div>
+            <div class="node nd" data-d="a-finish" tabindex="0" role="button">
+              <h5>收尾</h5>
+              <ul><li>来源加权 · 标题/别名 boost · token 预算 · 去重</li></ul>
+            </div>
+            <div class="varrow"></div>
+            <div class="node nd" data-d="a-evidence" tabindex="0" role="button">
+              <h5>证据契约 <span class="mini-tag">返回 agent</span></h5>
+              <ul><li>以 source 与页面 slug 定位结果，用原授权读取正文</li></ul>
+            </div>
+          </div>
+          <div class="pills">
+            <span class="pill q nd" data-d="a-why" tabindex="0" role="button">为什么叠这么多层</span>
+            <span class="pill nd" data-d="a-modes" tabindex="0" role="button">三档 search mode</span>
+            <span class="pill nd" data-d="a-surfaces" tabindex="0" role="button">CLI / MCP 暴露面</span>
+            <span class="pill nd" data-d="a-axes" tabindex="0" role="button">Brain × Source 两轴</span>
+          </div>
+        </div>
+
+        <div class="bridge">页面与分块提供正文、标题和来源；向量及关系索引提供补充候选与排序信号。</div>
+      </div>
+    </div>
+
+    <aside class="panel-wrap">
+      <div class="panel">
+        <button class="p-close" aria-label="关闭">✕</button>
+        <div class="p-body"></div>
+      </div>
+    </aside>
+  </div>
+</section>
+
+<!-- ================= 图 B：cowork 知识环流 ================= -->
+<section class="dg-section" id="secB" data-default="b-overview">
+  <div class="sec-head">
+    <h2><span class="no">图 2</span>Netlive Cowork 工作区发布与读取</h2>
+    <p>宿主验证会话身份并生成镜像，Gitolite 管仓库读写，gbrain 按 OAuth 设备授权提供索引读取。同一用户在两个 Cowork 中拥有独立的知识空间。</p>
+    <div class="scnbar">
+      <span class="scn-label">场景走线</span>
+      <button class="scn-btn" data-scn="scn-new">新建 workspace</button>
+      <button class="scn-btn" data-scn="scn-file">编辑文件</button>
+      <button class="scn-btn" data-scn="scn-session">会话结束</button>
+      <button class="scn-btn" data-scn="scn-inject">开始新会话</button>
+      <span class="scn-tip">点一个场景，环上高亮这条路径；再点一次取消</span>
+    </div>
+    <div class="pills">
+      <span class="pill nd" data-d="b-mapping" tabindex="0" role="button">核心概念映射</span>
+      <span class="pill nd" data-d="b-flow-team" tabindex="0" role="button">授权范围与备份</span>
+      <span class="pill nd" data-d="b-trust" tabindex="0" role="button">密钥与信任模型</span>
+      <span class="pill nd" data-d="b-failover" tabindex="0" role="button">失败模式与降级</span>
+      <span class="pill nd" data-d="b-status" tabindex="0" role="button">已验证的边界</span>
+    </div>
+  </div>
+  <div class="dg-grid">
+    <div class="stage">
+      <div class="dgB">
+
+        <!-- 左：终端（①② ⑤） -->
+        <div class="bcol">
+          <p class="col-cap">Netlive 后端 · 桌面或云端</p>
+
+          <div class="station">
+            <div class="st-head nd" data-d="st-produce" tabindex="0" role="button"><span class="stno">①</span>产生 <span class="st-sub">知识在这里诞生</span></div>
+            <div class="node nd" data-d="b-app" tabindex="0" role="button">
+              <h5>会话运行时 <span class="mini-tag">业务 agent</span></h5>
+              <ul>
+                <li>会话进行 · workspace 文件编辑</li>
+                <li>可主动 <span class="mono">kb_search / kb_get</span> 查询当前工作区</li>
+              </ul>
+            </div>
+          </div>
+          <div class="varrow"><span class="lbl">工作区登记唤醒发布循环 · 后台周期检查</span></div>
+
+          <div class="station">
+            <div class="st-head nd" data-d="st-material" tabindex="0" role="button"><span class="stno">②</span>物化（落仓）<span class="st-sub">运行时 → markdown</span></div>
+            <div class="workers">
+              <div class="arm nd" data-d="b-comp-mirror" tabindex="0" role="button"><b>工作区文件</b><span>桌面读本机，云端读独立文件服务 → files/</span></div>
+              <div class="arm nd" data-d="b-comp-distiller" tabindex="0" role="button"><b>会话发布页</b><span>读取会话发布内容，渲染到 sessions/</span></div>
+              <div class="arm nd" data-d="b-keeper" tabindex="0" role="button"><b>gbrain keeper</b><span>当前 Cowork 模型生成 _state.md</span></div>
+            </div>
+            <div class="varrow"><span class="lbl">提交文件与会话变更，Keeper 可另行提交背景页</span></div>
+            <div class="node nd" data-d="b-mirror" tabindex="0" role="button">
+              <h5>发布工作副本 <span class="mini-tag">工作区镜像</span></h5>
+              <div class="filetree">镜像根/&lt;slug&gt;/&lt;wsid&gt;/
+├ gbrain.yml    ← pack 声明
+├ _state.md     ← 项目背景页
+├ files/**      ← 文档镜像
+└ sessions/*.md ← 会话沉淀</div>
+            </div>
+            <div class="chips2">
+              <span class="chip2 nd" data-d="b-comp-maint" tabindex="0" role="button">调度 · KnowledgeRuntime</span>
+              <span class="chip2 nd" data-d="b-comp-gitremote" tabindex="0" role="button">发布 · 租约与 SSH</span>
+            </div>
+          </div>
+
+          <div style="height:0.9rem"></div>
+
+          <div class="station">
+            <div class="st-head nd" data-d="st-return" tabindex="0" role="button"><span class="stno">⑤</span>回流 <span class="st-sub">注入下一次会话</span></div>
+            <div class="node nd" data-d="b-inject" tabindex="0" role="button">
+              <h5>会话知识入口</h5>
+              <ul>
+                <li>项目背景 <span class="mono">_state</span> 先查本机镜像，再查 MCP</li>
+                <li>能力召回 <span class="mono">query(cap-&lt;slug&gt;)</span></li>
+                <li>当前工作区的文件与会话内容由 kb_search / kb_get 检索</li>
+              </ul>
+            </div>
+            <p class="loopnote">↻ 环闭合：⑤ 的注入成为 ① 下一次会话的上下文</p>
+          </div>
+
+          <div class="node bypass nd" data-d="b-comp-capsync" tabindex="0" role="button">
+            <h5>能力目录同步 <span class="mini-tag">不入仓</span></h5>
+            <ul><li>宿主经 MCP 将能力描述符写入 <span class="mono">cap-&lt;slug&gt;</span></li></ul>
+          </div>
+        </div>
+
+        <!-- 中：两条通道 -->
+        <div class="mid">
+          <div class="harrow nd" data-d="b-gitpush" tabindex="0" role="button">
+            <span class="sym">⟶</span>git push（SSH）<br>② → ③<br>工作区内容上行
+          </div>
+          <div class="harrow nd" data-d="b-mcp" tabindex="0" role="button">
+            <span class="sym">⟵</span>MCP + OAuth<br>④ → ⑤<br>读 + cap 页写
+          </div>
+        </div>
+
+        <!-- 右：服务器（③④） -->
+        <div class="bcol">
+          <p class="col-cap">gbrain 应用容器 + 独立 PostgreSQL/pgvector</p>
+
+          <div class="station">
+            <div class="st-head nd" data-d="st-hub" tabindex="0" role="button"><span class="stno">③</span>汇聚 <span class="st-sub">按仓路径鉴权</span></div>
+            <div class="node nd" data-d="b-gitolite" tabindex="0" role="button">
+              <h5>sshd + gitolite <span class="mini-tag">Git 访问控制</span></h5>
+              <ul><li>裸仓 <span class="mono">ws/&lt;slug&gt;/&lt;wsid&gt;</span>（wild repos，首推自动建仓）</li></ul>
+              <div class="acl">
+                <div class="r"><b>C&nbsp;&nbsp;&nbsp;= @all</b><span>已登记的钥可在自己的命名空间建仓</span></div>
+                <div class="r"><b>RW+ = CREATOR</b><span>同一 slug 下的有效设备可写</span></div>
+                <div class="r"><b>R&nbsp;&nbsp;&nbsp;= @gbrain-ro</b><span>gbrain-svc 只读</span></div>
+              </div>
+            </div>
+          </div>
+          <div class="varrow"><span class="lbl nd" data-d="b-loopback" tabindex="0" role="button">ssh git@localhost · SSH 回环走 ACL 正门</span></div>
+
+          <div class="station">
+            <div class="st-head nd" data-d="st-index" tabindex="0" role="button"><span class="stno">④</span>索引 <span class="st-sub">从这里接回图 1</span></div>
+            <div class="node nd" data-d="b-gsync" tabindex="0" role="button">
+              <h5>gbrain gitolite-sync <span class="mini-tag">周期同步</span></h5>
+              <ul>
+                <li>① <span class="mono">info</span> 发现可读仓　② clone / pull</li>
+                <li>③ 注册 source 并补设备读权　④ 对照已索引 SHA 追赶</li>
+              </ul>
+            </div>
+            <div class="varrow"></div>
+            <div class="node nd" data-d="b-engine" tabindex="0" role="button">
+              <h5>gbrain 引擎 <span class="mini-tag">图 1 的三层管线</span></h5>
+              <ul>
+                <li>sync 导入页面与分块；配置嵌入时生成向量</li>
+                <li>cowork-workspace pack：<span class="mono">files/**→workspace-file · sessions/**→session · _state→state</span></li>
+              </ul>
+            </div>
+            <div class="varrow"></div>
+            <div class="node nd" data-d="b-serve" tabindex="0" role="button">
+              <h5>serve --http <span class="mini-tag">检索出口 · MCP + OAuth</span></h5>
+              <ul><li>按设备授权读 source；能力目录写入 <span class="mono">cap-&lt;slug&gt;</span></li></ul>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 第 0 步：接入 -->
+      <div class="prov">
+        <p class="prov-title">开通 · 用户首次在已授权 Cowork 中使用带工作区的会话</p>
+        <div class="prow">
+          <div class="pstep nd" data-d="b-prov1" tabindex="0" role="button"><b>① Netlive 会话</b><span>检查用户身份、Cowork 和工作区</span></div>
+          <div class="pstep nd" data-d="b-prov2" tabindex="0" role="button"><b>② 确认设备身份</b><span>桌面与云端分别登记发布设备</span></div>
+          <div class="pstep nd" data-d="b-prov3" tabindex="0" role="button"><b>③ 调开通 API</b><span>JWT、用户、Cowork、设备与公钥</span></div>
+          <div class="pstep nd" data-d="b-provapi" tabindex="0" role="button"><b>④ 授权回查与登记</b><span>查知识身份 → 分配 slug → 登记设备</span></div>
+          <div class="pstep nd" data-d="b-prov5" tabindex="0" role="button"><b>⑤ 保存设备绑定</b><span>加密保存凭据，记录 SSH 主机公钥</span></div>
+        </div>
+      </div>
+    </div>
+
+    <aside class="panel-wrap">
+      <div class="panel">
+        <button class="p-close" aria-label="关闭">✕</button>
+        <div class="p-body"></div>
+      </div>
+    </aside>
+  </div>
+</section>
+
+<footer>
+  <p>核对基线 9e3aefb7dc · 2026-12-08 · <a href="gbrain-intro-outline.md">讲解大纲</a> · <a href="../../deploy/docker/README.md">部署与验收</a> · <a href="../../tests/docker/netlive-cowork-e2e.py">隔离回归</a></p>
+</footer>
+
+</div>
+
+<script>
+const DETAILS = {
+  "a-overview": {
+    "tag": "图一 · 索引与检索",
+    "title": "页面如何被找到",
+    "html": "<p>跟踪一份工作区笔记：同步先将 Git 文件变成带 source 和 slug 的页面，检索再从有权访问的页面中挑选相关内容。</p>"
+  },
+  "a-src": {
+    "tag": "图一 · 索引与检索",
+    "title": "一个数据库里的多个 source",
+    "html": "<p>工作区的发布历史保存在 Git。能力描述符使用独立的无工作副本 source。数据库还保存设备登记、OAuth 凭据的校验信息和索引进度。</p>"
+  },
+  "a-sync": {
+    "tag": "图一 · 索引与检索",
+    "title": "增量同步与进度",
+    "html": "<p>发布端推送 main，服务端拉取并检查 sources.last_commit。工作副本已经更新、索引仍落后的情况会在下轮继续处理。</p>"
+  },
+  "a-files": {
+    "tag": "图一 · 索引与检索",
+    "title": "页面、分块和路径",
+    "html": "<p>files/notes.md 导入后可用 files/notes 寻址。两个工作区能有相同 slug，所以读取时必须连同 source 一起定位。cowork-workspace pack 为文件、会话、背景页推断类型。</p>"
+  },
+  "a-vector": {
+    "tag": "图一 · 索引与检索",
+    "title": "向量与词法索引",
+    "html": "<p>配置嵌入模型后，可用分块向量召回相关措辞。关键词路径用于文本匹配，中文等 CJK 查询另有分词、候选预算与回退处理。</p>"
+  },
+  "a-graph": {
+    "tag": "图一 · 索引与检索",
+    "title": "文档中的关系",
+    "html": "<p>同步器按源抽取过期页面的链接和时间线。链接证据来自文档与规则；一个工作区中的关系不会给设备增加另一个工作区的读权限。</p>"
+  },
+  "a-intent": {
+    "tag": "图一 · 索引与检索",
+    "title": "根据查询选择检索方式",
+    "html": "<p>实体名称、时间条件和关系问题可触发不同信号。实际查询计划还受检索模式、可用模型和 source 范围影响。</p>"
+  },
+  "a-recall": {
+    "tag": "图一 · 索引与检索",
+    "title": "候选生成与融合",
+    "html": "<p>候选可来自关键词、向量、标题及关系查询。RRF 用名次融合不同候选列表。在源受限的会话中，检索仍遵守该范围。</p>"
+  },
+  "a-arm-vector": {
+    "tag": "图一 · 索引与检索",
+    "title": "按语义找近义表达",
+    "html": "<p>例如文件写着“反向代理”，用户问“外部请求怎么转到服务”。启用向量检索时，可按含义找到没有复用原词的分块。</p>"
+  },
+  "a-arm-bm25": {
+    "tag": "图一 · 索引与检索",
+    "title": "按词找标识符与短语",
+    "html": "<p>例如直接查工作区里出现的配置名。CJK 关键词路径可按多个词匹配，在预算允许时尝试更宽的匹配。</p>"
+  },
+  "a-arm-rel": {
+    "tag": "图一 · 索引与检索",
+    "title": "利用已有关系",
+    "html": "<p>关系型查询可以利用识别出的实体及已索引的关系。效果取决于已有页面、链接和授权范围。</p>"
+  },
+  "a-arm-rrf": {
+    "tag": "图一 · 索引与检索",
+    "title": "合并候选名次",
+    "html": "<p>RRF 汇总各列表给出的名次。它作用于已取得的候选，随后还可以结合其他排序信号。</p>"
+  },
+  "a-augment": {
+    "tag": "图一 · 索引与检索",
+    "title": "图信号",
+    "html": "<p>已有链接可补充标题和正文提供的线索。例如多个相关笔记都引用某页时，该页可能更有参考价值。</p>"
+  },
+  "a-rerank": {
+    "tag": "图一 · 索引与检索",
+    "title": "可选重排",
+    "html": "<p>启用重排并配置相应模型后，检索器可以结合查询和候选正文重新打分。关闭重排的部署仍可使用其他检索方式。</p>"
+  },
+  "a-finish": {
+    "tag": "图一 · 索引与检索",
+    "title": "控制返回结果",
+    "html": "<p>查询配置决定截断、排序和输出预算。宿主可进一步限制条数，并将能力页的命中与当前可用 provider 清单核对。</p>"
+  },
+  "a-evidence": {
+    "tag": "图一 · 索引与检索",
+    "title": "从命中读回正文",
+    "html": "<p>kb_search 返回可定位的页面引用；kb_get 在当前工作区读取完整内容。验证时可给不同 source 的同名页面放入不同标记。</p>"
+  },
+  "a-why": {
+    "tag": "图一 · 索引与检索",
+    "title": "为什么组合多种信号",
+    "html": "<p>查精确配置名时字面匹配很有价值；描述换了措辞时可用语义召回；页面之间已有引用时还可以参考图关系。</p>"
+  },
+  "a-modes": {
+    "tag": "图一 · 索引与检索",
+    "title": "查看实际检索模式",
+    "html": "<p>conservative、balanced 和 tokenmax 提供不同成本配置。用 gbrain search modes 查看部署的模式，嵌入和重排还取决于已配置的模型。</p>"
+  },
+  "a-surfaces": {
+    "tag": "图一 · 索引与检索",
+    "title": "CLI 与 MCP",
+    "html": "<p>常用检索操作共享引擎实现。provision 和 gitolite-sync 是在 brain 主机上操作注册表、Git 和索引的命令，远程设备通过已开放的 HTTP 或 MCP 接口工作。</p>"
+  },
+  "a-axes": {
+    "tag": "图一 · 索引与检索",
+    "title": "Brain、source 和页面",
+    "html": "<p>Brain 是数据库。Source 是库内可独立寻址和授权的内容集合。工作区文件由 source ID 和页面 slug 联合定位。</p>"
+  },
+  "b-overview": {
+    "tag": "图二 · Netlive Cowork",
+    "title": "一份笔记从工作区到会话",
+    "html": "<p>桌面或云端后端发布工作区，Gitolite 接收 Git 提交，gbrain 生成索引。下一次会话使用同一身份，在自己的工作区 source 中查找和读取这份笔记。</p>"
+  },
+  "st-produce": {
+    "tag": "图二 · Netlive Cowork",
+    "title": "产生文件和会话内容",
+    "html": "<p>宿主先检查当前会话、workspace、用户与 Cowork 的绑定。桌面文件和云端文件使用不同读取器，共用后续发布流程。</p>"
+  },
+  "st-material": {
+    "tag": "图二 · Netlive Cowork",
+    "title": "生成可发布内容",
+    "html": "<p>工作副本里包含 schema 声明、文件镜像和已发布的会话页。具备上下文与模型条件时，Keeper 还能生成项目背景页。</p>"
+  },
+  "st-hub": {
+    "tag": "图二 · Netlive Cowork",
+    "title": "工作区内容进入裸仓",
+    "html": "<p>SSH 根据设备钥匙识别所属 slug，Gitolite 按 ws/&lt;slug&gt;/&lt;wsid&gt; 授权。Netlive 成员校验和 MCP 读授权分别在开通入口和查询入口执行。</p>"
+  },
+  "st-index": {
+    "tag": "图二 · Netlive Cowork",
+    "title": "让 Git 提交可检索",
+    "html": "<p>周期任务发现仓、拉取工作副本、注册 source 并运行索引。即使文件已 checkout，新提交也要等数据库索引追上才可按该版本验收。</p>"
+  },
+  "st-return": {
+    "tag": "图二 · Netlive Cowork",
+    "title": "会话读取自己的知识",
+    "html": "<p>项目背景、能力目录和工作区工具各有作用域。宿主限定工作区 source，gbrain 在服务端再检查设备读授权。</p>"
+  },
+  "b-app": {
+    "tag": "图二 · Netlive Cowork",
+    "title": "Netlive 会话与工作区",
+    "html": "<p>会话中的知识工具使用会话记录和当前身份定位 workspace。同一用户在另一个 Cowork 打开会话，会得到独立的绑定和 source。</p>"
+  },
+  "b-comp-mirror": {
+    "tag": "图二 · Netlive Cowork",
+    "title": "桌面文件和云端文件",
+    "html": "<p>DesktopFiles 枚举本机工作区；CloudFiles 按用户、Cowork 和 workspace 访问独立文件服务。符合类型和大小条件的文件被转换或复制为可索引内容。</p>"
+  },
+  "b-comp-distiller": {
+    "tag": "图二 · Netlive Cowork",
+    "title": "会话发布页",
+    "html": "<p>宿主读取该工作区的会话发布记录，渲染为 sessions/ 下的 Markdown。发布页和文件变化在同步循环中提交。</p>"
+  },
+  "b-keeper": {
+    "tag": "图二 · Netlive Cowork",
+    "title": "生成项目背景",
+    "html": "<p>宿主通过 MCP 读取 Keeper 所需技能，并用当前 Cowork 的模型生成 _state.md。首次背景生成可能晚于文件提交；模型暂时不可用时可稍后重试。</p>"
+  },
+  "b-comp-maint": {
+    "tag": "图二 · Netlive Cowork",
+    "title": "宿主调度",
+    "html": "<p>KnowledgeRuntime 登记工作区时唤醒后台循环，之后周期检查。云端节点共享发布身份和发布租约；gbrain 的服务器拉取循环使用独立周期。</p>"
+  },
+  "b-comp-gitremote": {
+    "tag": "图二 · Netlive Cowork",
+    "title": "发布与并发协调",
+    "html": "<p>宿主按设备绑定创建 SSH 环境，固定服务器主机公钥。发布时先确认远端 main，再推送需要更新的 HEAD，并持久记录 pushed_commit。</p>"
+  },
+  "b-mirror": {
+    "tag": "图二 · Netlive Cowork",
+    "title": "每个工作区的发布副本",
+    "html": "<p>镜像按 slug 和 wsid 分目录，包含 gbrain.yml、files/、sessions/ 及可选的 _state.md。Git 保留发布内容，原始云端文件仍由文件服务提供。</p>"
+  },
+  "b-inject": {
+    "tag": "图二 · Netlive Cowork",
+    "title": "三种会话入口",
+    "html": "<p>项目背景先读本机 _state.md，可回退到 MCP 页面。能力召回在 cap source 中查询并匹配实时 provider；kb_search 与 kb_get 操作当前工作区的文件和会话页。</p>"
+  },
+  "b-comp-capsync": {
+    "tag": "图二 · Netlive Cowork",
+    "title": "能力目录同步",
+    "html": "<p>宿主把当前可发布的技能和工具描述符同步到 cap-&lt;slug&gt;。能力召回结果需要与实时能力 ID 核对，gbrain 索引无需保存工具实现。</p>"
+  },
+  "b-gitpush": {
+    "tag": "图二 · Netlive Cowork",
+    "title": "工作区发布走 Git SSH",
+    "html": "<p>设备使用服务端公布的 git_host 与 git_port。示例为服务器 2222 映射容器 22，同一服务器 IP 同时可对外提供 HTTPS。</p>"
+  },
+  "b-mcp": {
+    "tag": "图二 · Netlive Cowork",
+    "title": "设备凭据与 MCP",
+    "html": "<p>Netlive 用设备的 client ID 和 secret 向 /token 换取令牌，再访问 /mcp。工作区访问受 federated_read 约束，能力目录的写 source 为 cap-&lt;slug&gt;。</p>"
+  },
+  "b-gitolite": {
+    "tag": "图二 · Netlive Cowork",
+    "title": "设备钥与工作区命名空间",
+    "html": "<p>每台设备分别登记公钥，同一组合对应同一个 Gitolite slug。ws/&lt;slug&gt;/&lt;wsid&gt; 首次推送时建仓，gbrain-svc 有只读访问权。</p>"
+  },
+  "b-loopback": {
+    "tag": "图二 · Netlive Cowork",
+    "title": "容器内的 Git 连接",
+    "html": "<p>示例部署中服务进程通过 git@localhost 的 22 端口访问 Gitolite。其只读同步钥与维护 gitolite-admin 的服务钥用途不同。</p>"
+  },
+  "b-gsync": {
+    "tag": "图二 · Netlive Cowork",
+    "title": "工作区仓库的同步",
+    "html": "<p>gitolite-sync 发现可读仓并 clone 或快进现有 checkout，确认 source、为有效设备补读权、追赶未索引的提交并抽取过期页面。</p>"
+  },
+  "b-engine": {
+    "tag": "图二 · Netlive Cowork",
+    "title": "PostgreSQL 与 pgvector",
+    "html": "<p>gbrain 应用、Gitolite 和 sshd 位于应用容器；PostgreSQL/pgvector 使用独立数据库服务。启用向量时还需要可用的嵌入模型。</p>"
+  },
+  "b-serve": {
+    "tag": "图二 · Netlive Cowork",
+    "title": "服务入口",
+    "html": "<p>通过 HTTPS 暴露 /api/provision、/api/provision/workspace-status、/token 和 /mcp。开通和工作区状态都需要用用户身份回查所属 Cowork。</p>"
+  },
+  "b-mapping": {
+    "tag": "图二 · Netlive Cowork",
+    "title": "用户、Cowork、设备、工作区",
+    "html": "<p>gbrain 用 user_id + cowork_id 唯一登记身份组合并返回稳定 slug。设备由 device_id 区分，工作区由 wsid 区分。tenant_id 用于 ctx-weft 执行上下文。</p>"
+  },
+  "b-prov1": {
+    "tag": "图二 · Netlive Cowork",
+    "title": "验证 Netlive 会话",
+    "html": "<p>打开已授权 Cowork 中带工作区的会话后，宿主才能定位发布上下文并获取用户 JWT。桌面和云端都需访问统一成员回查服务。</p>"
+  },
+  "b-prov2": {
+    "tag": "图二 · Netlive Cowork",
+    "title": "准备设备身份",
+    "html": "<p>桌面和云端各自拥有设备身份与 SSH 公钥。云端多节点使用共享部署密钥保护绑定，并通过租约使用同一个云端发布身份。</p>"
+  },
+  "b-prov3": {
+    "tag": "图二 · Netlive Cowork",
+    "title": "请求开通",
+    "html": "<p>宿主向 NLC_GBRAIN_URL 对应的 /api/provision 发送 Bearer JWT、user_id、cowork_id、device_id 和 SSH 公钥。</p>"
+  },
+  "b-provapi": {
+    "tag": "图二 · Netlive Cowork",
+    "title": "成员回查和设备登记",
+    "html": "<p>gbrain 向 GBRAIN_COWORK_AUTHORITY_URL 下的 /api/v1/coworks/{cowork_id}/knowledge-identity 核对用户与 Cowork。匹配后登记 slug、公钥和 OAuth client。相同设备重新开通会轮换 secret。</p>"
+  },
+  "b-prov5": {
+    "tag": "图二 · Netlive Cowork",
+    "title": "保存绑定",
+    "html": "<p>Netlive 加密保存设备凭据，并使用返回的 server_host_key 校验 SSH 连接。用户 JWT 用于成员回查，设备 OAuth 令牌用于 MCP。</p>"
+  },
+  "b-flow-new": {
+    "tag": "图二 · Netlive Cowork",
+    "title": "首次开通一个工作区",
+    "html": "<p>先核对用户和 Cowork，再登记设备、发布镜像。对照 pushed_commit 与 indexed_commit，相等后用 kb_get 读回测试页。</p>"
+  },
+  "b-flow-file": {
+    "tag": "图二 · Netlive Cowork",
+    "title": "修改同一篇文件",
+    "html": "<p>桌面从本机、云端从文件服务读取变化。文件进入镜像并发布 main 后，服务端索引游标在同步轮次中追到新的提交。</p>"
+  },
+  "b-flow-session": {
+    "tag": "图二 · Netlive Cowork",
+    "title": "会话内容发布",
+    "html": "<p>会话发布记录变成 sessions/ 下的 Markdown。在后台发布并索引后，当前工作区可以通过 kb_search 找到对应页面。</p>"
+  },
+  "b-flow-inject": {
+    "tag": "图二 · Netlive Cowork",
+    "title": "进入下一次会话",
+    "html": "<p>宿主重新定位会话工作区，按当前身份读取背景、召回可用能力或调用工作区工具。只有同一授权范围内的页面可被读回。</p>"
+  },
+  "b-flow-team": {
+    "tag": "图二 · Netlive Cowork",
+    "title": "隔离与备份",
+    "html": "<p>同一 Cowork 的不同用户、同一用户的不同 Cowork 各有独立 slug。备份需要覆盖 Git 裸仓、数据库和部署密钥。团队本体读权属于后续提案。</p>"
+  },
+  "b-trust": {
+    "tag": "图二 · Netlive Cowork",
+    "title": "三种身份检查",
+    "html": "<p>Netlive 网关核验用户可进入该 Cowork，Gitolite 验设备 SSH 钥，MCP 验 OAuth 令牌和 source 权限。需要立即停用设备时，应同时处理 OAuth 与 SSH 凭据。</p>"
+  },
+  "b-failover": {
+    "tag": "图二 · Netlive Cowork",
+    "title": "故障定位",
+    "html": "<p>开通失败先查授权回查。推送失败查 host、port 和主机公钥。Git 已推送但查不到内容时对照 pushed_commit、indexed_commit 与同步日志。</p>"
+  },
+  "b-status": {
+    "tag": "图二 · Netlive Cowork",
+    "title": "已验证的边界",
+    "html": "<p>容器回归覆盖同一用户跨 Cowork、同一 Cowork 跨用户、同名页面和 Git 读写隔离。gbrain、OAuth、SSH、Gitolite 与 PostgreSQL 走实际服务，成员回查使用测试服务。</p>"
+  }
+};
+
+const SCENARIOS = {
+  "scn-new": {
+    detail: "b-flow-new",
+    lit: ["b-prov1","b-prov2","b-prov3","b-provapi","b-prov5","st-produce","b-app","st-material","b-comp-mirror","b-comp-gitremote","b-keeper","b-mirror","b-gitpush","st-hub","b-gitolite","b-loopback","st-index","b-gsync","b-engine"]
+  },
+  "scn-file": {
+    detail: "b-flow-file",
+    lit: ["st-produce","st-material","b-comp-mirror","b-comp-maint","b-comp-gitremote","b-mirror","b-gitpush","st-hub","b-gitolite","b-loopback","st-index","b-gsync","b-engine"]
+  },
+  "scn-session": {
+    detail: "b-flow-session",
+    lit: ["st-produce","b-app","st-material","b-comp-distiller","b-keeper","b-comp-gitremote","b-mirror","b-gitpush","st-hub","b-gitolite","b-loopback","st-index","b-gsync","b-engine"]
+  },
+  "scn-inject": {
+    detail: "b-flow-inject",
+    lit: ["st-index","b-engine","b-serve","b-mcp","st-return","b-inject","b-comp-capsync","st-produce","b-app"]
+  }
+};
+
+(function () {
+  const NARROW = window.matchMedia("(max-width: 1020px)");
+
+  document.querySelectorAll("section.dg-section").forEach(function (sec) {
+    const panelWrap = sec.querySelector(".panel-wrap");
+    const body = sec.querySelector(".p-body");
+    const closeBtn = sec.querySelector(".p-close");
+    const stage = sec.querySelector(".stage");
+    const defId = sec.dataset.default;
+
+    function render(id) {
+      const d = DETAILS[id];
+      if (!d) return;
+      body.innerHTML =
+        '<div class="fade"><span class="p-tag">' + d.tag + "</span>" +
+        "<h4>" + d.title + "</h4>" + d.html + "</div>";
+    }
+
+    function clearScenario() {
+      sec.querySelectorAll(".scn-btn.active").forEach(function (b) { b.classList.remove("active"); });
+      stage.classList.remove("scn-on");
+      stage.querySelectorAll(".lit").forEach(function (n) { n.classList.remove("lit"); });
+    }
+
+    function select(el) {
+      clearScenario();
+      sec.querySelectorAll("[data-d].active").forEach(function (n) { n.classList.remove("active"); });
+      el.classList.add("active");
+      render(el.dataset.d);
+      if (NARROW.matches) panelWrap.classList.add("open");
+    }
+
+    render(defId);
+
+    sec.querySelectorAll("[data-d]").forEach(function (el) {
+      el.addEventListener("click", function (e) {
+        e.stopPropagation();
+        select(el);
+      });
+      el.addEventListener("keydown", function (e) {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          select(el);
+        }
+      });
+    });
+
+    sec.querySelectorAll(".scn-btn").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        const wasActive = btn.classList.contains("active");
+        clearScenario();
+        sec.querySelectorAll("[data-d].active").forEach(function (n) { n.classList.remove("active"); });
+        if (wasActive) { render(defId); return; }
+        const s = SCENARIOS[btn.dataset.scn];
+        if (!s) return;
+        btn.classList.add("active");
+        stage.classList.add("scn-on");
+        s.lit.forEach(function (d) {
+          stage.querySelectorAll('[data-d="' + d + '"]').forEach(function (n) { n.classList.add("lit"); });
+        });
+        render(s.detail);
+        if (NARROW.matches) panelWrap.classList.add("open");
+      });
+    });
+
+    closeBtn.addEventListener("click", function () {
+      panelWrap.classList.remove("open");
+      sec.querySelectorAll("[data-d].active").forEach(function (n) { n.classList.remove("active"); });
+    });
+  });
+})();
+</script>
+</body>
+</html>
