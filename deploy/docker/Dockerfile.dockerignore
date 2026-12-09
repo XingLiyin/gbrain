@@ -14,3 +14,8 @@ evals
 docs
 llms-full.txt
 *.log
+# Bind-mounted deployment state and credentials are local inputs.
+deploy/docker/data
+deploy/docker/bootstrap
+deploy/docker/hostkeys
+deploy/docker/.env

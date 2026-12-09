@@ -18,22 +18,29 @@ Netlive 网关须向后端传递用户 Bearer JWT，后端须能访问 Substrate
 
 下方 Compose 的数据库仅在同机 Docker 私有网络中开放，连接串显式使用 `sslmode=disable`。使用外部数据库时启用 TLS，并按部署证书配置 `sslmode=verify-full`。
 
-以下示例在 Linux 部署机上使用 Docker Compose、同一服务器 IP 上的 Git SSH 2222、同机 HTTPS 反代和可达的 Ollama `bge-m3` 服务。数据库示例为 PostgreSQL 16 + pgvector。仓内通用 [Compose 模板](docker-compose.yml) 的默认值是 `postgres:16`、`2222:22`，也没有向容器传入新的授权地址。**Netlive 首次安装使用下方完整 Compose**。
+离线包适用于 Linux x86-64，包含固定版本的 gbrain 和 PostgreSQL 18 + pgvector。包内的 `compose.yaml` 与仓库的 [Netlive 部署 Compose](compose.netlive.yaml) 一致。仓内的[通用冒烟模板](docker-compose.yml)使用同样的服务器目录布局，其中 PostgreSQL 16 的容器挂载点为 `/var/lib/postgresql/data`。
 
-**构建。** 从包含本次改造的 gbrain 工作树根目录运行。离线环境可在同架构构建机上构建并用 `docker save` / `docker load` 传输镜像。
+先将离线包解压到专用部署目录（例如 `/opt/gbrain`），进入该目录，校验并装入镜像。
 
 ```bash
-docker build -t gbrain-server:netlive -f deploy/docker/Dockerfile .
+sha256sum -c SHA256SUMS
+docker load -i images.tar
 ```
+
+从源码自行构建应用时，使用 `docker build -t gbrain-server:0.60.824.0-netlive.20261208 -f deploy/docker/Dockerfile .`。部署机还需要 Compose 指定的本地数据库镜像。
 
 **密钥和配置。** 在部署机的专用目录中准备下列文件。`bootstrap/admin.pub` 是运维管理员的公钥，`hostkeys/ssh_host_ed25519_key` 是这台 Git 服务的主机私钥；两者用途不同。`.env` 中的密码用纯十六进制字符生成，可直接用于示例的数据库 URL。
 
 ```bash
 umask 077
 mkdir -p bootstrap hostkeys
+# 外层 data 仅供部署用户访问；PG 18 的 postgres 进程需能穿过挂载根。
+install -d -m 0700 data data/git-home data/checkouts data/gbrain-home
+install -d -m 0755 data/pgdata
 cp "$ADMIN_PUBLIC_KEY_FILE" bootstrap/admin.pub
 ssh-keygen -q -t ed25519 -N '' -f hostkeys/ssh_host_ed25519_key
-printf 'POSTGRES_PASSWORD=%s\n' "$(openssl rand -hex 32)" > .env
+cp .env.example .env
+printf 'POSTGRES_PASSWORD=%s\n' "$(openssl rand -hex 32)" >> .env
 ```
 
 在 `.env` 中设置客户端可达的主机和端口。例如：
@@ -43,70 +50,50 @@ GBRAIN_GITOLITE_PUBLIC_HOST=git@brain.example.org
 GBRAIN_GITOLITE_PUBLIC_PORT=2222
 ```
 
-在同一目录保存 `compose.yaml`，替换 HTTPS 服务地址及 `OLLAMA_BASE_URL`。端口分工为 **服务器 22 → 运维 SSH，服务器 2222 → 容器 22 → Gitolite**。防火墙向桌面和云端后端放行所选 TCP 端口。示例的 3001 仅供本机反代转发。创建数据库前确认 Ollama 上可用的模型及其向量维度与下方配置一致。
-
-```yaml
-services:
-  db:
-    image: pgvector/pgvector:pg16
-    environment:
-      POSTGRES_DB: gbrain
-      POSTGRES_USER: gbrain
-      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}"
-    volumes:
-      - pgdata:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U gbrain -d gbrain"]
-      interval: 5s
-      timeout: 3s
-      retries: 30
-    restart: unless-stopped
-
-  brain:
-    image: gbrain-server:netlive
-    depends_on:
-      db:
-        condition: service_healthy
-    environment:
-      DATABASE_URL: "postgres://gbrain:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@db:5432/gbrain?sslmode=disable"
-      GBRAIN_PUBLIC_URL: "https://brain.example.org"
-      GBRAIN_COWORK_AUTHORITY_URL: "https://cowork.example.org"
-      GBRAIN_GITOLITE_PUBLIC_HOST: "${GBRAIN_GITOLITE_PUBLIC_HOST:?set public Git host}"
-      GBRAIN_GITOLITE_PUBLIC_PORT: "${GBRAIN_GITOLITE_PUBLIC_PORT:-2222}"
-      GBRAIN_EMBEDDING_MODEL: "ollama:bge-m3"
-      GBRAIN_EMBEDDING_DIMENSIONS: "1024"
-      OLLAMA_BASE_URL: "http://ollama.example.org:11434/v1"
-      PULL_SYNC_INTERVAL: "120"
-    ports:
-      - "${GBRAIN_GITOLITE_PUBLIC_PORT:-2222}:22"
-      - "127.0.0.1:3001:3001"
-    volumes:
-      - git-home:/home/git
-      - checkouts:/srv/gbrain-checkouts
-      - gbrain-home:/home/gbrain/.gbrain
-      - ./bootstrap:/bootstrap:ro
-      - ./hostkeys/ssh_host_ed25519_key:/etc/ssh/ssh_host_ed25519_key:ro
-      - ./hostkeys/ssh_host_ed25519_key.pub:/etc/ssh/ssh_host_ed25519_key.pub:ro
-    restart: unless-stopped
-
-volumes:
-  pgdata: {}
-  git-home: {}
-  checkouts: {}
-  gbrain-home: {}
-```
+在同一目录的 `.env` 中填写 `GBRAIN_PUBLIC_URL`、`GBRAIN_COWORK_AUTHORITY_URL`、`OLLAMA_BASE_URL` 和 Git 对外主机。按部署环境确认嵌入模型和维度。示例把服务器 2222 映射到容器 22，HTTP 默认在本机 3001 供 HTTPS 反代转发。
 
 容器内管理和只读同步都使用本机 sshd 的 22 端口。引导脚本写入 Gitolite 种子 ACL，生成独立的只读同步钥、管理钥并初始化数据库。镜像自带 `ws-init-survey`、`ws-refresh-state` 两个 Keeper 技能，默认从 `/usr/local/share/gbrain/keeper-skills` 发布。改用自管技能目录时，通过 `GBRAIN_SKILLS_DIR` 和 `GBRAIN_PUBLISH_SKILLS` 配置。[入口脚本](assets/entrypoint.sh) · [Gitolite 访问规则](assets/gitolite-seed.conf)
 
 ```bash
+chmod 600 hostkeys/ssh_host_ed25519_key
 chmod 644 hostkeys/ssh_host_ed25519_key.pub bootstrap/admin.pub
 docker compose config --quiet
-docker compose up -d
+docker compose up -d --pull never
 docker compose ps
 docker compose port brain 22
 docker compose logs --tail=100 brain
 curl -fsS http://127.0.0.1:3001/health
 ```
+
+## 部署目录与备份
+
+四个数据目录均相对于 Compose 文件所在目录。以部署在 `/opt/gbrain` 为例，PostgreSQL 的数据就在 `/opt/gbrain/data/pgdata` 下。选择支持 Linux UID、GID 和文件权限的文件系统。
+
+| 服务器目录 | 容器内路径 | 内容 |
+| --- | --- | --- |
+| `./data/pgdata/` | `/var/lib/postgresql` | PostgreSQL 18 集群位于 `18/docker/`，包含页面、向量索引、设备授权和索引进度 |
+| `./data/git-home/` | `/home/git` | Gitolite 裸仓、ACL、设备公钥和初始化状态 |
+| `./data/checkouts/` | `/srv/gbrain-checkouts` | 同步器拉取并用于索引的 Git 工作副本 |
+| `./data/gbrain-home/` | `/home/gbrain/.gbrain` | gbrain 配置、服务 SSH 密钥、管理仓工作副本 |
+
+`bootstrap/admin.pub` 和 `hostkeys/ssh_host_ed25519_key{,.pub}` 继续从部署目录只读挂载。`.env` 提供部署密码和环境配置。应用启动时按镜像内账号设置三个应用目录的属主；PostgreSQL 初始化自己的集群目录。
+
+**一致性备份。** 在部署目录执行以下命令。它先停止服务，让数据库和 Git 都停止写入，再把配置、密钥和四个目录一起归档到部署目录的上一级。归档包含私钥和数据库凭据，请限制读取权限。
+
+```bash
+(
+  set -e
+  umask 077
+  backup="../gbrain-backup-$(date -u +%Y%m%dT%H%M%SZ).tar.gz"
+  trap 'docker compose start' EXIT
+  docker compose stop -t 120
+  sudo tar --numeric-owner -czf - compose.yaml .env bootstrap hostkeys data > "$backup.partial"
+  mv "$backup.partial" "$backup"
+  sha256sum "$backup" > "$backup.sha256"
+)
+```
+
+**恢复。** 从原部署目录运行 `sha256sum -c "$backup.sha256"`（`backup` 取实际归档路径），或在新机器上对照摘要校验归档。用已装入同版镜像的 Linux 主机和空部署目录，运行 `sudo tar --numeric-owner -xzpf /path/to/gbrain-backup.tar.gz -C /path/to/empty-deployment`，进入恢复出的部署目录后执行 `docker compose up -d --pull never`。用 `/health` 和一项已知工作区的 Git 提交、索引提交核验恢复结果。
 
 ## 3. 初始化 Netlive 并启用知识发布
 
@@ -171,4 +158,4 @@ export GBRAIN_GITOLITE_ADMIN_SSH_KEY="$HOME/.gbrain/ssh/gbrain-admin"
 gbrain provision list "$SLUG" --json
 ```
 
-`pull-sync.sh` 周期运行 `gbrain gitolite-sync`，包含每轮末尾的设备清扫，默认 `GBRAIN_DEVICE_STALE_DAYS=90`。为暂停发布，可清空 Netlive 各节点的 `NLC_GBRAIN_URL` 并重启；恢复时使用原 URL、密钥和数据卷。[同步循环](assets/pull-sync.sh) · [开通及返回码](../../src/commands/provision-endpoint.ts)
+`pull-sync.sh` 周期运行 `gbrain gitolite-sync`，包含每轮末尾的设备清扫，默认 `GBRAIN_DEVICE_STALE_DAYS=90`。为暂停发布，可清空 Netlive 各节点的 `NLC_GBRAIN_URL` 并重启；恢复时使用原 URL、密钥和部署数据目录。[同步循环](assets/pull-sync.sh) · [开通及返回码](../../src/commands/provision-endpoint.ts)

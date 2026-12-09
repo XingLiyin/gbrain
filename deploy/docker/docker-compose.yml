@@ -9,10 +9,19 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?设置 POSTGRES_PASSWORD}
       POSTGRES_DB: gbrain
     volumes:
-      - pgdata:/var/lib/postgresql/data
+      - ./data/pgdata:/var/lib/postgresql/data
     restart: unless-stopped
 
   brain:
+    # 空的宿主绑定目录由 root 创建；Gitolite 和同步器分别以 git、gbrain 身份写入。
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        chown git:git /home/git
+        chown gbrain:gbrain /srv/gbrain-checkouts /home/gbrain/.gbrain
+        chmod 700 /home/git /srv/gbrain-checkouts /home/gbrain/.gbrain
+        exec /entrypoint.sh
     image: gbrain-server:latest
     depends_on: [db]
     environment:
@@ -26,14 +35,8 @@ services:
       - "${GBRAIN_GITOLITE_PUBLIC_PORT:-2222}:22"
       - "3001:3001"   # gbrain serve --http(MCP)
     volumes:
-      - git-home:/home/git          # gitolite 活状态(conf/keydir/authorized_keys)+ 裸仓
-      - checkouts:/srv/gbrain-checkouts
-      - gbrain-home:/home/gbrain/.gbrain
+      - ./data/git-home:/home/git          # gitolite 活状态(conf/keydir/authorized_keys)+ 裸仓
+      - ./data/checkouts:/srv/gbrain-checkouts
+      - ./data/gbrain-home:/home/gbrain/.gbrain
       - ./bootstrap:/bootstrap:ro   # 放 admin.pub
     restart: unless-stopped
-
-volumes:
-  pgdata:
-  git-home:
-  checkouts:
-  gbrain-home:

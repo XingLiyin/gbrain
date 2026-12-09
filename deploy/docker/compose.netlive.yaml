@@ -1,0 +1,53 @@
+services:
+  db:
+    image: gbrain-pg:18-pgvector
+    pull_policy: never
+    environment:
+      POSTGRES_DB: gbrain
+      POSTGRES_USER: gbrain
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}"
+    volumes:
+      - ./data/pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U gbrain -d gbrain"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+  brain:
+    # 空的宿主绑定目录由 root 创建；Gitolite 和同步器分别以 git、gbrain 身份写入。
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        chown git:git /home/git
+        chown gbrain:gbrain /srv/gbrain-checkouts /home/gbrain/.gbrain
+        chmod 700 /home/git /srv/gbrain-checkouts /home/gbrain/.gbrain
+        exec /entrypoint.sh
+    image: gbrain-server:0.60.824.0-netlive.20261208
+    pull_policy: never
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: "postgres://gbrain:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@db:5432/gbrain?sslmode=disable"
+      GBRAIN_PUBLIC_URL: "${GBRAIN_PUBLIC_URL:?set GBRAIN_PUBLIC_URL}"
+      GBRAIN_COWORK_AUTHORITY_URL: "${GBRAIN_COWORK_AUTHORITY_URL:?set GBRAIN_COWORK_AUTHORITY_URL}"
+      GBRAIN_GITOLITE_PUBLIC_HOST: "${GBRAIN_GITOLITE_PUBLIC_HOST:?set public Git host}"
+      GBRAIN_GITOLITE_PUBLIC_PORT: "${GBRAIN_GITOLITE_PUBLIC_PORT:-2222}"
+      GBRAIN_EMBEDDING_MODEL: "${GBRAIN_EMBEDDING_MODEL:-ollama:bge-m3}"
+      GBRAIN_EMBEDDING_DIMENSIONS: "${GBRAIN_EMBEDDING_DIMENSIONS:-1024}"
+      OLLAMA_BASE_URL: "${OLLAMA_BASE_URL:?set OLLAMA_BASE_URL}"
+      PULL_SYNC_INTERVAL: "120"
+    ports:
+      - "${GBRAIN_GITOLITE_PUBLIC_PORT:-2222}:22"
+      - "127.0.0.1:${GBRAIN_HTTP_PORT:-3001}:3001"
+    volumes:
+      - ./data/git-home:/home/git
+      - ./data/checkouts:/srv/gbrain-checkouts
+      - ./data/gbrain-home:/home/gbrain/.gbrain
+      - ./bootstrap:/bootstrap:ro
+      - ./hostkeys/ssh_host_ed25519_key:/etc/ssh/ssh_host_ed25519_key:ro
+      - ./hostkeys/ssh_host_ed25519_key.pub:/etc/ssh/ssh_host_ed25519_key.pub:ro
+    restart: unless-stopped
