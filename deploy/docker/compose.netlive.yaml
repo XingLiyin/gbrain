@@ -25,7 +25,7 @@ services:
         chown gbrain:gbrain /srv/gbrain-checkouts /home/gbrain/.gbrain
         chmod 700 /home/git /srv/gbrain-checkouts /home/gbrain/.gbrain
         exec /entrypoint.sh
-    image: gbrain-server:0.60.824.0-netlive.20261208
+    image: gbrain-server:0.60.824.0-netlive.20261208-substrate
     pull_policy: never
     depends_on:
       db:
@@ -33,7 +33,7 @@ services:
     environment:
       DATABASE_URL: "postgres://gbrain:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@db:5432/gbrain?sslmode=disable"
       GBRAIN_PUBLIC_URL: "${GBRAIN_PUBLIC_URL:?set GBRAIN_PUBLIC_URL}"
-      GBRAIN_COWORK_AUTHORITY_URL: "${GBRAIN_COWORK_AUTHORITY_URL:?set GBRAIN_COWORK_AUTHORITY_URL}"
+      NLC_SUBSTRATE_BASE_URL: "${NLC_SUBSTRATE_BASE_URL:?set NLC_SUBSTRATE_BASE_URL}"
       GBRAIN_GITOLITE_PUBLIC_HOST: "${GBRAIN_GITOLITE_PUBLIC_HOST:?set public Git host}"
       GBRAIN_GITOLITE_PUBLIC_PORT: "${GBRAIN_GITOLITE_PUBLIC_PORT:-2222}"
       GBRAIN_EMBEDDING_MODEL: "${GBRAIN_EMBEDDING_MODEL:-ollama:bge-m3}"

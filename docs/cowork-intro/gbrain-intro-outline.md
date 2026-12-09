@@ -12,7 +12,7 @@
 
 | 环节 | 当前行为 |
 | --- | --- |
-| 开通 | 用户在已获授权的 Cowork 中打开带工作区的会话。Netlive 后端携用户 JWT、`user_id`、`cowork_id`、`device_id` 和设备公钥调用 `POST /api/provision`。gbrain 通过 `GBRAIN_COWORK_AUTHORITY_URL` 回查 Netlive 的 `knowledge-identity` 接口，桌面和云端都需要可达。 |
+| 开通 | 用户在已获授权的 Cowork 中打开带工作区的会话。Netlive 后端携用户 JWT、`user_id`、`cowork_id`、`device_id` 和设备公钥调用 `POST /api/provision`。gbrain 通过 `NLC_SUBSTRATE_BASE_URL` 调用 Substrate 的用户授权清单，以已验证 JWT 的 `surrogate_id` 核对身份，并要求清单中的 `agentId` 精确匹配 `cowork_id`。桌面和云端遵循同一规则。 |
 | 身份与设备 | gbrain 按 `(business_user_id, cowork_id)` 唯一登记并分配稳定的 `slug`。同一用户在两个 Cowork 有两个 slug；同一组合下桌面和云端分别登记设备。`tenant_id` 用于 ctx-weft 执行上下文。重复开通同一设备会保留 OAuth client ID 并轮换 secret。 |
 | 工作区发布 | 桌面后端从本地工作区读取文件。云端后端通过独立文件服务枚举和读取文件，多节点共享发布身份并用租约协调。两端将允许发布的文件和会话页写入镜像，Keeper 可用当前 Cowork 的模型生成 `_state.md`。 |
 | Git 传输 | 发布端校验开通响应中的 SSH 主机公钥，按 `git_host` 和 `git_port` 将镜像的 `main` 推到 `ws/<slug>/<wsid>`。部署示例在同一 IP 将服务器 `2222` 映射到容器 `22`。 |

@@ -713,7 +713,7 @@ footer {
           <div class="pstep nd" data-d="b-prov1" tabindex="0" role="button"><b>① Netlive 会话</b><span>检查用户身份、Cowork 和工作区</span></div>
           <div class="pstep nd" data-d="b-prov2" tabindex="0" role="button"><b>② 确认设备身份</b><span>桌面与云端分别登记发布设备</span></div>
           <div class="pstep nd" data-d="b-prov3" tabindex="0" role="button"><b>③ 调开通 API</b><span>JWT、用户、Cowork、设备与公钥</span></div>
-          <div class="pstep nd" data-d="b-provapi" tabindex="0" role="button"><b>④ 授权回查与登记</b><span>查知识身份 → 分配 slug → 登记设备</span></div>
+          <div class="pstep nd" data-d="b-provapi" tabindex="0" role="button"><b>④ 授权回查与登记</b><span>核对 Substrate 授权 → 分配 slug → 登记设备</span></div>
           <div class="pstep nd" data-d="b-prov5" tabindex="0" role="button"><b>⑤ 保存设备绑定</b><span>加密保存凭据，记录 SSH 主机公钥</span></div>
         </div>
       </div>
@@ -954,7 +954,7 @@ const DETAILS = {
   "b-prov1": {
     "tag": "图二 · Netlive Cowork",
     "title": "验证 Netlive 会话",
-    "html": "<p>打开已授权 Cowork 中带工作区的会话后，宿主才能定位发布上下文并获取用户 JWT。桌面和云端都需访问统一成员回查服务。</p>"
+    "html": "<p>打开已授权 Cowork 中带工作区的会话后，宿主才能定位发布上下文并获取用户 JWT。桌面和云端分别携用户 JWT 请求 gbrain，由 gbrain 访问 Substrate。</p>"
   },
   "b-prov2": {
     "tag": "图二 · Netlive Cowork",
@@ -969,7 +969,7 @@ const DETAILS = {
   "b-provapi": {
     "tag": "图二 · Netlive Cowork",
     "title": "成员回查和设备登记",
-    "html": "<p>gbrain 向 GBRAIN_COWORK_AUTHORITY_URL 下的 /api/v1/coworks/{cowork_id}/knowledge-identity 核对用户与 Cowork。匹配后登记 slug、公钥和 OAuth client。相同设备重新开通会轮换 secret。</p>"
+    "html": "<p>gbrain 向 NLC_SUBSTRATE_BASE_URL 的 /api/me/agents 发送该 JWT，核对令牌的 surrogate_id 与请求用户，并检查授权清单是否包含目标 Cowork。匹配后登记 slug、公钥和 OAuth client。相同设备重新开通会轮换 secret。</p>"
   },
   "b-prov5": {
     "tag": "图二 · Netlive Cowork",
@@ -1004,7 +1004,7 @@ const DETAILS = {
   "b-trust": {
     "tag": "图二 · Netlive Cowork",
     "title": "三种身份检查",
-    "html": "<p>Netlive 网关核验用户可进入该 Cowork，Gitolite 验设备 SSH 钥，MCP 验 OAuth 令牌和 source 权限。需要立即停用设备时，应同时处理 OAuth 与 SSH 凭据。</p>"
+    "html": "<p>gbrain 向 Substrate 核验用户可进入该 Cowork，Gitolite 验设备 SSH 钥，MCP 验 OAuth 令牌和 source 权限。需要立即停用设备时，应同时处理 OAuth 与 SSH 凭据。</p>"
   },
   "b-failover": {
     "tag": "图二 · Netlive Cowork",

@@ -3,10 +3,13 @@
 Requires Python 3, Docker, git and OpenSSH. Build the appliance first:
 docker build -t gbrain-server:netlive-sync-check -f deploy/docker/Dockerfile .
 Set GBRAIN_TEST_POSTGRES_IMAGE to a local Postgres image with pgvector.
-Only the Netlive authorization service is a fixture. Gitolite, Postgres, gbrain
+Only Substrate is a fixture. Gitolite, Postgres, gbrain
 OAuth, MCP, and the indexing process all use their production implementations.
 """
 
+import base64
+import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
@@ -22,17 +25,43 @@ from urllib.request import Request, urlopen
 
 APP = os.getenv("GBRAIN_TEST_IMAGE", "gbrain-server:netlive-sync-check")
 PG = os.getenv("GBRAIN_TEST_POSTGRES_IMAGE", "gbrain-pg:18-pgvector")
-AUTH = r"""
-use strict; use IO::Socket::INET;
+SUBSTRATE = r"""
+use strict;
+use IO::Socket::INET;
 my $server = IO::Socket::INET->new(LocalPort=>8080, Listen=>16, ReuseAddr=>1) or die;
-while (my $c=$server->accept()) {
-  my $first=<$c> // ''; my ($cowork)=$first=~m{^GET /api/v1/coworks/(alpha|beta)/knowledge-identity HTTP/};
-  my $user=''; while(my $line=<$c>){last if $line eq "\r\n"; $user=$1 if $line=~/^Authorization: Bearer (alice|bob)\s*$/i;}
-  my $ok=$user && $cowork && ($user eq 'alice' || $cowork eq 'alpha');
-  my $body=$ok ? qq({"user_id":"$user","cowork_id":"$cowork"}) : '{}';
-  print $c 'HTTP/1.1 ',($ok ? '200 OK' : '403 Forbidden'),"\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: ",length($body),"\r\n\r\n",$body; close $c;
+while (my $c = $server->accept()) {
+  my $line = <$c> // '';
+  my ($path) = $line =~ m{^GET (\S+) HTTP/};
+  my $auth = '';
+  while (my $h = <$c>) {
+    last if $h eq "\r\n";
+    $auth = $1 if $h =~ /^Authorization: Bearer (\S+)\s*$/i;
+  }
+  my ($status, $body) = ('404 Not Found', '');
+  if ($path eq '/substrate/api/me/agents') {
+    if ($auth eq $ENV{ALICE_TOKEN} || $auth eq $ENV{BOB_TOKEN}) {
+      $status = '200 OK';
+      $body = $auth eq $ENV{ALICE_TOKEN}
+        ? '[{"agentId":"alpha","version":1},{"agentId":"beta","version":1}]'
+        : '[{"agentId":"alpha","version":1}]';
+    } else {
+      $status = '401 Unauthorized';
+    }
+  }
+  print $c "HTTP/1.1 $status\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: ",length($body),"\r\n\r\n",$body;
+  close $c;
 }
 """
+
+
+def fixture_token(user, key):
+    def b64(data):
+        return base64.urlsafe_b64encode(data).rstrip(b"=")
+
+    header = b64(b'{"alg":"HS256","typ":"JWT"}')
+    claims = b64(json.dumps({"surrogate_id": user, "exp": int(time.time()) + 3600}).encode())
+    signed = header + b"." + claims
+    return (signed + b"." + b64(hmac.digest(key, signed, hashlib.sha256))).decode()
 
 
 def command(args, *, cwd=None, env=None, check=True):
@@ -142,6 +171,8 @@ def read_page(base, token, source):
 def verify(root, prefix):
     app, pg, auth = (prefix + "-" + name for name in ("brain", "db", "auth"))
     password = secrets.token_hex(24)
+    jwt_key = secrets.token_bytes(32)
+    tokens = {user: fixture_token(user, jwt_key) for user in ("alice", "bob")}
     http, ssh = port(), port()
     assert http != ssh
     base = f"http://127.0.0.1:{http}"
@@ -185,7 +216,8 @@ def verify(root, prefix):
                 PG,
             ],
         )
-        launch(auth, "authority", ["--entrypoint", "perl", APP, "-e", AUTH])
+        launch(auth, "substrate", ["-e", "ALICE_TOKEN=" + tokens["alice"], "-e", "BOB_TOKEN=" + tokens["bob"],
+                                   "--entrypoint", "perl", APP, "-e", SUBSTRATE])
         for _ in range(60):
             if (
                 command(
@@ -208,7 +240,7 @@ def verify(root, prefix):
                 "-e",
                 f"DATABASE_URL=postgres://gbrain:{password}@db:5432/gbrain?sslmode=disable",
                 "-e",
-                "GBRAIN_COWORK_AUTHORITY_URL=http://authority:8080",
+                "NLC_SUBSTRATE_BASE_URL=http://substrate:8080/substrate/api/",
                 "-e",
                 "GBRAIN_PUBLIC_URL=" + base,
                 "-e",
@@ -239,7 +271,7 @@ def verify(root, prefix):
         def provision(user, cowork, path, bearer):
             return request(
                 base + "/api/provision",
-                bearer,
+                tokens.get(bearer, bearer),
                 dict(
                     user_id=user,
                     cowork_id=cowork,
@@ -253,7 +285,7 @@ def verify(root, prefix):
                 base
                 + "/api/provision/workspace-status?"
                 + urlencode(dict(cowork_id=cowork, wsid=ws)),
-                user,
+                tokens[user],
             )
 
         records = []
@@ -281,7 +313,7 @@ def verify(root, prefix):
                 assert provision(user, cowork, path, None)[0] == 401
                 assert provision("bob", cowork, path, "alice")[0] == 403
                 assert provision("bob", "beta", path, "bob")[0] == 403
-                assert provision(user, cowork, path, "unknown")[0] == 403
+                assert provision(user, cowork, path, "unknown")[0] == 401
             known = root / (ws + ".hosts")
             known.write_text(f"[127.0.0.1]:{ssh} " + cfg["server_host_key"] + "\n")
             env = dict(
@@ -383,7 +415,8 @@ def verify(root, prefix):
         )
         assert pack["name"] == "cowork-workspace"
         docker("stop", "-t", "1", auth)
-        assert provision("alice", "alpha", path, "alice")[0] == 403
+        assert provision("alice", "alpha", path, "alice")[0] == 503
+        assert status("alice", "alpha", "local-one")[0] == 503
         print(
             "Index SHA, MCP content, foreign MCP reads, workspace status, and foreign Git reads/writes verified",
             flush=True,

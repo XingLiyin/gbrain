@@ -1,19 +1,5 @@
-/**
- * `POST /api/provision` — netcowork 内省自动开通(cowork M4a,spec §2).
- *
- * gbrain 服务端收敛的开通面:桌面端登录后拿着 netcowork 的 JWT 直接换开通
- * (无需运营者手跑 `gbrain provision` CLI)。信任根 = netcowork 登录 —— 内省
- * 拒 → 开通拒(账号被封禁的唯一正门)。
- *
- * 复用 T1 的核心(`runProvisionCore` + `ProvisionRegistry`):本模块只做
- * ①内省 netcowork 身份 ②校验 body ③把 pubkey 落一个临时文件 ④调核心。
- * `registerProvisionRoute` 独立于 `runServeHttp` 可单测(依赖全部注入,
- * express app 由调用方传入)——见 test/provision-endpoint.test.ts 顶部注释:
- * 完整 runServeHttp 难以在进程内单测(见 test/sources-webhook.test.ts),
- * 所以这里走"纯函数 + 可注入依赖的路由挂载器"这一套既有约定
- * (test/admin-agents-spend.test.ts 的 queryAgentClientSpend 同款套路)。
- */
 import type { Express, Request, Response as ExpressResponse } from 'express';
+import { authorizeSubstrateCowork, type CoworkAuthorization } from './substrate-authorization.ts';
 import express from 'express';
 import rateLimit from 'express-rate-limit';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -32,84 +18,6 @@ import {
  *  unbounded TEXT) — truncate rather than reject so a long name never turns
  *  an otherwise-valid open-provision request into a 400. */
 const DEVICE_NAME_MAX_LEN = 64;
-
-// ── env resolution ──────────────────────────────────────────────────────────
-
-/**
- * `GBRAIN_NETCOWORK_BASE_URL` gates the whole endpoint's existence: unset →
- * the deployment hasn't opted into self-service open-provisioning, and
- * `registerProvisionRoute` simply doesn't mount the route (spec §2: "部署未
- * 开启开通面=不存在" — a bare Express 404, not a 404 body we craft).
- */
-export function resolveNetcoworkBaseUrl(env: NodeJS.ProcessEnv = process.env): string | undefined {
-  const raw = env.GBRAIN_NETCOWORK_BASE_URL;
-  if (!raw) return undefined;
-  const trimmed = raw.trim().replace(/\/+$/, '');
-  return trimmed.length > 0 ? trimmed : undefined;
-}
-
-// ── netcowork introspection ─────────────────────────────────────────────────
-
-export interface NetcoworkUser {
-  id: string;
-  username: string;
-}
-
-/**
- * `GET <baseUrl>/api/auth/me` with the caller's bearer token. Per brief:
- * non-200 OR any network/timeout error is uniformly "unauthorized" — this
- * function does NOT distinguish revoked-token / netcowork-unreachable /
- * malformed-response to the caller (that distinction has no actionable
- * difference at the open-provision boundary, and NOT distinguishing avoids
- * leaking netcowork's internal state to an unauthenticated prober).
- *
- * Response body shape: cowork's electron/lib/auth.js never actually parses
- * the /api/auth/me body (it only checks `r.status`), so there is no in-repo
- * consumer pinning the wire shape. The one place a netcowork user object DOES
- * flow through cowork (the OAuth token exchange's `data.user`, saved verbatim
- * as the desktop session) is a FLAT `{id, username, role}` object (see
- * electron/lib/auth.js's `DEV_USER` shape + `startLogin`'s `saveSession`) —
- * not wrapped under a `user` key. This function expects that flat shape, with
- * a defensive fallback to `body.user` in case a real deployment nests it —
- * costs nothing and the flat case is checked first.
- */
-export async function introspectNetcoworkUser(
-  baseUrl: string,
-  bearerToken: string,
-  fetchImpl: typeof fetch = fetch,
-  timeoutMs = 5000,
-): Promise<NetcoworkUser | null> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  let res: Response;
-  try {
-    res = await fetchImpl(`${baseUrl}/api/auth/me`, {
-      headers: { Authorization: `Bearer ${bearerToken}` },
-      signal: controller.signal,
-    });
-  } catch {
-    // Network error, DNS failure, TLS failure, or AbortController timeout —
-    // all collapse to "unauthorized" per brief (no network-vs-auth distinction).
-    return null;
-  } finally {
-    clearTimeout(timer);
-  }
-  if (res.status !== 200) return null;
-  let body: unknown;
-  try {
-    body = await res.json();
-  } catch {
-    return null;
-  }
-  if (typeof body !== 'object' || body === null) return null;
-  const flat = body as Record<string, unknown>;
-  const nested = (typeof flat.user === 'object' && flat.user !== null) ? flat.user as Record<string, unknown> : null;
-  const source = flat.id != null ? flat : (nested ?? flat);
-  const id = source.id;
-  const username = source.username;
-  if (id == null || typeof username !== 'string' || username.length === 0) return null;
-  return { id: String(id), username };
-}
 
 // ── body validation ─────────────────────────────────────────────────────────
 
@@ -156,13 +64,13 @@ export function validateProvisionBody(raw: unknown): ProvisionBodyValidation {
 
 export interface ProvisionRouteDeps {
   /** Undefined/empty → route is not mounted at all (spec §2: 404). */
-  netcoworkBaseUrl: string | undefined;
-  coworkAuthorityUrl?: string;
+  substrateBaseUrl?: string;
   fetchImpl?: typeof fetch;
-  introspectTimeoutMs?: number;
-  registry: { resolveSlug(netcoworkUserId: string, username: string): Promise<string>;
-    indexedWorkspace?(userId: string, coworkId: string, wsid: string): Promise<string | null>;
-    resolveCoworkSlug?(userId: string, coworkId: string, username: string): Promise<string> };
+  authorizationTimeoutMs?: number;
+  registry: {
+    indexedWorkspace(userId: string, coworkId: string, wsid: string): Promise<string | null>;
+    resolveCoworkSlug(userId: string, coworkId: string, username: string): Promise<string>;
+  };
   clientOps: ProvisionClientOps;
   sourceOps: ProvisionSourceOps;
   registryOps: ProvisionRegistryOps;
@@ -196,55 +104,16 @@ export interface ProvisionResponseBody {
   server_host_key: string | null;
 }
 
-async function verifyCowork(base: string, token: string, cowork: string, fetcher: typeof fetch,
-                            timeout: number): Promise<NetcoworkUser | null> {
-  try {
-    const url = base.replace(/\/+$/, '') + '/api/v1/coworks/' + encodeURIComponent(cowork) + '/knowledge-identity';
-    const response = await fetcher(url, { headers: { Authorization: 'Bearer ' + token },
-      redirect: 'error', signal: AbortSignal.timeout(timeout) });
-    if (!response.ok) return null;
-    const who = await response.json();
-    return who.cowork_id === cowork && typeof who.user_id === 'string' && who.user_id
-      ? { id: who.user_id, username: who.user_id } : null;
-  } catch { return null; }
+function deny(res: ExpressResponse, result: Exclude<CoworkAuthorization, { status: 200 }>) {
+  const errors = { 400: 'invalid_cowork', 401: 'unauthorized', 403: 'cowork_access_denied', 503: 'substrate_unavailable' };
+  res.status(result.status).json({ error: errors[result.status] });
 }
 
-async function handleProvisionRequest(req: Request, res: ExpressResponse, deps: ProvisionRouteDeps): Promise<void> {
-  const authHeader = req.headers.authorization ?? '';
-  const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice('Bearer '.length).trim() : '';
-  if (!bearerToken) {
-    res.status(401).json({ error: 'unauthorized' });
-    return;
-  }
-
-  const scoped = Boolean(deps.coworkAuthorityUrl);
-  if (!scoped && req.body && Object.hasOwn(req.body, 'cowork_id')) {
-    res.sendStatus(404);
-    return;
-  }
-  const coworkId = req.body?.cowork_id;
-  if (scoped && (typeof coworkId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(coworkId))) {
-    res.status(400).json({ error: 'invalid_cowork' });
-    return;
-  }
-  const baseUrl = scoped ? deps.coworkAuthorityUrl : deps.netcoworkBaseUrl;
-  if (!baseUrl) {
-    res.status(404).end();
-    return;
-  }
-  const fetcher = deps.fetchImpl ?? fetch;
-  const timeout = deps.introspectTimeoutMs ?? 5000;
-  const user = scoped
-    ? await verifyCowork(baseUrl, bearerToken, coworkId, fetcher, timeout)
-    : await introspectNetcoworkUser(baseUrl, bearerToken, fetcher, timeout);
-  if (scoped && (!user || req.body.user_id !== user.id || !deps.registry.resolveCoworkSlug)) {
-    res.status(403).json({ error: 'cowork_access_denied' });
-    return;
-  }
-  if (!user) {
-    res.status(401).json({ error: 'unauthorized' });
-    return;
-  }
+async function handleProvisionRequest(req: Request, res: ExpressResponse, deps: ProvisionRouteDeps, base: string): Promise<void> {
+  const auth = await authorizeSubstrateCowork(base, req.headers.authorization, req.body?.cowork_id,
+    { expectedUser: req.body?.user_id ?? '', fetchImpl: deps.fetchImpl, timeoutMs: deps.authorizationTimeoutMs });
+  if (auth.status !== 200) { deny(res, auth); return; }
+  const { userId, coworkId } = auth;
 
   const validation = validateProvisionBody(req.body);
   if (!validation.ok) {
@@ -262,9 +131,7 @@ async function handleProvisionRequest(req: Request, res: ExpressResponse, deps: 
   try {
     writeFileSync(pubkeyPath, pubkey + '\n');
 
-    const slug = scoped
-      ? await deps.registry.resolveCoworkSlug!(user.id, coworkId, user.username)
-      : await deps.registry.resolveSlug(user.id, user.username);
+    const slug = await deps.registry.resolveCoworkSlug(userId, coworkId, userId);
 
     const report = await runProvisionCore(
       {
@@ -295,7 +162,7 @@ async function handleProvisionRequest(req: Request, res: ExpressResponse, deps: 
       client_secret: report.config.client_secret,
       server_host_key: report.config.server_host_key,
     };
-    res.status(200).json(scoped ? { ...body, user_id: user.id, cowork_id: coworkId } : body);
+    res.status(200).json({ ...body, user_id: userId, cowork_id: coworkId });
   } catch (e) {
     // secret 永不入日志: log only the error message/type, never the request
     // body or the response payload (which may carry a freshly rotated secret).
@@ -308,7 +175,7 @@ async function handleProvisionRequest(req: Request, res: ExpressResponse, deps: 
 }
 
 /**
- * Mount `POST /api/provision` on `app`, gated on `deps.netcoworkBaseUrl` being
+ * Mount `POST /api/provision` on `app`, gated on `deps.substrateBaseUrl` being
  * set. When unset, this is a no-op — the route simply does not exist, so
  * Express's default handler answers with its ordinary 404 (spec §2: "部署未
  * 开启开通面=不存在", not a synthesized 404 body).
@@ -321,7 +188,8 @@ async function handleProvisionRequest(req: Request, res: ExpressResponse, deps: 
  * token minting or vice versa.
  */
 export function registerProvisionRoute(app: Express, deps: ProvisionRouteDeps): void {
-  if (!deps.netcoworkBaseUrl && !deps.coworkAuthorityUrl) return;
+  const base = deps.substrateBaseUrl;
+  if (!base) return;
 
   const limiter = rateLimit({
     windowMs: deps.rateLimit?.windowMs ?? 15 * 60 * 1000,
@@ -331,27 +199,22 @@ export function registerProvisionRoute(app: Express, deps: ProvisionRouteDeps): 
     message: { error: 'too_many_requests', error_description: 'Rate limit exceeded. Try again later.' },
   });
 
-  if (deps.coworkAuthorityUrl && deps.registry.indexedWorkspace) {
-    const authority = deps.coworkAuthorityUrl;
-    app.get('/api/provision/workspace-status', async (req, res) => {
-      const token = req.headers.authorization?.match(/^Bearer (.+)$/i)?.[1];
-      const { cowork_id, wsid } = req.query;
-      if (!token || typeof cowork_id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(cowork_id)
-          || typeof wsid !== 'string' || !/^[a-z0-9][a-z0-9-]{0,21}$/.test(wsid)) {
-        res.sendStatus(400); return;
-      }
-      const who = await verifyCowork(authority, token, cowork_id, deps.fetchImpl ?? fetch,
-                                     deps.introspectTimeoutMs ?? 5000);
-      if (!who) { res.sendStatus(403); return; }
-      const indexed = await deps.registry.indexedWorkspace!(who.id, cowork_id, wsid);
-      res.json({ user_id: who.id, cowork_id, indexed_commit: indexed,
-        git_host: deps.hostLabel, git_port: deps.gitPort });
-    });
-  }
+  app.get('/api/provision/workspace-status', async (req, res) => {
+    const { cowork_id, wsid } = req.query;
+    if (typeof wsid !== 'string' || !/^[a-z0-9][a-z0-9-]{0,21}$/.test(wsid)) {
+      res.sendStatus(400); return;
+    }
+    const auth = await authorizeSubstrateCowork(base, req.headers.authorization, cowork_id,
+      { fetchImpl: deps.fetchImpl, timeoutMs: deps.authorizationTimeoutMs });
+    if (auth.status !== 200) { deny(res, auth); return; }
+    const indexed = await deps.registry.indexedWorkspace(auth.userId, auth.coworkId, wsid);
+    res.json({ user_id: auth.userId, cowork_id: auth.coworkId, indexed_commit: indexed,
+      git_host: deps.hostLabel, git_port: deps.gitPort });
+  });
   // HTTP requests share the gitolite-admin checkout. Serialize its mutations in this serving process.
   let pending: Promise<void> = Promise.resolve();
   app.post('/api/provision', limiter, express.json(), (req, res) => {
-    pending = pending.then(() => handleProvisionRequest(req, res, deps)).catch(() => {
+    pending = pending.then(() => handleProvisionRequest(req, res, deps, base)).catch(() => {
       if (!res.headersSent) res.sendStatus(500);
     });
   });

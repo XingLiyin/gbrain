@@ -25,7 +25,7 @@
 
 **③ 工作区按业务身份组合隔离。** `parseGitoliteInfo` 发现 `ws/<slug>/<wsid>`，`repoToSourceId` 映射为 `ws-<slug>-<wsid>`。`slug` 是 `user_id + cowork_id` 在 gbrain 的稳定登记值。发现工作区 source 时，`grantWorkspaceRead` 已会为同一组合下有效设备补读权。现有发现器、ACL 和自动授予逻辑都没有团队源分支。[同步器](../../../src/commands/gitolite-sync.ts) · [注册表](../../../src/core/provision-registry.ts)
 
-应用容器包括 gbrain、Gitolite 与 sshd；PostgreSQL/pgvector 单独部署。桌面和云端均经 Netlive 网关回查 Cowork 资格。
+应用容器包括 gbrain、Gitolite 与 sshd；PostgreSQL/pgvector 单独部署。桌面和云端直接向 gbrain 申请开通，由 gbrain 向 Substrate 核对 Cowork 资格。
 
 ---
 

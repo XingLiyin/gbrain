@@ -1,6 +1,7 @@
 import { homedir } from 'node:os';
 import { join as pathJoin } from 'node:path';
-import { registerProvisionRoute, resolveNetcoworkBaseUrl } from './provision-endpoint.ts';
+import { registerProvisionRoute } from './provision-endpoint.ts';
+import { resolveSubstrateBaseUrl } from './substrate-authorization.ts';
 import { ProvisionRegistry } from '../core/provision-registry.ts';
 import { provisionOperations, publicGitEndpoint } from './provision.ts';
 import type { Express } from 'express';
@@ -9,24 +10,23 @@ import type { GBrainOAuthProvider } from '../core/oauth-provider.ts';
 import { sqlQueryForEngine, type SqlQuery } from '../core/sql-query.ts';
 
 export function coworkDeviceActivity(sql: SqlQuery) {
-  if (!process.env.GBRAIN_COWORK_AUTHORITY_URL && !resolveNetcoworkBaseUrl(process.env)) return undefined;
+  if (!resolveSubstrateBaseUrl()) return undefined;
   const registry = new ProvisionRegistry({ sql });
   return (id: string) => registry.recordClientActivity(id);
 }
 
 export function mountCoworkProvision(app: Express, engine: BrainEngine, oauthProvider: GBrainOAuthProvider,
   publicUrl: string | undefined, oauthTokenRateLimit: { windowMs: number; max: number }): void {
-  if (!process.env.GBRAIN_COWORK_AUTHORITY_URL && !resolveNetcoworkBaseUrl(process.env)) return;
+  const substrateBaseUrl = resolveSubstrateBaseUrl();
+  if (!substrateBaseUrl) return;
   const sql = sqlQueryForEngine(engine);
-  const netcoworkBaseUrl = resolveNetcoworkBaseUrl(process.env);
   const provisionRegistry = new ProvisionRegistry({ sql });
   const provisionHost = process.env.GBRAIN_GITOLITE_HOST || 'git@localhost';
   const provisionAdminKey = process.env.GBRAIN_GITOLITE_ADMIN_SSH_KEY
     || pathJoin(homedir(), '.ssh', 'gbrain-admin');
 
   registerProvisionRoute(app, {
-    netcoworkBaseUrl,
-    coworkAuthorityUrl: process.env.GBRAIN_COWORK_AUTHORITY_URL,
+    substrateBaseUrl,
     registry: provisionRegistry,
     ...provisionOperations(engine, oauthProvider, provisionRegistry),
     ...publicGitEndpoint(provisionHost),

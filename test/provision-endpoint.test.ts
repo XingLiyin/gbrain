@@ -1,18 +1,3 @@
-// cowork M4 Task 2: `POST /api/provision` — netcowork 内省自动开通(spec §2).
-//
-// registerProvisionRoute() is a standalone Express-route wirer (deps injected,
-// same stub shape as test/provision.test.ts's ProvisionClientOps/
-// ProvisionSourceOps/ProvisionRegistryOps) so this test spins a bare `express()`
-// app + real HTTP listener WITHOUT bringing up runServeHttp/a real database —
-// mirrors provision.test.ts's no-DB stub approach for the provision core, and
-// test/admin-agents-spend.test.ts's "extract the pure/testable seam" convention
-// noted in test/sources-webhook.test.ts (full runServeHttp is hard to invoke
-// in-process; DB-backed E2E is a separate, DATABASE_URL-gated wave).
-//
-// Fake netcowork introspection server: Bun.serve() returning a fixed
-// /api/auth/me response (per brief). gitolite-admin: the same local bare-repo
-// fixture helper as test/provision.test.ts (git clone supports plain paths,
-// zero SSH).
 import { afterEach, describe, expect, test } from 'bun:test';
 import express from 'express';
 import { spawnSync } from 'node:child_process';
@@ -21,11 +6,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   registerProvisionRoute,
-  resolveNetcoworkBaseUrl,
-  introspectNetcoworkUser,
   validateProvisionBody,
   type ProvisionRouteDeps,
 } from '../src/commands/provision-endpoint.ts';
+import { authorizeSubstrateCowork, resolveSubstrateBaseUrl } from '../src/commands/substrate-authorization.ts';
+import { createHmac } from 'node:crypto';
 import type {
   ProvisionClientOps,
   ProvisionSourceOps,
@@ -77,32 +62,27 @@ function adminLsTree(bare: string): string[] {
 
 const PUBKEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeFakeFakeFakeFakeFakeFakeFakeFakeFakeFake alice@dev';
 
-/** Fake netcowork: serves a fixed /api/auth/me. Returns {url, close}. */
-type FakeNetcoworkResponse = { status: number; body?: unknown; delayMs?: number };
-function fakeNetcowork(opts: {
-  respond?: (token: string | null) => FakeNetcoworkResponse;
-} = {}): string {
-  const respond: (token: string | null) => FakeNetcoworkResponse = opts.respond ?? ((token) => {
-    if (token === 'good-jwt') return { status: 200, body: { id: 'nc-alice-1', username: 'Alice Example' } };
-    return { status: 401, body: { error: 'invalid_token' } };
-  });
+// Accept only the identical pre-issued test token; the production issuer is Substrate.
+function testToken(subject = 'alice', expires = Math.floor(Date.now() / 1000) + 600) {
+  const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
+  const parts = [encode({ alg: 'HS256' }), encode({ surrogate_id: subject, exp: expires })].join('.');
+  return parts + '.' + createHmac('sha256', 'fixture').update(parts).digest('base64url');
+}
+const GOOD = testToken();
+const BEARER = 'Bearer ' + GOOD;
+const scope = { user_id: 'alice', cowork_id: 'mobile' };
+
+function fakeSubstrate(): string {
   const server = Bun.serve({
     port: 0,
-    async fetch(req) {
-      const url = new URL(req.url);
-      if (url.pathname !== '/api/auth/me') return new Response('not found', { status: 404 });
-      const auth = req.headers.get('authorization') || '';
-      const token = auth.startsWith('Bearer ') ? auth.slice('Bearer '.length) : null;
-      const { status, body, delayMs } = respond(token);
-      if (delayMs) await new Promise(r => setTimeout(r, delayMs));
-      return new Response(body !== undefined ? JSON.stringify(body) : undefined, {
-        status,
-        headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
-      });
+    fetch(req) {
+      if (new URL(req.url).pathname !== '/api/me/agents') return new Response(null, { status: 404 });
+      if (req.headers.get('Authorization') !== BEARER) return new Response(null, { status: 401 });
+      return Response.json([{ agentId: scope.cowork_id, version: 1 }]);
     },
   });
   servers.push(server);
-  return `http://127.0.0.1:${server.port}`;
+  return 'http://127.0.0.1:' + server.port;
 }
 
 interface RecordedDevice {
@@ -120,7 +100,6 @@ function stubOps() {
   const devices: RecordedDevice[] = [];
   let nextClientId = 0;
   let nextSecret = 0;
-  const slugs = new Map<string, string>(); // netcoworkUserId -> slug
 
   const clientOps: ProvisionClientOps = {
     register: async (name, sourceId, federatedRead) => {
@@ -151,13 +130,8 @@ function stubOps() {
     },
   };
   const registry = {
-    resolveSlug: async (netcoworkUserId: string, username: string) => {
-      const existing = slugs.get(netcoworkUserId);
-      if (existing) return existing;
-      const base = username.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 6) || 'user';
-      slugs.set(netcoworkUserId, base);
-      return base;
-    },
+    resolveCoworkSlug: async () => 'scope1',
+    indexedWorkspace: async () => null,
   };
   return { clientOps, sourceOps, registryOps, registry, registered, rescoped, rotated, devices };
 }
@@ -166,10 +140,9 @@ function buildApp(root: string, deps: Partial<ProvisionRouteDeps> & { bare: stri
   const app = express();
   const st = stubOps();
   const fullDeps: ProvisionRouteDeps = {
-    netcoworkBaseUrl: deps.netcoworkBaseUrl,
-    coworkAuthorityUrl: deps.coworkAuthorityUrl,
+    substrateBaseUrl: deps.substrateBaseUrl,
     fetchImpl: deps.fetchImpl,
-    introspectTimeoutMs: deps.introspectTimeoutMs ?? 500,
+    authorizationTimeoutMs: deps.authorizationTimeoutMs ?? 500,
     registry: deps.registry ?? st.registry,
     clientOps: deps.clientOps ?? st.clientOps,
     sourceOps: deps.sourceOps ?? st.sourceOps,
@@ -200,16 +173,16 @@ async function listen(app: express.Express): Promise<string> {
 
 // ── unit tests for pure helpers ─────────────────────────────────────────────
 
-describe('resolveNetcoworkBaseUrl', () => {
+describe('resolveSubstrateBaseUrl', () => {
   test('unset/empty → undefined', () => {
-    expect(resolveNetcoworkBaseUrl({})).toBeUndefined();
-    expect(resolveNetcoworkBaseUrl({ GBRAIN_NETCOWORK_BASE_URL: '' })).toBeUndefined();
-    expect(resolveNetcoworkBaseUrl({ GBRAIN_NETCOWORK_BASE_URL: '   ' })).toBeUndefined();
+    expect(resolveSubstrateBaseUrl({})).toBeUndefined();
+    expect(resolveSubstrateBaseUrl({ NLC_SUBSTRATE_BASE_URL: '' })).toBeUndefined();
+    expect(resolveSubstrateBaseUrl({ NLC_SUBSTRATE_BASE_URL: '   ' })).toBeUndefined();
   });
 
   test('trims whitespace and trailing slash', () => {
-    expect(resolveNetcoworkBaseUrl({ GBRAIN_NETCOWORK_BASE_URL: ' https://nc.example.com/ ' }))
-      .toBe('https://nc.example.com');
+    expect(resolveSubstrateBaseUrl({ NLC_SUBSTRATE_BASE_URL: ' https://nc.example.com/prefix/api/ ' }))
+      .toBe('https://nc.example.com/prefix');
   });
 });
 
@@ -250,53 +223,83 @@ describe('validateProvisionBody', () => {
   });
 });
 
-describe('introspectNetcoworkUser', () => {
-  test('200 with valid user body resolves {id, username}', async () => {
-    const base = fakeNetcowork();
-    const user = await introspectNetcoworkUser(base, 'good-jwt');
-    expect(user).toEqual({ id: 'nc-alice-1', username: 'Alice Example' });
+describe('Substrate authorization', () => {
+  const root = 'https://substrate.test/deployment';
+  async function verify(response: Response, token = GOOD, expectedUser = 'alice') {
+    const calls: Request[] = [];
+    const fetchImpl = (async (input, init) => {
+      calls.push(new Request(input, init));
+      return response;
+    }) as typeof fetch;
+    const auth = await authorizeSubstrateCowork(root, 'Bearer ' + token, 'mobile', { expectedUser, fetchImpl });
+    return { auth, calls };
+  }
+
+  test('a listed Cowork authenticates and authorizes in one call', async () => {
+    const { auth, calls } = await verify(Response.json([{agentId: 'mobile'}]));
+    expect(auth).toEqual({status: 200, userId: 'alice', coworkId: 'mobile'});
+    expect(calls.map(r => r.url)).toEqual([root + '/api/me/agents']);
+    expect(calls[0].headers.get('authorization')).toBe(BEARER);
+    expect(calls[0].redirect).toBe('error');
   });
 
-  test('non-200 → null', async () => {
-    const base = fakeNetcowork();
-    const user = await introspectNetcoworkUser(base, 'bad-jwt');
-    expect(user).toBeNull();
+  test('an empty list or a different Cowork denies access after one request', async () => {
+    for (const grants of [[], [{agentId: 'other'}], [{agentId: 'mobile-extra'}]]) {
+      const { auth, calls } = await verify(Response.json(grants));
+      expect(auth).toEqual({status: 403});
+      expect(calls.map(r => r.url)).toEqual([root + '/api/me/agents']);
+    }
   });
 
-  test('network error (nothing listening) → null', async () => {
-    const user = await introspectNetcoworkUser('http://127.0.0.1:1', 'good-jwt');
-    expect(user).toBeNull();
+  test('invalid identities, upstream refusals and malformed grants fail after one request', async () => {
+    for (const [response, token, user, status] of [
+      [new Response(null, {status: 401}), GOOD, 'alice', 401],
+      [new Response(null, {status: 403}), GOOD, 'alice', 403],
+      [new Response(null, {status: 500}), GOOD, 'alice', 503],
+      [new Response('unexpected'), GOOD, 'alice', 503],
+      [Response.json([{}]), GOOD, 'alice', 503],
+      [Response.json([]), testToken(''), 'alice', 401],
+      [Response.json([]), testToken('alice', 1), 'alice', 401],
+      [Response.json([]), GOOD, 'bob', 403],
+    ] as const) {
+      const result = await verify(response, token, user);
+      expect(result.auth.status).toBe(status);
+      expect(result.calls).toHaveLength(1);
+    }
   });
 
-  test('timeout → null', async () => {
-    const base = fakeNetcowork({ respond: () => ({ status: 200, body: { id: '1', username: 'a' }, delayMs: 200 }) });
-    const user = await introspectNetcoworkUser(base, 'good-jwt', fetch, 20);
-    expect(user).toBeNull();
+  test('Substrate timeout is an availability error', async () => {
+    const server = Bun.serve({ port: 0, async fetch() {
+      await Bun.sleep(200);
+      return Response.json([{agentId: 'mobile'}]);
+    } });
+    servers.push(server);
+    const address = 'http://127.0.0.1:' + server.port;
+    expect((await authorizeSubstrateCowork(address, BEARER, 'mobile', { timeoutMs: 20 })).status).toBe(503);
   });
 });
-
-// ── HTTP-level tests: registerProvisionRoute() on a bare express() app ─────
 
 describe('POST /api/provision', () => {
   test('success: first-time provision returns device settings and lands the pubkey', async () => {
     const root = tempDir('gbrain-provep-');
     const bare = bareAdminRepo(root);
-    const nc = fakeNetcowork();
-    const { app } = buildApp(root, { bare, netcoworkBaseUrl: nc });
+    const nc = fakeSubstrate();
+    const { app } = buildApp(root, { bare, substrateBaseUrl: nc });
     const base = await listen(app);
 
     const res = await fetch(`${base}/api/provision`, {
       method: 'POST',
-      headers: { Authorization: 'Bearer good-jwt', 'Content-Type': 'application/json' },
-      body: JSON.stringify({ pubkey: PUBKEY, device_id: 'laptop' }),
+      headers: { Authorization: BEARER, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...scope, pubkey: PUBKEY, device_id: 'laptop' }),
     });
     expect(res.status).toBe(200);
     const body = await res.json() as Record<string, unknown>;
     expect(Object.keys(body).sort()).toEqual(
-      ['client_id', 'client_secret', 'gbrain_url', 'git_host', 'git_port', 'mcp_url', 'server_host_key', 'slug'].sort(),
+      ['user_id', 'cowork_id', 'client_id', 'client_secret', 'gbrain_url', 'git_host', 'git_port', 'mcp_url', 'server_host_key', 'slug'].sort(),
     );
     expect(typeof body.slug).toBe('string');
-    expect(body.slug).toBe('alicee'); // normalizeBase('Alice Example', 6) — see provision-registry.ts
+    expect(body.slug).toBe('scope1');
+    expect(body).toMatchObject(scope);
     expect(body.git_host).toBe('git@team-server');
     expect(body.git_port).toBe(2222);
     expect(body.client_id).toBe('client-1');
@@ -311,14 +314,14 @@ describe('POST /api/provision', () => {
   test('re-provisioning the same (user, device) rotates the client secret, client_id stable', async () => {
     const root = tempDir('gbrain-provep-');
     const bare = bareAdminRepo(root);
-    const nc = fakeNetcowork();
-    const { app } = buildApp(root, { bare, netcoworkBaseUrl: nc });
+    const nc = fakeSubstrate();
+    const { app } = buildApp(root, { bare, substrateBaseUrl: nc });
     const base = await listen(app);
 
     const call = () => fetch(`${base}/api/provision`, {
       method: 'POST',
-      headers: { Authorization: 'Bearer good-jwt', 'Content-Type': 'application/json' },
-      body: JSON.stringify({ pubkey: PUBKEY, device_id: 'laptop' }),
+      headers: { Authorization: BEARER, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...scope, pubkey: PUBKEY, device_id: 'laptop' }),
     });
     const r1 = await (await call()).json() as any;
     const r2 = await (await call()).json() as any;
@@ -329,14 +332,14 @@ describe('POST /api/provision', () => {
   test('invalid/expired JWT → 401 {error: "unauthorized"}, no provisioning side effects', async () => {
     const root = tempDir('gbrain-provep-');
     const bare = bareAdminRepo(root);
-    const nc = fakeNetcowork();
-    const { app } = buildApp(root, { bare, netcoworkBaseUrl: nc });
+    const nc = fakeSubstrate();
+    const { app } = buildApp(root, { bare, substrateBaseUrl: nc });
     const base = await listen(app);
 
     const res = await fetch(`${base}/api/provision`, {
       method: 'POST',
       headers: { Authorization: 'Bearer totally-bogus', 'Content-Type': 'application/json' },
-      body: JSON.stringify({ pubkey: PUBKEY, device_id: 'laptop' }),
+      body: JSON.stringify({ ...scope, pubkey: PUBKEY, device_id: 'laptop' }),
     });
     expect(res.status).toBe(401);
     expect(await res.json()).toEqual({ error: 'unauthorized' });
@@ -347,61 +350,61 @@ describe('POST /api/provision', () => {
   test('missing Authorization header → 401', async () => {
     const root = tempDir('gbrain-provep-');
     const bare = bareAdminRepo(root);
-    const nc = fakeNetcowork();
-    const { app } = buildApp(root, { bare, netcoworkBaseUrl: nc });
+    const nc = fakeSubstrate();
+    const { app } = buildApp(root, { bare, substrateBaseUrl: nc });
     const base = await listen(app);
 
     const res = await fetch(`${base}/api/provision`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ pubkey: PUBKEY, device_id: 'laptop' }),
+      body: JSON.stringify({ ...scope, pubkey: PUBKEY, device_id: 'laptop' }),
     });
     expect(res.status).toBe(401);
     expect(await res.json()).toEqual({ error: 'unauthorized' });
   });
 
-  test('introspection unreachable (network error) → 401, not 500', async () => {
+  test('Substrate unreachable returns 503', async () => {
     const root = tempDir('gbrain-provep-');
     const bare = bareAdminRepo(root);
-    const { app } = buildApp(root, { bare, netcoworkBaseUrl: 'http://127.0.0.1:1' });
+    const { app } = buildApp(root, { bare, substrateBaseUrl: 'http://127.0.0.1:1' });
     const base = await listen(app);
 
     const res = await fetch(`${base}/api/provision`, {
       method: 'POST',
-      headers: { Authorization: 'Bearer good-jwt', 'Content-Type': 'application/json' },
-      body: JSON.stringify({ pubkey: PUBKEY, device_id: 'laptop' }),
+      headers: { Authorization: BEARER, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...scope, pubkey: PUBKEY, device_id: 'laptop' }),
     });
-    expect(res.status).toBe(401);
-    expect(await res.json()).toEqual({ error: 'unauthorized' });
+    expect(res.status).toBe(503);
+    expect(await res.json()).toEqual({ error: 'substrate_unavailable' });
   });
 
   test('bad body → 400, before any introspection side effect matters', async () => {
     const root = tempDir('gbrain-provep-');
     const bare = bareAdminRepo(root);
-    const nc = fakeNetcowork();
-    const { app } = buildApp(root, { bare, netcoworkBaseUrl: nc });
+    const nc = fakeSubstrate();
+    const { app } = buildApp(root, { bare, substrateBaseUrl: nc });
     const base = await listen(app);
 
     const res = await fetch(`${base}/api/provision`, {
       method: 'POST',
-      headers: { Authorization: 'Bearer good-jwt', 'Content-Type': 'application/json' },
-      body: JSON.stringify({ pubkey: 'not a key', device_id: 'laptop' }),
+      headers: { Authorization: BEARER, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...scope, pubkey: 'not a key', device_id: 'laptop' }),
     });
     expect(res.status).toBe(400);
     const body = await res.json() as any;
     expect(body.error).toBe('invalid_request');
   });
 
-  test('GBRAIN_NETCOWORK_BASE_URL not configured → route not mounted → 404', async () => {
+  test('NLC_SUBSTRATE_BASE_URL not configured → route not mounted → 404', async () => {
     const root = tempDir('gbrain-provep-');
     const bare = bareAdminRepo(root);
-    const { app } = buildApp(root, { bare, netcoworkBaseUrl: undefined });
+    const { app } = buildApp(root, { bare, substrateBaseUrl: undefined });
     const base = await listen(app);
 
     const res = await fetch(`${base}/api/provision`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ pubkey: PUBKEY, device_id: 'laptop' }),
+      body: JSON.stringify({ ...scope, pubkey: PUBKEY, device_id: 'laptop' }),
     });
     expect(res.status).toBe(404);
   });
@@ -409,49 +412,47 @@ describe('POST /api/provision', () => {
   test('client_secret never appears in a non-200 response body', async () => {
     const root = tempDir('gbrain-provep-');
     const bare = bareAdminRepo(root);
-    const nc = fakeNetcowork();
-    const { app } = buildApp(root, { bare, netcoworkBaseUrl: nc });
+    const nc = fakeSubstrate();
+    const { app } = buildApp(root, { bare, substrateBaseUrl: nc });
     const base = await listen(app);
 
     const res = await fetch(`${base}/api/provision`, {
       method: 'POST',
       headers: { Authorization: 'Bearer bad-jwt', 'Content-Type': 'application/json' },
-      body: JSON.stringify({ pubkey: PUBKEY, device_id: 'laptop' }),
+      body: JSON.stringify({ ...scope, pubkey: PUBKEY, device_id: 'laptop' }),
     });
     const text = await res.text();
     expect(text).not.toContain('secret');
   });
 });
 
-test('scoped provision requires the verified user and Cowork from the authority', async () => {
+test('provision and index status enforce the same scope before registry access', async () => {
   const root = tempDir('gbrain-provep-');
-  const bare = bareAdminRepo(root);
-  const calls: string[][] = [];
-  const {app} = buildApp(root, {bare, coworkAuthorityUrl: 'https://authority.example', netcoworkBaseUrl: 'https://other.example',
-    gitPort: 2222, hostLabel: 'git@brain.example.org',
-    fetchImpl: (async (url, init) => {
-      expect(init?.headers).toEqual({Authorization: 'Bearer scoped'});
-      return new Response(JSON.stringify({user_id: 'u1', cowork_id: 'a'}), {status: 200});
-    }) as typeof fetch,
-    registry: {resolveSlug: async () => { throw new Error('legacy lookup'); },
-      indexedWorkspace: async () => null,
-      resolveCoworkSlug: async (u, c) => { calls.push([u, c]); return 'scope1'; }}});
-  const base = await listen(app);
-  const send = (user_id?: string, cowork_id?: string) => fetch(base + '/api/provision', {
-    method: 'POST', headers: {Authorization: 'Bearer scoped', 'Content-Type': 'application/json'},
-    body: JSON.stringify({pubkey: PUBKEY, device_id: 'pc1', user_id, cowork_id})});
-  expect((await send('u1')).status).toBe(400);
-  expect((await send(undefined, 'a')).status).toBe(403);
-  expect((await send('u2', 'a')).status).toBe(403);
-  expect((await send('u1', 'b')).status).toBe(403);
-  const opened = await send('u1', 'a');
-  expect(opened.status).toBe(200);
-  const endpoint = {git_host: 'git@brain.example.org', git_port: 2222};
-  expect(await opened.json()).toMatchObject(endpoint);
-  const status = await fetch(base + '/api/provision/workspace-status?cowork_id=a&wsid=docs', {
-    headers: {Authorization: 'Bearer scoped'},
+  const lookups: string[][] = [];
+  const { app } = buildApp(root, { bare: bareAdminRepo(root), substrateBaseUrl: fakeSubstrate(),
+    registry: {
+      resolveCoworkSlug: async (u, c) => { lookups.push([u, c]); return 'scope1'; },
+      indexedWorkspace: async (u, c, ws) => { lookups.push([u, c, ws]); return 'commit'; },
+    },
   });
-  expect(status.status).toBe(200);
-  expect(await status.json()).toEqual({user_id: 'u1', cowork_id: 'a', indexed_commit: null, ...endpoint});
-  expect(calls).toEqual([['u1', 'a']]);
+  const base = await listen(app);
+  const open = (user_id?: string, cowork_id?: string) => fetch(base + '/api/provision', {
+    method: 'POST', headers: {Authorization: BEARER, 'Content-Type': 'application/json'},
+    body: JSON.stringify({pubkey: PUBKEY, device_id: 'pc1', user_id, cowork_id}),
+  });
+  const status = (cowork: string, token?: string) => fetch(base + '/api/provision/workspace-status?cowork_id=' + cowork + '&wsid=docs',
+      { headers: token ? {Authorization: 'Bearer ' + token} : {} });
+  expect((await open('alice')).status).toBe(400);
+  expect((await open(undefined, 'mobile')).status).toBe(403);
+  expect((await open('bob', 'mobile')).status).toBe(403);
+  expect((await open('alice', 'other')).status).toBe(403);
+  expect((await status('other', GOOD)).status).toBe(403);
+  expect((await status('mobile')).status).toBe(401);
+  expect((await status('mobile', 'invalid')).status).toBe(401);
+  expect(lookups).toEqual([]);
+  const opened = await open('alice', 'mobile');
+  expect(opened.status).toBe(200);
+  expect(await opened.json()).toMatchObject({...scope, git_port: 2222});
+  expect(await (await status('mobile', GOOD)).json()).toMatchObject({...scope, indexed_commit: 'commit'});
+  expect(lookups).toEqual([['alice', 'mobile'], ['alice', 'mobile', 'docs']]);
 });

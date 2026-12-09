@@ -6,13 +6,13 @@
 
 | 配置项 | 谁访问谁 | 示例与用途 |
 | --- | --- | --- |
-| `GBRAIN_COWORK_AUTHORITY_URL` | gbrain → Netlive 云端网关 | `https://cowork.example.org`。填根地址，服务自动拼 `/api/v1/coworks/{cowork_id}/knowledge-identity`。桌面开通也需要这条链路 |
+| `NLC_SUBSTRATE_BASE_URL` | gbrain → Substrate | 例 `https://netlive.example.com/substrate`。接受部署根地址或以 `/api` 结尾的地址，保留部署路径前缀。 |
 | `GBRAIN_PUBLIC_URL` / `NLC_GBRAIN_URL` | Netlive 后端 → gbrain HTTPS 入口 | `https://brain.example.org`。前者由 gbrain 返回给客户端，后者在每个 Netlive 后端设置。反代将 `/api/provision`、`/api/provision/workspace-status`、`/token`、`/mcp` 原路径转发到 3001，并支持 MCP 流式响应 |
 | `GBRAIN_GITOLITE_PUBLIC_HOST` | Netlive 桌面和云端 → 对外 Git SSH 地址 | `git@brain.example.org`。填可达的主机名或 IPv4，可与 HTTPS、运维 SSH 共用服务器 IP。用户名可以写入，端口单独配置 |
 | `GBRAIN_GITOLITE_PUBLIC_PORT` | 对外 Git SSH 端口 | gbrain 默认公布 `2222`。Compose 用同一个值映射到容器 22，客户端按响应中的 `git_port` 连接 |
 | `GBRAIN_GITOLITE_HOST` | gbrain 容器内 → Gitolite | 同容器部署使用默认 `git@localhost`（22），用于开通写公钥和同步拉仓。服务端未设置对外主机时沿用此地址 |
 
-Netlive 网关须向后端传递用户 Bearer JWT，后端须能访问 Substrate 的桌面授权清单或云端套件授权。gbrain 和两种 Netlive 部署均须信任各自访问地址的 TLS 证书。Netlive 的 MCP 客户端直接向已配置的 gbrain 地址换令牌。若另接依赖 OAuth discovery 的客户端，检查元数据中的 `issuer`；当前容器入口脚本没有把 `GBRAIN_PUBLIC_URL` 同时传给 `serve --public-url`，部署这类客户端时应给服务启动命令显式加上该参数。
+地端和云端后端均携带当前用户的业务 JWT 直接向 gbrain 开通。gbrain 须能访问 Substrate 的用户授权清单 `/api/me/agents`。gbrain 和两种 Netlive 部署均须信任各自访问地址的 TLS 证书。Netlive 的 MCP 客户端直接向已配置的 gbrain 地址换令牌。若另接依赖 OAuth discovery 的客户端，检查元数据中的 `issuer`；当前容器入口脚本没有把 `GBRAIN_PUBLIC_URL` 同时传给 `serve --public-url`，部署这类客户端时应给服务启动命令显式加上该参数。
 
 ## 2. 首次安装
 
@@ -27,7 +27,7 @@ sha256sum -c SHA256SUMS
 docker load -i images.tar
 ```
 
-从源码自行构建应用时，使用 `docker build -t gbrain-server:0.60.824.0-netlive.20261208 -f deploy/docker/Dockerfile .`。部署机还需要 Compose 指定的本地数据库镜像。
+从源码自行构建应用时，使用 `docker build -t gbrain-server:0.60.824.0-netlive.20261208-substrate -f deploy/docker/Dockerfile .`。部署机还需要 Compose 指定的本地数据库镜像。
 
 **密钥和配置。** 在部署机的专用目录中准备下列文件。`bootstrap/admin.pub` 是运维管理员的公钥，`hostkeys/ssh_host_ed25519_key` 是这台 Git 服务的主机私钥；两者用途不同。`.env` 中的密码用纯十六进制字符生成，可直接用于示例的数据库 URL。
 
@@ -50,7 +50,7 @@ GBRAIN_GITOLITE_PUBLIC_HOST=git@brain.example.org
 GBRAIN_GITOLITE_PUBLIC_PORT=2222
 ```
 
-在同一目录的 `.env` 中填写 `GBRAIN_PUBLIC_URL`、`GBRAIN_COWORK_AUTHORITY_URL`、`OLLAMA_BASE_URL` 和 Git 对外主机。按部署环境确认嵌入模型和维度。示例把服务器 2222 映射到容器 22，HTTP 默认在本机 3001 供 HTTPS 反代转发。
+在同一目录的 `.env` 中填写 `GBRAIN_PUBLIC_URL`、`NLC_SUBSTRATE_BASE_URL`、`OLLAMA_BASE_URL` 和 Git 对外主机。按部署环境确认嵌入模型和维度。示例把服务器 2222 映射到容器 22，HTTP 默认在本机 3001 供 HTTPS 反代转发。
 
 容器内管理和只读同步都使用本机 sshd 的 22 端口。引导脚本写入 Gitolite 种子 ACL，生成独立的只读同步钥、管理钥并初始化数据库。镜像自带 `ws-init-survey`、`ws-refresh-state` 两个 Keeper 技能，默认从 `/usr/local/share/gbrain/keeper-skills` 发布。改用自管技能目录时，通过 `GBRAIN_SKILLS_DIR` 和 `GBRAIN_PUBLISH_SKILLS` 配置。[入口脚本](assets/entrypoint.sh) · [Gitolite 访问规则](assets/gitolite-seed.conf)
 
@@ -98,7 +98,7 @@ curl -fsS http://127.0.0.1:3001/health
 ## 3. 初始化 Netlive 并启用知识发布
 
 1. **云端运行时库。** 在 NetliveCoworkPy 的 `deploy/server/database` 部署目录中执行 `bash manage.sh init`。空库基线 `schema.sql` 一次创建运行时表、`knowledge_credentials` 和 `knowledge_workspaces` 并授予业务账号权限。桌面端首次启动时由应用创建本地 SQLite 表。
-2. **授权网关。** 启动 Netlive 云端后端和网关，从 gbrain 所在网络访问 `GET /api/v1/coworks/{cowork_id}/knowledge-identity`。有效用户 JWT 应返回该用户的 `user_id` 和已授权的 `cowork_id`。
+2. **Substrate。** 配置真实的 Substrate 并确认 `/api/me/agents` 验证收到的 JWT 签名和有效期。用测试账号验收时，无效或过期令牌应返回 401。成员账号的清单应包含已获授权且可用的目标 Cowork。仅有云端标记、缺少该 Cowork 成员资格的账号，清单中没有该 Cowork，gbrain 返回 403。开发 mock 只检查 Bearer 是否存在，不能用作鉴权服务。
 3. **发布端。** 桌面和各云端 Agent 设置 `NLC_GBRAIN_URL`，并确保 Git 与 OpenSSH 可用。云端另设 `NLC_FILE_SERVICE_URL`。所有云端节点使用同一个 32 字节密钥文件（64 个十六进制字符），可用 `NLC_GBRAIN_KEY_FILE` 指定，正式部署默认使用 `NLC_CLOUD_RECOVERY_KEY_FILE`。启用后，各节点用同一发布身份和共享租约同步独立文件服务中的工作区。
 
 在 gbrain 的 Compose 目录检查数据库。两项查询应分别返回 pgvector 版本和业务身份复合唯一索引。
@@ -113,15 +113,16 @@ SQL
 
 ## 4. 端到端验收
 
-以下用 `COWORK_GATEWAY`、`GBRAIN_URL` 表示两个 HTTPS 根地址。使用有授权的测试账号、`COWORK_ID` 和这个账号的 `NETLIVE_JWT`。从 gbrain 所在网络验证回查可达；从桌面与云端 Agent 所在网络分别验证 gbrain HTTPS 和配置的 SSH 端口（示例为 2222）可达。
+以下用 `COWORK_GATEWAY` 表示云端会话 API、`GBRAIN_URL` 表示 gbrain，用 `NLC_SUBSTRATE_BASE_URL` 表示配置的 Substrate 地址。使用有授权的测试账号、`COWORK_ID` 和这个账号的 `NETLIVE_JWT`。从 gbrain 所在网络验证回查可达；从桌面与云端 Agent 所在网络分别验证 gbrain HTTPS 和配置的 SSH 端口（示例为 2222）可达。
 
 ```bash
-curl -fsS "$COWORK_GATEWAY/api/v1/coworks/$COWORK_ID/knowledge-identity" \
+substrate="${NLC_SUBSTRATE_BASE_URL%/}"
+curl -fsS "${substrate%/api}/api/me/agents" \
   -H "Authorization: Bearer $NETLIVE_JWT"
 curl -fsS "$GBRAIN_URL/health"
 ```
 
-1. 回查应返回预期的 `user_id`（已认证的 `surrogate_id`）和 `cowork_id`。在桌面或云端用该账号打开这个 Cowork **带工作区的会话**，在工作区放入包含唯一验收词的 `.md` 文件。宿主会自动调用 `POST /api/provision`，发送用户 JWT、`user_id`、`cowork_id`、`device_id` 和 SSH 公钥。用真实会话验收可避免手工重放开通请求轮换线上设备的 OAuth secret。
+1. Substrate 对有效令牌返回授权清单。桌面和云端都要求清单中存在与请求 `cowork_id` 完全相同的 `agentId`。在桌面或云端用该账号打开这个 Cowork **带工作区的会话**，在工作区放入包含唯一验收词的 `.md` 文件。宿主会自动调用 `POST /api/provision`，发送用户 JWT、`user_id`、`cowork_id`、`device_id` 和 SSH 公钥。用真实会话验收可避免手工重放开通请求轮换线上设备的 OAuth secret。
 2. 查询下方状态接口。`local_commit` 表示响应节点能看到的镜像 HEAD，接管节点上可能暂为空；`pushed_commit` 是最近确认推到 Gitolite 的提交；`indexed_commit` 来自 gbrain。等待后两者相等且 `indexed=true`，再在同一会话用 `kb_search` 搜索验收词、用 `kb_get` 读取返回页。换到同一用户的另一已授权 Cowork 后，该私有工作区内容应不可见。
 3. 若同时上线桌面和云端，两侧各做一次。相同 `user_id + cowork_id` 对应同一 `slug`，有独立的 `pc-…`、`cloud-…` 发布设备和 `local-…`、`cloud-…` 工作区。云端节点共享一个云端发布身份。Keeper 通过 MCP `get_skill` 取两项技能，再由 Netlive 调用当前 Cowork 模型生成 `_state.md`；首次背景生成和索引均可能晚于 Git 推送。
 
@@ -142,7 +143,7 @@ curl -fsSG "$GBRAIN_URL/api/provision/workspace-status" \
 
 | 现象 | 首查与判据 |
 | --- | --- |
-| 开通 400 / 401 / 403 / 404 | 缺少或误填 Cowork ID 返回 400，缺 Bearer 返回 401。用户身份不符、回查遭拒或网关不可达会返回 403。404 时检查 `GBRAIN_COWORK_AUTHORITY_URL` 和反代路径。用同一测试 JWT 直查 `knowledge-identity` 核对授权 |
+| 开通或索引状态 400 / 401 / 403 / 503 | 400 检查 Cowork 与工作区标识。401 检查业务 JWT 及有效期，403 核对请求的 `user_id` 与令牌的 `surrogate_id`，并确认授权清单包含目标 `agentId`。503 检查 Substrate 地址、TLS、超时、上游状态和清单格式。配置缺失时 Netlive Compose 会提示填写 `NLC_SUBSTRATE_BASE_URL`。 |
 | 能开通，推送失败 | 对照 `workspace-status` 返回的 `git_host`、`git_port` 和 `docker compose port brain 22`。检查 DNS、防火墙与设备登记。非 22 端口的指纹按 `[主机名]:端口` 匹配。核对挂载的主机公钥及开通时的 `server_host_key` |
 | 已推送但检索不到 | 先对比 `pushed_commit` 与 `indexed_commit`，再看 `docker compose logs brain` 的 `gitolite_sync`、拉取、数据库或嵌入错误。周期默认 120 秒，索引耗时另计。提交落后会在后续轮次重试 |
 | `indexed=true`，语义召回或项目背景仍异常 | 单独测试 `kb_get` 和 `kb_search`。前者检验页面及 source，后者还涉及检索配置。检查嵌入端点、模型、维度；背景另查 Keeper 技能发布、当前 Cowork 模型和宿主日志 |
