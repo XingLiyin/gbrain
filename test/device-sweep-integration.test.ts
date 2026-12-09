@@ -154,20 +154,6 @@ describe('runDeviceSweepReal (end-to-end: PGLite + real git admin repo)', () => 
     expect(clientRows.length).toBe(1);
     expect(adminLsTree(bare)).toContain('keydir/bob2@phone.pub');
   });
-
-  test('legacy_keys: a real pre-device G4-era keydir/<slug>.pub file survives the sweep and is reported', async () => {
-    const root = tempDir('gbrain-sweep-');
-    const bare = bareAdminRepo(root, { 'carol3.pub': 'ssh-ed25519 AAAA fake\n' });
-    const workDir = join(root, 'admin-work');
-
-    await seedUser('nc-3', 'carol3'); // known slug, but NO provision_devices row at all
-
-    const report = await runDeviceSweepReal({ sql, workDir, adminUrl: bare, staleDays: 90 });
-
-    expect(report.legacy_keys).toEqual([{ file: 'carol3.pub', slug: 'carol3' }]);
-    // v1: report only, never auto-removed.
-    expect(adminLsTree(bare)).toContain('keydir/carol3.pub');
-  });
 });
 
 describe('revokeDeviceCore against the real admin-repo cleanup deps (backs `gbrain provision revoke`)', () => {
@@ -286,7 +272,7 @@ describe('C1 regression: sweep-cleaned device re-provisions cleanly (real PGLite
         deviceId: 'laptop',
         adminUrl: bare,
         workDir,
-        hostLabel: 'git@localhost',
+        hostLabel: 'git@localhost', gitPort: 2222,
       },
       ops.clientOps, ops.sourceOps, ops.registryOps,
     );
@@ -325,7 +311,7 @@ describe('C1 regression: sweep-cleaned device re-provisions cleanly (real PGLite
         deviceId: 'laptop',
         adminUrl: bare,
         workDir,
-        hostLabel: 'git@localhost',
+        hostLabel: 'git@localhost', gitPort: 2222,
       },
       ops.clientOps, ops.sourceOps, ops.registryOps,
     );

@@ -22,6 +22,7 @@
  */
 
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
+import { operationsByName, type OperationContext } from '../src/core/operations.ts';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { resetPgliteState } from './helpers/reset-pglite.ts';
 
@@ -113,4 +114,16 @@ describe('#1436 — resolveSlugs honors source scope', () => {
     const beta = await engine.resolveSlugs('people/alice', { sourceId: 'beta' });
     expect(beta).toEqual(['people/alice']);
   });
+});
+
+test('get_page selects the requested workspace for identical slugs', async () => {
+  const ctx: OperationContext = {engine, config: {engine: 'pglite'}, logger: console, dryRun: false,
+    sourceId: 'alpha', remote: true, auth: {token: 'test', clientId: 'scoped', scopes: ['read'],
+      allowedSources: ['alpha', 'beta']} };
+  const op = operationsByName.get_page;
+  const page = await op.handler(ctx, {slug: 'people/alice', source_id: 'beta'}) as {title: string};
+  expect(page.title).toBe('Alice (beta)');
+  await expect(op.handler(ctx, {slug: 'people/alice', source_id: 'other'})).rejects.toThrow();
+  const scalar: OperationContext = {...ctx, auth: undefined};
+  await expect(op.handler(scalar, {slug: 'people/alice', source_id: 'beta'})).rejects.toThrow();
 });

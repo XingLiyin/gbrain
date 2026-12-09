@@ -117,6 +117,9 @@ export GBRAIN_GITOLITE_SSH_KEY="${GBRAIN_GITOLITE_SSH_KEY:-$SVC_KEY}"
 export GBRAIN_GITOLITE_ADMIN_SSH_KEY="${GBRAIN_GITOLITE_ADMIN_SSH_KEY:-$ADMIN_KEY}"
 
 # ── 起服务 ──────────────────────────────────────────────────────
+if [ ! -s /etc/ssh/ssh_host_ed25519_key ]; then
+  ssh-keygen -q -t ed25519 -N "" -f /etc/ssh/ssh_host_ed25519_key || die "SSH host key generation failed"
+fi
 /usr/sbin/sshd -D -e &
 SSHD_PID=$!
 
@@ -159,12 +162,13 @@ su - gbrain -c "rm -rf /tmp/gl-seed" || true
 
 # migrations + serve(gbrain 用户)
 su - gbrain -c "gbrain apply-migrations --yes" || log "apply-migrations 非零退出(首启库可能尚未就绪,serve 侧会重试)"
-su - gbrain -c "\
+su --whitelist-environment=GBRAIN_GITOLITE_PUBLIC_HOST,GBRAIN_GITOLITE_PUBLIC_PORT - gbrain -c "\
   GBRAIN_SERVE=1 \
   GBRAIN_GITOLITE_SSH_KEY='$GBRAIN_GITOLITE_SSH_KEY' \
   GBRAIN_GITOLITE_ADMIN_SSH_KEY='$GBRAIN_GITOLITE_ADMIN_SSH_KEY' \
   GBRAIN_GITOLITE_HOST='${GBRAIN_GITOLITE_HOST:-git@localhost}' \
   GBRAIN_GITOLITE_ADMIN_DIR='${GBRAIN_GITOLITE_ADMIN_DIR:-$GBRAIN_HOME/gitolite-admin}' \
+  GBRAIN_COWORK_AUTHORITY_URL='${GBRAIN_COWORK_AUTHORITY_URL:-}' \
   GBRAIN_NETCOWORK_BASE_URL='${GBRAIN_NETCOWORK_BASE_URL:-}' \
   GBRAIN_PUBLIC_URL='${GBRAIN_PUBLIC_URL:-}' \
   GBRAIN_SERVER_HOST_KEY='${GBRAIN_SERVER_HOST_KEY:-/etc/ssh/ssh_host_ed25519_key.pub}' \

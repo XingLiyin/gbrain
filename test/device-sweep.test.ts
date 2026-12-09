@@ -6,7 +6,6 @@ import {
   cleanupDevice,
   revokeDeviceCore,
   sweepStaleDevicesCore,
-  LEGACY_KEY_RE,
   type DeviceCleanupDeps,
   type DeviceSweepDeps,
   type SweepableDevice,
@@ -102,15 +101,11 @@ describe('sweepStaleDevicesCore', () => {
     r: Recorder,
     active: SweepableDevice[],
     tokenIssued: Record<string, Date | null>,
-    keydirFiles: string[] = [],
-    knownSlugs: string[] = [],
   ): DeviceSweepDeps {
     return {
       ...cleanupDeps(r),
       listActiveDevices: async () => active,
       lastTokenIssuedAt: async (clientId) => tokenIssued[clientId] ?? null,
-      listKeydirFiles: async () => keydirFiles,
-      listKnownSlugs: async () => knownSlugs,
       getCurrentDevice: async (slug, deviceId) => {
         const match = active.find(d => d.slug === slug && d.deviceId === deviceId);
         return match ? { clientId: match.clientId, retiredAt: null } : null;
@@ -363,26 +358,5 @@ describe('sweepStaleDevicesCore', () => {
     expect(report.swept_devices.map(d => d.deviceId)).toEqual(['phone']);
     expect(report.skipped).toEqual([]);
     expect(report.errors).toEqual([{ slug: 'alice1', deviceId: 'laptop', error: 'registry unreachable' }]);
-  });
-
-  test('legacy_keys: a keydir file matching a known slug in pre-device `<slug>.pub` form is reported, never auto-removed', async () => {
-    const r = recorder();
-    const report = await sweepStaleDevicesCore(
-      { staleDays: STALE_DAYS },
-      baseDeps(r, [], {}, ['alice1.pub', 'bob2@laptop.pub', 'unknown9.pub', 'not-a-key.txt'], ['alice1', 'bob2']),
-    );
-    // alice1.pub: no @, slug "alice1" IS known -> legacy.
-    // bob2@laptop.pub: has @, current format -> not legacy (regex excludes it).
-    // unknown9.pub: no @, slug "unknown9" NOT known -> not reported (noise, not a governance gap).
-    // not-a-key.txt: doesn't even match .pub -> ignored.
-    expect(report.legacy_keys).toEqual([{ file: 'alice1.pub', slug: 'alice1' }]);
-    // Never deleted — v1 report-only per spec.
-    expect(r.removedPubs).toEqual([]);
-  });
-
-  test('LEGACY_KEY_RE only matches bare <slug>.pub (no @device suffix)', () => {
-    expect(LEGACY_KEY_RE.test('alice1.pub')).toBe(true);
-    expect(LEGACY_KEY_RE.test('alice1@laptop.pub')).toBe(false);
-    expect(LEGACY_KEY_RE.test('README.md')).toBe(false);
   });
 });

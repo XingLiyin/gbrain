@@ -167,6 +167,7 @@ function buildApp(root: string, deps: Partial<ProvisionRouteDeps> & { bare: stri
   const st = stubOps();
   const fullDeps: ProvisionRouteDeps = {
     netcoworkBaseUrl: deps.netcoworkBaseUrl,
+    coworkAuthorityUrl: deps.coworkAuthorityUrl,
     fetchImpl: deps.fetchImpl,
     introspectTimeoutMs: deps.introspectTimeoutMs ?? 500,
     registry: deps.registry ?? st.registry,
@@ -174,6 +175,7 @@ function buildApp(root: string, deps: Partial<ProvisionRouteDeps> & { bare: stri
     sourceOps: deps.sourceOps ?? st.sourceOps,
     registryOps: deps.registryOps ?? st.registryOps,
     hostLabel: deps.hostLabel ?? 'git@team-server',
+    gitPort: deps.gitPort ?? 2222,
     adminUrl: deps.adminUrl ?? deps.bare,
     workDir: deps.workDir ?? join(root, 'admin-work'),
     gbrainUrl: deps.gbrainUrl,
@@ -276,7 +278,7 @@ describe('introspectNetcoworkUser', () => {
 // ── HTTP-level tests: registerProvisionRoute() on a bare express() app ─────
 
 describe('POST /api/provision', () => {
-  test('success: first-time provision returns the six-field response and lands the pubkey', async () => {
+  test('success: first-time provision returns device settings and lands the pubkey', async () => {
     const root = tempDir('gbrain-provep-');
     const bare = bareAdminRepo(root);
     const nc = fakeNetcowork();
@@ -291,11 +293,12 @@ describe('POST /api/provision', () => {
     expect(res.status).toBe(200);
     const body = await res.json() as Record<string, unknown>;
     expect(Object.keys(body).sort()).toEqual(
-      ['client_id', 'client_secret', 'gbrain_url', 'git_host', 'mcp_url', 'server_host_key', 'slug'].sort(),
+      ['client_id', 'client_secret', 'gbrain_url', 'git_host', 'git_port', 'mcp_url', 'server_host_key', 'slug'].sort(),
     );
     expect(typeof body.slug).toBe('string');
     expect(body.slug).toBe('alicee'); // normalizeBase('Alice Example', 6) — see provision-registry.ts
     expect(body.git_host).toBe('git@team-server');
+    expect(body.git_port).toBe(2222);
     expect(body.client_id).toBe('client-1');
     expect(body.client_secret).toBe('secret-initial-1');
     // No gbrainUrl configured in this fixture -> both URL fields null (cowork
@@ -418,4 +421,37 @@ describe('POST /api/provision', () => {
     const text = await res.text();
     expect(text).not.toContain('secret');
   });
+});
+
+test('scoped provision requires the verified user and Cowork from the authority', async () => {
+  const root = tempDir('gbrain-provep-');
+  const bare = bareAdminRepo(root);
+  const calls: string[][] = [];
+  const {app} = buildApp(root, {bare, coworkAuthorityUrl: 'https://authority.example', netcoworkBaseUrl: 'https://other.example',
+    gitPort: 2222, hostLabel: 'git@brain.example.org',
+    fetchImpl: (async (url, init) => {
+      expect(init?.headers).toEqual({Authorization: 'Bearer scoped'});
+      return new Response(JSON.stringify({user_id: 'u1', cowork_id: 'a'}), {status: 200});
+    }) as typeof fetch,
+    registry: {resolveSlug: async () => { throw new Error('legacy lookup'); },
+      indexedWorkspace: async () => null,
+      resolveCoworkSlug: async (u, c) => { calls.push([u, c]); return 'scope1'; }}});
+  const base = await listen(app);
+  const send = (user_id?: string, cowork_id?: string) => fetch(base + '/api/provision', {
+    method: 'POST', headers: {Authorization: 'Bearer scoped', 'Content-Type': 'application/json'},
+    body: JSON.stringify({pubkey: PUBKEY, device_id: 'pc1', user_id, cowork_id})});
+  expect((await send('u1')).status).toBe(400);
+  expect((await send(undefined, 'a')).status).toBe(403);
+  expect((await send('u2', 'a')).status).toBe(403);
+  expect((await send('u1', 'b')).status).toBe(403);
+  const opened = await send('u1', 'a');
+  expect(opened.status).toBe(200);
+  const endpoint = {git_host: 'git@brain.example.org', git_port: 2222};
+  expect(await opened.json()).toMatchObject(endpoint);
+  const status = await fetch(base + '/api/provision/workspace-status?cowork_id=a&wsid=docs', {
+    headers: {Authorization: 'Bearer scoped'},
+  });
+  expect(status.status).toBe(200);
+  expect(await status.json()).toEqual({user_id: 'u1', cowork_id: 'a', indexed_commit: null, ...endpoint});
+  expect(calls).toEqual([['u1', 'a']]);
 });

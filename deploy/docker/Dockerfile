@@ -12,6 +12,7 @@ RUN bun install --frozen-lockfile \
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
       openssh-server git gitolite3 ca-certificates openssh-client procps \
+ && rm -f /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_key.pub \
  && rm -rf /var/lib/apt/lists/* \
  && mkdir -p /run/sshd
 

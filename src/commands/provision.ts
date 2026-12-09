@@ -30,7 +30,9 @@
  * 不暴露 MCP 面。
  *
  * 配置(env):
- *   GBRAIN_GITOLITE_HOST           默认 git@localhost(终端配置里的 host)
+ *   GBRAIN_GITOLITE_HOST           默认 git@localhost，服务端访问 Gitolite 的 SSH 地址
+ *   GBRAIN_GITOLITE_PUBLIC_HOST    返回给终端的 SSH 地址，默认沿用 GBRAIN_GITOLITE_HOST
+ *   GBRAIN_GITOLITE_PUBLIC_PORT    返回给终端的 SSH 端口，默认 2222
  *   GBRAIN_GITOLITE_ADMIN_URL      默认 <host>:gitolite-admin
  *   GBRAIN_GITOLITE_ADMIN_DIR      默认 ~/.gbrain/gitolite-admin(工作 clone)
  *   GBRAIN_GITOLITE_ADMIN_SSH_KEY  默认 ~/.ssh/gbrain-admin
@@ -158,6 +160,16 @@ export interface ProvisionRegistryOps {
   ): Promise<void>;
 }
 
+/** The published SSH address can differ from the server's internal Gitolite route. */
+export function publicGitEndpoint(internalHost: string, env: NodeJS.ProcessEnv = process.env) {
+  const raw = env.GBRAIN_GITOLITE_PUBLIC_PORT ?? '2222';
+  const port = Number(raw);
+  if (!/^\d{1,5}$/.test(raw) || port < 1 || port > 65535) {
+    throw new Error('GBRAIN_GITOLITE_PUBLIC_PORT must be an integer from 1 to 65535');
+  }
+  return { hostLabel: env.GBRAIN_GITOLITE_PUBLIC_HOST || internalHost, gitPort: port };
+}
+
 export interface ProvisionOpts {
   userSlug: string;
   pubkeyPath: string;
@@ -171,6 +183,7 @@ export interface ProvisionOpts {
   workDir: string;
   /** 终端配置里的 git host 标签(如 `git@team-server`)。 */
   hostLabel: string;
+  gitPort: number;
   gbrainUrl?: string;
   /** 服务器 host 公钥文件;可读则进终端配置。 */
   hostKeyPath?: string;
@@ -186,6 +199,7 @@ export interface ProvisionReport {
   federatedRead: string[];
   config: {
     host: string;
+    git_port: number;
     user_slug: string;
     device_id: string;
     client_id: string;
@@ -315,6 +329,7 @@ export async function runProvisionCore(
     federatedRead,
     config: {
       host: opts.hostLabel,
+      git_port: opts.gitPort,
       user_slug: slug,
       device_id: deviceId,
       client_id: client.clientId,
@@ -376,7 +391,7 @@ export async function runProvision(engine: BrainEngine, args: string[]): Promise
     adminUrl: process.env.GBRAIN_GITOLITE_ADMIN_URL || `${host}:gitolite-admin`,
     workDir: process.env.GBRAIN_GITOLITE_ADMIN_DIR
       || join(homedir(), '.gbrain', 'gitolite-admin'),
-    hostLabel: host,
+    ...publicGitEndpoint(host),
     gbrainUrl: process.env.GBRAIN_PUBLIC_URL || undefined,
     hostKeyPath: process.env.GBRAIN_SERVER_HOST_KEY || '/etc/ssh/ssh_host_ed25519_key.pub',
     teamSources: teamIdx >= 0 && args[teamIdx + 1]

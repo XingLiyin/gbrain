@@ -70,7 +70,7 @@ import { homedir } from 'node:os';
 import { join as pathJoin } from 'node:path';
 import { registerProvisionRoute, resolveNetcoworkBaseUrl } from './provision-endpoint.ts';
 import { ProvisionRegistry } from '../core/provision-registry.ts';
-import { PROVISION_CLIENT_SCOPES, type ProvisionClientOps, type ProvisionSourceOps, type ProvisionRegistryOps } from './provision.ts';
+import { PROVISION_CLIENT_SCOPES, publicGitEndpoint, type ProvisionClientOps, type ProvisionSourceOps, type ProvisionRegistryOps } from './provision.ts';
 import { addSource, SourceOpError } from '../core/sources-ops.ts';
 
 /**
@@ -1176,11 +1176,12 @@ export async function runServeHttp(engine: BrainEngine, options: ServeHttpOption
 
     registerProvisionRoute(app, {
       netcoworkBaseUrl,
+      coworkAuthorityUrl: process.env.GBRAIN_COWORK_AUTHORITY_URL,
       registry: provisionRegistry,
       clientOps: provisionClientOps,
       sourceOps: provisionSourceOps,
       registryOps: provisionRegistryOps,
-      hostLabel: provisionHost,
+      ...publicGitEndpoint(provisionHost),
       adminUrl: process.env.GBRAIN_GITOLITE_ADMIN_URL || `${provisionHost}:gitolite-admin`,
       workDir: process.env.GBRAIN_GITOLITE_ADMIN_DIR || pathJoin(homedir(), '.gbrain', 'gitolite-admin'),
       gbrainUrl: process.env.GBRAIN_PUBLIC_URL || publicUrl || undefined,

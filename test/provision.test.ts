@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import {
   runProvisionCore,
   parseRevokeTarget,
+  publicGitEndpoint,
   type ProvisionClientOps,
   type ProvisionSourceOps,
   type ProvisionRegistryOps,
@@ -120,6 +121,19 @@ function writePubkey(dir: string, content: string): string {
 
 const PUBKEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeFakeFakeFakeFakeFakeFakeFakeFakeFakeFake alice@dev';
 
+test('published Git SSH endpoint is independent of the internal route', () => {
+  expect(publicGitEndpoint('git@localhost', {})).toEqual({hostLabel: 'git@localhost', gitPort: 2222});
+  expect(publicGitEndpoint('git@localhost', {
+    GBRAIN_GITOLITE_PUBLIC_HOST: 'git@brain.example.org', GBRAIN_GITOLITE_PUBLIC_PORT: '2222',
+  })).toEqual({hostLabel: 'git@brain.example.org', gitPort: 2222});
+  for (const raw of ['1', '65535']) {
+    expect(publicGitEndpoint('git@localhost', {GBRAIN_GITOLITE_PUBLIC_PORT: raw}).gitPort).toBe(Number(raw));
+  }
+  for (const raw of ['', '0', '-1', '65536', '22.1', '2e3', 'ssh']) {
+    expect(() => publicGitEndpoint('git@localhost', {GBRAIN_GITOLITE_PUBLIC_PORT: raw})).toThrow();
+  }
+});
+
 describe('runProvisionCore', () => {
   test('first run: pubkey lands in gitolite-admin under <slug>@<device>.pub, client registered, cap source ensured', async () => {
     const root = tempDir('gbrain-prov-');
@@ -132,7 +146,7 @@ describe('runProvisionCore', () => {
       pubkeyPath: writePubkey(root, PUBKEY),
       adminUrl: bare,
       workDir: join(root, 'admin-work'),
-      hostLabel: 'git@team-server',
+      hostLabel: 'git@team-server', gitPort: 2222,
       teamSources: ['wiki'],
     }, st.clientOps, st.sourceOps, st.registryOps);
 
@@ -167,7 +181,7 @@ describe('runProvisionCore', () => {
       pubkeyPath: writePubkey(root, PUBKEY),
       adminUrl: bareAdminRepo(root),
       workDir: join(root, 'admin-work-1'),
-      hostLabel: 'git@team-server',
+      hostLabel: 'git@team-server', gitPort: 2222,
       gbrainUrl: 'https://gbrain.example.com',
     }, st.clientOps, st.sourceOps, st.registryOps);
     expect(withUrl.config.gbrain_url).toBe('https://gbrain.example.com');
@@ -180,7 +194,7 @@ describe('runProvisionCore', () => {
       pubkeyPath: writePubkey(root2, PUBKEY),
       adminUrl: bareAdminRepo(root2),
       workDir: join(root2, 'admin-work-2'),
-      hostLabel: 'git@team-server',
+      hostLabel: 'git@team-server', gitPort: 2222,
     }, st2.clientOps, st2.sourceOps, st2.registryOps);
     expect(withoutUrl.config.gbrain_url).toBeNull();
     expect(withoutUrl.config.mcp_url).toBeNull();
@@ -195,7 +209,7 @@ describe('runProvisionCore', () => {
       pubkeyPath: writePubkey(root, PUBKEY),
       adminUrl: bare,
       workDir: join(root, 'admin-work'),
-      hostLabel: 'git@team-server',
+      hostLabel: 'git@team-server', gitPort: 2222,
     };
     const r1 = await runProvisionCore(opts, st.clientOps, st.sourceOps, st.registryOps);
 
@@ -223,7 +237,7 @@ describe('runProvisionCore', () => {
       pubkeyPath: writePubkey(root, PUBKEY),
       adminUrl: bare,
       workDir: join(root, 'admin-work'),
-      hostLabel: 'git@team-server',
+      hostLabel: 'git@team-server', gitPort: 2222,
     };
     const laptop = await runProvisionCore({ ...base, deviceId: 'laptop' }, st.clientOps, st.sourceOps, st.registryOps);
     const phone = await runProvisionCore({ ...base, deviceId: 'phone', deviceName: 'Alice Phone' }, st.clientOps, st.sourceOps, st.registryOps);
@@ -249,7 +263,7 @@ describe('runProvisionCore', () => {
       pubkeyPath: writePubkey(root, PUBKEY),
       adminUrl: bare,
       workDir: join(root, 'admin-work'),
-      hostLabel: 'git@team-server',
+      hostLabel: 'git@team-server', gitPort: 2222,
     };
     await runProvisionCore(opts, st.clientOps, st.sourceOps, st.registryOps);
     const r2 = await runProvisionCore(
@@ -267,7 +281,7 @@ describe('runProvisionCore', () => {
       pubkeyPath: writePubkey(root, PUBKEY),
       adminUrl: bare,
       workDir: join(root, 'admin-work'),
-      hostLabel: 'git@team-server',
+      hostLabel: 'git@team-server', gitPort: 2222,
     };
     // 大写/超长/连字符 slug 全拒(命名预算:^[a-z0-9]{1,6}$)
     for (const slug of ['Alice', 'toolong7', 'a-b']) {

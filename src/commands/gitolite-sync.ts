@@ -27,11 +27,13 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, rmdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { ProvisionRegistry } from '../core/provision-registry.ts';
+import { sqlQueryForEngine } from '../core/sql-query.ts';
 import type { BrainEngine } from '../core/engine.ts';
 import { cliOptsToProgressOptions, getCliOptions } from '../core/cli-options.ts';
 import { createProgress } from '../core/progress.ts';
 import { addSource, SourceOpError } from '../core/sources-ops.ts';
-import type { DeviceSweepReport, LegacyKeyEntry, SkippedDevice, SweptDevice } from './device-sweep.ts';
+import type { DeviceSweepReport, SkippedDevice, SweptDevice } from './device-sweep.ts';
 
 // ── 纯解析(测试直接钉)─────────────────────────────────────────────────
 
@@ -76,9 +78,10 @@ export interface GitoliteSyncDeps {
   registerSource(id: string, dir: string): Promise<'added' | 'exists'>;
   /** 对已注册 source 触发一次增量 sync。 */
   syncSource(id: string): Promise<void>;
+  indexedCommit?(id: string): Promise<string | null>;
   /**
    * cowork M4(Task 3):轮尾设备清扫钩子(spec §2)。未注入时跳过(测试/
-   * 未接线场景),报告里的 swept_devices/legacy_keys 落空数组。钩子本身
+   * 未接线场景),报告里的 swept_devices/skipped_devices 落空数组。钩子本身
    * fail-open——抛错不影响仓收敛结果或整体 ok。
    */
   sweepDevices?(): Promise<DeviceSweepReport>;
@@ -108,8 +111,6 @@ export interface GitoliteSyncReport {
   /** cowork M4(Task 3):本轮清扫掉的陈旧设备(client+tokens+keydir pub 删,
    *  注册表 retired)。`deps.sweepDevices` 未注入或抛错时为空数组。 */
   swept_devices: SweptDevice[];
-  /** T1 携带义务:存量 G4 时代 `<slug>.pub`(无设备行)——只报告不自动删。 */
-  legacy_keys: LegacyKeyEntry[];
   /** cowork M4(Task 3 code review fix):快照后设备状态并发变化(重开通/
    *  已被吊销/行消失)导致本轮跳过清理——不算 error,只是"确认过、没清"。
    *  `deps.sweepDevices` 未注入或抛错时为空数组。 */
@@ -205,7 +206,9 @@ export async function runGitoliteSyncCore(
       // 注册幂等;checkout 在但 source 缺(如手工删过)也在这里收敛回来。
       const reg = await deps.registerSource(id, dir);
       let synced = false;
-      if (action !== 'unchanged' || reg === 'added') {
+      const behind = deps.indexedCommit && !opts.dryRun && action === 'unchanged'
+        && (await deps.indexedCommit(id)) !== git(dir, ['rev-parse', 'HEAD'], deps.gitEnv).out.trim();
+      if (action !== 'unchanged' || reg === 'added' || behind) {
         if (!opts.dryRun) {
           await deps.syncSource(id);
           synced = true;
@@ -252,13 +255,11 @@ export async function runGitoliteSyncCore(
   // 内部逐设备 try/catch(见 device-sweep.ts),这里再包一层:整个清扫钩子
   // 抛错也绝不拖垮已经收敛完的仓同步结果。
   let sweptDevices: SweptDevice[] = [];
-  let legacyKeys: LegacyKeyEntry[] = [];
   let skippedDevices: SkippedDevice[] = [];
   if (deps.sweepDevices) {
     try {
       const sweepReport = await deps.sweepDevices();
       sweptDevices = sweepReport.swept_devices;
-      legacyKeys = sweepReport.legacy_keys;
       skippedDevices = sweepReport.skipped;
     } catch (e) {
       process.stderr.write(`[gitolite-sync] device sweep failed (non-fatal): ${e instanceof Error ? e.message : String(e)}\n`);
@@ -267,7 +268,7 @@ export async function runGitoliteSyncCore(
 
   return {
     repos: outcomes, vanished,
-    swept_devices: sweptDevices, legacy_keys: legacyKeys, skipped_devices: skippedDevices,
+    swept_devices: sweptDevices, skipped_devices: skippedDevices,
     extracted,
     ok: outcomes.every(o => o.action !== 'failed'),
   };
@@ -326,6 +327,8 @@ export async function runGitoliteSync(engine: BrainEngine, args: string[]): Prom
   }
 
   try {
+    const sql = sqlQueryForEngine(engine);
+    const registry = new ProvisionRegistry({ sql });
     const deps: GitoliteSyncDeps = {
       discover: async () => {
         const r = spawnSync('ssh', ['-i', sshKey, '-o', 'BatchMode=yes', host, 'info'],
@@ -338,13 +341,20 @@ export async function runGitoliteSync(engine: BrainEngine, args: string[]): Prom
       cloneUrl: repo => `${host}:${repo}`,
       gitEnv: { GIT_SSH_COMMAND: sshCmd },
       registerSource: async (id, dir) => {
+        let status: 'added' | 'exists' = 'added';
         try {
           await addSource(engine, { id, localPath: dir });
-          return 'added';
         } catch (e) {
-          if (e instanceof SourceOpError && e.code === 'source_id_taken') return 'exists';
-          throw e;
+          if (!(e instanceof SourceOpError && e.code === 'source_id_taken')) throw e;
+          status = 'exists';
         }
+        if (!dryRun) await registry.grantWorkspaceRead(id);
+        return status;
+      },
+      indexedCommit: async (id) => {
+        const rows = await engine.executeRaw<{ last_commit: string | null }>(
+          'SELECT last_commit FROM sources WHERE id = $1', [id]);
+        return rows[0]?.last_commit ?? null;
       },
       syncSource: async (id) => {
         const rows = await engine.executeRaw<{
@@ -378,9 +388,7 @@ export async function runGitoliteSync(engine: BrainEngine, args: string[]): Prom
         return { linksCreated: r.linksCreated, timelineCreated: r.timelineCreated };
       },
       sweepDevices: async () => {
-        const { sqlQueryForEngine } = await import('../core/sql-query.ts');
         const { runDeviceSweepReal } = await import('./device-sweep.ts');
-        const sql = sqlQueryForEngine(engine);
         return runDeviceSweepReal({
           sql, staleDays, adminUrl, workDir: adminWorkDir, gitEnv: adminGitEnv,
         });
@@ -401,9 +409,6 @@ export async function runGitoliteSync(engine: BrainEngine, args: string[]): Prom
       }
       for (const d of report.swept_devices) {
         console.log(`  swept        ${d.slug}@${d.deviceId} (client ${d.clientId}, idle ${d.ageDays}d) — client+tokens+key removed, registry retired`);
-      }
-      for (const k of report.legacy_keys) {
-        console.log(`  legacy_key   keydir/${k.file} (slug "${k.slug}", pre-device G4 format, no registry row) — reported only, not removed`);
       }
       for (const s of report.skipped_devices) {
         console.log(`  skipped      ${s.slug}@${s.deviceId} — ${s.reason}`);

@@ -16,6 +16,7 @@
  * (src/core/oauth-provider.ts) — this is infrastructure/identity state, not
  * brain content, so it bypasses BrainEngine entirely.
  */
+import { randomUUID } from 'node:crypto';
 import type { SqlQuery } from './sql-query.ts';
 
 export interface ProvisionRegistryDeps {
@@ -122,7 +123,7 @@ export class ProvisionRegistry {
    */
   async resolveSlug(netcoworkUserId: string, username: string): Promise<string> {
     const existing = await this.sql`
-      SELECT slug FROM provision_users WHERE netcowork_user_id = ${netcoworkUserId}
+      SELECT slug FROM provision_users WHERE netcowork_user_id = ${netcoworkUserId} AND cowork_id IS NULL
     `;
     if (existing.length > 0) return existing[0].slug as string;
 
@@ -142,7 +143,7 @@ export class ProvisionRegistry {
         // Re-read by netcowork_user_id to distinguish: (a) returns a row,
         // (b) doesn't — fall through to the next candidate.
         const raced = await this.sql`
-          SELECT slug FROM provision_users WHERE netcowork_user_id = ${netcoworkUserId}
+          SELECT slug FROM provision_users WHERE netcowork_user_id = ${netcoworkUserId} AND cowork_id IS NULL
         `;
         if (raced.length > 0) return raced[0].slug as string;
       }
@@ -151,6 +152,49 @@ export class ProvisionRegistry {
       `resolveSlug: exhausted ${attempts} slug candidates derived from username "${username}" ` +
       `(netcowork_user_id=${netcoworkUserId}); the slug namespace under this base is full`,
     );
+  }
+
+  /** Grant the newly discovered source to live devices of this exact Cowork binding. */
+  async grantWorkspaceRead(id: string): Promise<void> {
+    const match = /^ws-([a-z0-9]+)-[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.exec(id);
+    if (!match || id.length > 32) throw new Error('invalid workspace source');
+    const slug = match[1];
+    await this.sql`UPDATE oauth_clients c SET federated_read = array_append(c.federated_read, ${id}::text)
+      WHERE c.source_id = ${'cap-' + slug} AND c.deleted_at IS NULL AND NOT (${id} = ANY(c.federated_read))
+        AND EXISTS (SELECT 1 FROM provision_devices d JOIN provision_users u
+          ON u.netcowork_user_id = d.user_id WHERE d.client_id = c.client_id
+          AND u.slug = ${slug} AND u.cowork_id IS NOT NULL AND d.retired_at IS NULL)`;
+  }
+
+  async indexedWorkspace(userId: string, coworkId: string, wsid: string): Promise<string | null> {
+    const rows = await this.sql`
+      SELECT s.last_commit FROM provision_users u JOIN sources s
+        ON s.id = 'ws-' || u.slug || '-' || ${wsid}::text
+      WHERE u.business_user_id = ${userId} AND u.cowork_id = ${coworkId}
+    `;
+    return (rows[0]?.last_commit as string | null) ?? null;
+  }
+
+  /** Resolve the unique business identity shared by desktop and cloud devices. */
+  async resolveCoworkSlug(userId: string, coworkId: string, username: string): Promise<string> {
+    const lookup = () => this.sql`
+      SELECT slug FROM provision_users WHERE business_user_id = ${userId} AND cowork_id = ${coworkId}
+    `;
+    const existing = await lookup();
+    if (existing.length) return String(existing[0].slug);
+    for (let attempt = 0; attempt < 64; attempt++) {
+      const nonce = randomUUID();
+      const slug = nonce.replaceAll('-', '').slice(0, 6);
+      const added = await this.sql`
+        INSERT INTO provision_users (netcowork_user_id, slug, username, business_user_id, cowork_id)
+        VALUES (${'scoped:' + nonce}, ${slug}, ${username}, ${userId}, ${coworkId})
+        ON CONFLICT DO NOTHING RETURNING slug
+      `;
+      if (added.length) return slug;
+      const raced = await lookup();
+      if (raced.length) return String(raced[0].slug);
+    }
+    throw new Error('Could not allocate cowork slug');
   }
 
   /**
@@ -328,17 +372,5 @@ export class ProvisionRegistry {
       ORDER BY u.slug, d.device_id
     `;
     return rows.map(r => ({ slug: r.slug as string, ...rowToDevice(r) }));
-  }
-
-  /**
-   * cowork M4 (Task 3) — every known slug (retired-device users included).
-   * Used by the device sweep's legacy-key scan: a keydir file named
-   * `<slug>.pub` (the pre-device G4 format, no `@<device>` suffix) is only
-   * flagged when its slug is one the registry actually knows about —
-   * otherwise it's noise (a stray file, not a governance gap).
-   */
-  async listAllSlugs(): Promise<string[]> {
-    const rows = await this.sql`SELECT slug FROM provision_users`;
-    return rows.map(r => r.slug as string);
   }
 }

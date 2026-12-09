@@ -19,9 +19,11 @@ services:
       DATABASE_URL: postgres://gbrain:${POSTGRES_PASSWORD}@db:5432/gbrain
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       VOYAGE_API_KEY: ${VOYAGE_API_KEY:-}
+      GBRAIN_GITOLITE_PUBLIC_HOST: "${GBRAIN_GITOLITE_PUBLIC_HOST:-git@localhost}"
+      GBRAIN_GITOLITE_PUBLIC_PORT: "${GBRAIN_GITOLITE_PUBLIC_PORT:-2222}"
       PULL_SYNC_INTERVAL: "120"
     ports:
-      - "2222:22"     # git ssh(终端 push:git@<host>:2222)
+      - "${GBRAIN_GITOLITE_PUBLIC_PORT:-2222}:22"
       - "3001:3001"   # gbrain serve --http(MCP)
     volumes:
       - git-home:/home/git          # gitolite 活状态(conf/keydir/authorized_keys)+ 裸仓

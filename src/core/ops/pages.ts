@@ -38,6 +38,7 @@ const get_page: Operation = {
   description: 'Read a page by slug (supports optional fuzzy matching). Soft-deleted pages are hidden by default; pass include_deleted: true to surface them with deleted_at populated (see v0.26.5 recovery window).',
   params: {
     slug: { type: 'string', required: true, description: 'Page slug' },
+    source_id: { type: 'string', description: 'Read within this granted source' },
     fuzzy: { type: 'boolean', description: 'Enable fuzzy slug resolution (default: false)' },
     include_deleted: { type: 'boolean', description: 'v0.26.5: surface soft-deleted pages with deleted_at populated (default: false). Used by restore workflows.' },
   },
@@ -53,7 +54,12 @@ const get_page: Operation = {
     // now honors sourceIds[] (both engines), so the same scope closes both paths.
     // #3242: federatedSearchScope (not bare sourceScopeOpts) so an unqualified
     // read sees pages in `federated: true` sources, matching search/query.
-    const sourceOpts = federatedSearchScope(ctx);
+    const granted = federatedSearchScope(ctx);
+    const requested = typeof p.source_id === 'string' ? p.source_id : undefined;
+    if (requested && ctx.remote !== false && !(granted.sourceIds?.includes(requested) || granted.sourceId === requested)) {
+      throw new OperationError('permission_denied', 'Requested page source is outside the current grant');
+    }
+    const sourceOpts = requested ? { sourceId: requested } : granted;
     const fuzzyScope = sourceOpts;
 
     let page = await ctx.engine.getPage(slug, { includeDeleted, ...sourceOpts });

@@ -25,16 +25,8 @@
  * does not block the rest. `gitolite-sync`'s tail hook additionally wraps
  * the WHOLE sweep call so a sweep-level exception never fails the repo
  * convergence it's riding on.
- *
- * T1 携带义务 (legacy keys): pre-M4 (G4-era) `gbrain provision <slug>
- * --pubkey` wrote `keydir/<slug>.pub` (no `@<device>` suffix — the format
- * predates per-device identity). Those files are a governance blind spot:
- * they carry no registry row, so no activity signal exists and sweep cannot
- * safely judge them dead. v1 policy: report only, in `legacy_keys`, when
- * the slug is one the registry actually knows — operators disambiguate
- * (revoke or hand-remove) explicitly.
  */
-import { existsSync, mkdirSync, readdirSync } from 'node:fs';
+import { existsSync, mkdirSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { dirname, join } from 'node:path';
 import { ProvisionRegistry } from '../core/provision-registry.ts';
@@ -99,13 +91,13 @@ export interface SweepableDevice {
   /**
    * cowork M4 final-fix-wave I1 — durable activity signal, bumped by
    * `GBrainOAuthProvider.exchangeClientCredentials` on every successful
-   * token exchange (`provision_devices.last_active_at`, v127 migration).
+   * token exchange (`provision_devices.last_active_at`).
    * Survives a server restart, unlike `oauth_tokens` rows (which
    * `sweepExpiredTokens()` physically deletes on every serve-http startup —
    * without this durable column, a restart right before a device's token
    * expired would erase its ONLY activity signal and misclassify a
    * genuinely-active device as stale). `null`/`undefined` when the device
-   * has never exchanged a token since the column was introduced.
+   * has never exchanged a token.
    */
   lastActiveAt?: Date | null;
 }
@@ -116,10 +108,6 @@ export interface DeviceSweepDeps extends DeviceCleanupDeps {
   /** Most recent `oauth_tokens.created_at` for this client, or null if the
    *  client has never had a token issued. */
   lastTokenIssuedAt(clientId: string): Promise<Date | null>;
-  /** Every `*.pub` filename directly under gitolite-admin's `keydir/`. */
-  listKeydirFiles(): Promise<string[]>;
-  /** Every slug the provision registry knows about (any device state). */
-  listKnownSlugs(): Promise<string[]>;
   /**
    * Re-read the CURRENT `provision_devices` row for (slug, deviceId), right
    * before cleanup runs — the anti-race guard (see `sweepStaleDevicesCore`).
@@ -139,11 +127,6 @@ export interface SweptDevice {
   ageDays: number;
 }
 
-export interface LegacyKeyEntry {
-  file: string;
-  slug: string;
-}
-
 export interface SkippedDevice {
   slug: string;
   deviceId: string;
@@ -153,7 +136,6 @@ export interface SkippedDevice {
 
 export interface DeviceSweepReport {
   swept_devices: SweptDevice[];
-  legacy_keys: LegacyKeyEntry[];
   errors: Array<{ slug: string; deviceId: string; error: string }>;
   /**
    * Devices whose `listActiveDevices()` snapshot went stale between being
@@ -164,10 +146,6 @@ export interface DeviceSweepReport {
    */
   skipped: SkippedDevice[];
 }
-
-/** Matches `<slug>.pub` with no `@<device>` suffix — the pre-M4 (G4-era)
- *  keydir format. Deliberately does NOT match `<slug>@<device>.pub`. */
-export const LEGACY_KEY_RE = /^([a-z0-9]{1,6})\.pub$/;
 
 /** Latest of the given dates, ignoring null/undefined entries. `dates[0]`
  *  (`lastProvisionedAt`) is always a real Date in practice, so callers can
@@ -271,15 +249,7 @@ export async function sweepStaleDevicesCore(
     }
   }
 
-  const knownSlugs = new Set(await deps.listKnownSlugs());
-  const legacyKeys: LegacyKeyEntry[] = [];
-  for (const file of await deps.listKeydirFiles()) {
-    const m = LEGACY_KEY_RE.exec(file);
-    if (!m) continue;
-    if (knownSlugs.has(m[1])) legacyKeys.push({ file, slug: m[1] });
-  }
-
-  return { swept_devices: swept, legacy_keys: legacyKeys, errors, skipped };
+  return { swept_devices: swept, errors, skipped };
 }
 
 // ── real wiring (git + SQL) ─────────────────────────────────────────────────
@@ -332,12 +302,6 @@ function realRemoveKeydirPub(
   return 'removed';
 }
 
-function realListKeydirFiles(workDir: string): string[] {
-  const dir = join(workDir, 'keydir');
-  if (!existsSync(dir)) return [];
-  return readdirSync(dir).filter(f => f.endsWith('.pub'));
-}
-
 export interface RealDeviceOpsConfig {
   sql: SqlQuery;
   workDir: string;
@@ -382,8 +346,6 @@ export async function runDeviceSweepReal(
       const v = rows[0]?.m as string | Date | null | undefined;
       return v ? new Date(v as string) : null;
     },
-    listKeydirFiles: async () => realListKeydirFiles(cfg.workDir),
-    listKnownSlugs: async () => registry.listAllSlugs(),
     getCurrentDevice: async (slug, deviceId) => {
       const d = await registry.getDeviceBySlug(slug, deviceId);
       return d ? { clientId: d.clientId, retiredAt: d.retiredAt } : null;

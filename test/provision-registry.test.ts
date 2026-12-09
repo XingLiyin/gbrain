@@ -248,7 +248,7 @@ describe('upsertDevice / getDevice / listDevices / retireDevice', () => {
   });
 });
 
-describe('listAllActiveDevices / listAllSlugs (cowork M4 Task 3 — device sweep support)', () => {
+describe('listAllActiveDevices (cowork M4 Task 3 — device sweep support)', () => {
   async function seedUser(id: string, slug: string) {
     await sql`INSERT INTO provision_users (netcowork_user_id, slug, username) VALUES (${id}, ${slug}, ${slug})`;
   }
@@ -271,13 +271,40 @@ describe('listAllActiveDevices / listAllSlugs (cowork M4 Task 3 — device sweep
   test('listAllActiveDevices returns empty when nothing is provisioned', async () => {
     expect(await registry.listAllActiveDevices()).toEqual([]);
   });
+});
 
-  test('listAllSlugs returns every slug in the registry, retired devices included', async () => {
-    await seedUser('nc-1', 'alice1');
-    await seedUser('nc-2', 'bob2');
-    await registry.upsertDevice('nc-1', 'laptop', { clientId: 'client-a', pubkeyFp: 'fp-a' });
-    await registry.retireDevice('alice1', 'laptop');
+test('cowork identity is stable across devices and distinct across coworkers and users', async () => {
+  const [first, repeated] = await Promise.all([
+    registry.resolveCoworkSlug('u1', 'suite-a', 'Alice'),
+    registry.resolveCoworkSlug('u1', 'suite-a', 'Alice'),
+  ]);
+  expect(repeated).toBe(first);
+  const otherSuite = await registry.resolveCoworkSlug('u1', 'suite-b', 'Alice');
+  const otherUser = await registry.resolveCoworkSlug('u2', 'suite-a', 'Alice');
+  const legacy = await registry.resolveSlug('u1', 'Alice');
+  expect(new Set([first, otherSuite, otherUser, legacy]).size).toBe(4);
+});
 
-    expect((await registry.listAllSlugs()).sort()).toEqual(['alice1', 'bob2']);
-  });
+test('new workspace reads follow the active user and Cowork device binding', async () => {
+  const mine = await registry.resolveCoworkSlug('u1', 'suite-a', 'Alice');
+  const other = await registry.resolveCoworkSlug('u1', 'suite-b', 'Alice');
+  const source = 'ws-' + mine + '-docs';
+  for (const id of ['cap-' + mine, 'cap-' + other, source]) {
+    await sql`INSERT INTO sources (id, name) VALUES (${id}, ${id})`;
+  }
+  for (const [device, slug] of [['pc', mine], ['cloud', mine], ['old', mine], ['other', other]]) {
+    await sql`INSERT INTO oauth_clients (client_id, client_name, source_id)
+      VALUES (${device}, ${device}, ${'cap-' + slug})`;
+    await registry.upsertDeviceBySlug(slug, device, { clientId: device, pubkeyFp: 'fp-' + device });
+  }
+  await registry.retireDevice(mine, 'old');
+  await registry.grantWorkspaceRead(source);
+  await registry.grantWorkspaceRead(source);
+  expect(await sql`SELECT client_id, federated_read FROM oauth_clients ORDER BY client_id`).toEqual([
+    { client_id: 'cloud', federated_read: [source] }, { client_id: 'old', federated_read: [] },
+    { client_id: 'other', federated_read: [] }, { client_id: 'pc', federated_read: [source] },
+  ]);
+  await sql`UPDATE sources SET last_commit = 'commit-a' WHERE id = ${source}`;
+  expect(await registry.indexedWorkspace('u1', 'suite-a', 'docs')).toBe('commit-a');
+  expect(await registry.indexedWorkspace('u1', 'suite-b', 'docs')).toBeNull();
 });

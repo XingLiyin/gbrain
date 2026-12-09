@@ -150,6 +150,17 @@ describe('runGitoliteSyncCore', () => {
     expect(f.syncCalls).toEqual(['ws-alice1-proj-a']);
   });
 
+  test('retries indexing an unchanged checkout when the durable index cursor is behind', async () => {
+    const f = fixture();
+    const a = seedBareRepo(tempDir('gbrain-bare-'), 'a');
+    f.setRepos({ 'ws/alice1/proj-a': a.bare });
+    const opts = {checkoutsDir: f.checkouts};
+    await runGitoliteSyncCore(opts, f.deps);
+    const report = await runGitoliteSyncCore(opts, {...f.deps, indexedCommit: async () => null});
+    expect(report.repos[0].action).toBe('unchanged');
+    expect(report.repos[0].synced).toBe(true);
+  });
+
   test('vanished repos are reported, not deleted', async () => {
     const f = fixture();
     const root = tempDir('gbrain-bare-');
@@ -192,25 +203,22 @@ describe('runGitoliteSyncCore', () => {
 
   // ── cowork M4 Task 3: device sweep hooked at the tail ─────────────────────
 
-  test('no sweepDevices dep injected -> report carries empty swept_devices/legacy_keys/skipped_devices (back-compat default)', async () => {
+  test('omitting sweepDevices leaves the swept and skipped device lists empty', async () => {
     const f = fixture();
     const r = await runGitoliteSyncCore({ checkoutsDir: f.checkouts }, f.deps);
     expect(r.swept_devices).toEqual([]);
-    expect(r.legacy_keys).toEqual([]);
     expect(r.skipped_devices).toEqual([]);
   });
 
   test('sweepDevices dep result folds into the report, including skipped_devices', async () => {
     const f = fixture();
     const sweptDevices = [{ slug: 'alice1', deviceId: 'laptop', clientId: 'client-a', lastActiveAt: '2026-01-01T00:00:00.000Z', ageDays: 200 }];
-    const legacyKeys = [{ file: 'bob2.pub', slug: 'bob2' }];
     const skippedDevices = [{ slug: 'carol3', deviceId: 'phone', reason: 'client_id changed since the snapshot was taken (concurrent re-provision: was "client-old", now "client-new") — skipped this round' }];
     const r = await runGitoliteSyncCore({ checkoutsDir: f.checkouts }, {
       ...f.deps,
-      sweepDevices: async () => ({ swept_devices: sweptDevices, legacy_keys: legacyKeys, errors: [], skipped: skippedDevices }),
+      sweepDevices: async () => ({ swept_devices: sweptDevices, errors: [], skipped: skippedDevices }),
     });
     expect(r.swept_devices).toEqual(sweptDevices);
-    expect(r.legacy_keys).toEqual(legacyKeys);
     expect(r.skipped_devices).toEqual(skippedDevices);
     expect(r.ok).toBe(true); // sweep succeeding doesn't change repo-convergence ok
   });
@@ -227,7 +235,6 @@ describe('runGitoliteSyncCore', () => {
     expect(r.ok).toBe(true);
     expect(r.repos[0]?.action).toBe('cloned');
     expect(r.swept_devices).toEqual([]);
-    expect(r.legacy_keys).toEqual([]);
     expect(r.skipped_devices).toEqual([]);
   });
 });

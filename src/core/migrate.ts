@@ -5868,6 +5868,9 @@ export const MIGRATIONS: Migration[] = [
     sql: `
       CREATE TABLE IF NOT EXISTS provision_users (
         netcowork_user_id TEXT PRIMARY KEY,
+        business_user_id TEXT,
+        cowork_id TEXT,
+        CONSTRAINT provision_users_business_cowork_key UNIQUE (business_user_id, cowork_id),
         slug              TEXT NOT NULL UNIQUE,
         username          TEXT NOT NULL,
         created_at        TIMESTAMPTZ NOT NULL DEFAULT now()
