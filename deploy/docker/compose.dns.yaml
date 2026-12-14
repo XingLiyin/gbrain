@@ -1,0 +1,8 @@
+# Optional override. Supply both internal resolvers in .env.
+services:
+  db:
+    dns: &resolvers
+      - "${GBRAIN_DNS_1:?set GBRAIN_DNS_1}"
+      - "${GBRAIN_DNS_2:?set GBRAIN_DNS_2}"
+  brain:
+    dns: *resolvers

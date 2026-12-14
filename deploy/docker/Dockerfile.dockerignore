@@ -19,3 +19,6 @@ deploy/docker/data
 deploy/docker/bootstrap
 deploy/docker/hostkeys
 deploy/docker/.env
+deploy/docker/certs
+deploy/docker/images.tar
+deploy/docker/out

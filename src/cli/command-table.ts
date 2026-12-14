@@ -398,6 +398,7 @@ export const CLI_COMMANDS: readonly CliCommandRecord[] = [  // Pre-connect: disp
   { name: 'onboarding', phase: 'post-connect', thinClient: 'refuse', selfHelp: true, load: () => import('./commands/onboarding.ts') },
   // roadmap PR 3: the value card, trusted local CLI only in phase 1 (no MCP operation, no thin-client routing).
   { name: 'value', phase: 'post-connect', thinClient: 'refuse', selfHelp: true, json: 'document', read_only: true, slowRead: () => 'the value card counts', load: () => import('./commands/value.ts') },
+  { name: 'netlive-check', phase: 'pre-connect', thinClient: 'none', selfHelp: true, skipStartupHooks: true, load: () => import('./commands/netlive-check.ts') },
   { name: 'provision', phase: 'post-connect', thinClient: 'refuse', load: () => import('./commands/provision.ts') },
   { name: 'gitolite-sync', phase: 'post-connect', thinClient: 'refuse', load: () => import('./commands/gitolite-sync.ts') },
   { name: 'propose', phase: 'post-connect', thinClient: 'refuse', selfHelp: true, load: () => import('./commands/propose.ts') },

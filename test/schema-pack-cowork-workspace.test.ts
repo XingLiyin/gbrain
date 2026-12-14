@@ -30,7 +30,7 @@ describe('cowork-workspace bundled pack', () => {
     expect(pack.extends).toBe('gbrain-base');
   });
 
-  test('declares the three mirror-repo page types with the right gates', () => {
+  test('declares the mirror-repo page types with the right gates', () => {
     const pack = loadCoworkPack();
     const byName = new Map(pack.page_types.map(t => [t.name, t]));
 
@@ -44,8 +44,54 @@ describe('cowork-workspace bundled pack', () => {
     // 沉淀页带 facts fence,必须 extractable 才能落 facts 表。
     expect(session?.extractable).toBe(true);
 
+    const task = byName.get('task-publication');
+    expect(task?.path_prefixes).toContain('tasks/');
+    expect(task?.extractable).toBe(true);
+    expect(pack.link_types.map(t => t.name)).toEqual(expect.arrayContaining(['cites', 'revises']));
+
     const state = byName.get('state');
     expect(state?.path_prefixes).toContain('_state');
     expect(state?.extractable).toBe(false);
   });
 });
+
+test('workspace task citations and corrections survive DB extraction and graph traversal', async () => {
+  const { PGLiteEngine } = await import('../src/core/pglite-engine.ts');
+  const { parseMarkdown } = await import('../src/core/markdown.ts');
+  const { extractStaleFromDB } = await import('../src/commands/extract.ts');
+  const engine = new PGLiteEngine();
+  try {
+    await engine.connect({});
+    await engine.initSchema();
+    const sourceId = 'ws-test-graph';
+    await engine.executeRaw('INSERT INTO sources (id, name) VALUES ($1, $1)', [sourceId]);
+    await engine.setConfig('schema_pack.source.' + sourceId, 'cowork-workspace');
+    await engine.setConfig('line_grammar.enabled', 'true');
+    const rows = [
+      ['sessions/s1', 'session', '**目标更新**\n\n**[[tasks/s1/verify|复核]]**'],
+      ['sessions/s2', 'session', '- cites [[sessions/s1]]'],
+      ['tasks/s1/count', 'task-publication', '初次盘点'],
+      ['tasks/s1/verify', 'task-publication', '- cites [[tasks/s1/count]]\n  依据　复用盘点清单'],
+      ['tasks/s2/correct', 'task-publication', '- revises [[tasks/s1/verify]]\n  依据　复核后修正数字'],
+    ];
+    for (const [slug, type, body] of rows) {
+      const markdown = `---\ntitle: Example\n---\n\n<!-- netlive-keeper:relations -->\n## 相关引用\n\n${body}\n<!-- /netlive-keeper:relations -->\n\n# Example\n`;
+      const page = parseMarkdown(markdown, slug + '.md', { activePack: loadCoworkPack() });
+      expect(page.type).toBe(type);
+      await engine.executeRaw(
+        'INSERT INTO pages (source_id,slug,type,title,compiled_truth,timeline) VALUES ($1,$2,$3,$2,$4,$5)',
+        [sourceId, slug, page.type, page.compiled_truth, page.timeline],
+      );
+    }
+    await extractStaleFromDB(engine, { dryRun: false, jsonMode: false, quiet: true,
+      includeFrontmatter: false, sourceIdFilter: sourceId, catchUp: true });
+    const walk = async (slug: string, direction: 'in' | 'out', linkType?: string) =>
+      (await engine.traversePathsDetailed(slug, { sourceId, depth: 1, direction, linkType })).paths;
+    expect(await walk('tasks/s1/count', 'in', 'cites')).toContainEqual(expect.objectContaining({ from_slug: 'tasks/s1/verify' }));
+    expect(await walk('tasks/s1/verify', 'in', 'revises')).toContainEqual(expect.objectContaining({ from_slug: 'tasks/s2/correct' }));
+    expect(await walk('sessions/s1', 'out')).toContainEqual(expect.objectContaining({ to_slug: 'tasks/s1/verify' }));
+    expect(await walk('sessions/s2', 'out', 'cites')).toContainEqual(expect.objectContaining({ to_slug: 'sessions/s1' }));
+  } finally {
+    await engine.disconnect();
+  }
+}, 120_000);

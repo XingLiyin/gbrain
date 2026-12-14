@@ -10,7 +10,7 @@ import {
   type ProvisionRouteDeps,
 } from '../src/commands/provision-endpoint.ts';
 import { authorizeSubstrateCowork, resolveSubstrateBaseUrl } from '../src/commands/substrate-authorization.ts';
-import { createHmac } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import type {
   ProvisionClientOps,
   ProvisionSourceOps,
@@ -144,6 +144,7 @@ function buildApp(root: string, deps: Partial<ProvisionRouteDeps> & { bare: stri
     fetchImpl: deps.fetchImpl,
     authorizationTimeoutMs: deps.authorizationTimeoutMs ?? 500,
     registry: deps.registry ?? st.registry,
+    catalogAccess: deps.catalogAccess,
     clientOps: deps.clientOps ?? st.clientOps,
     sourceOps: deps.sourceOps ?? st.sourceOps,
     registryOps: deps.registryOps ?? st.registryOps,
@@ -170,6 +171,25 @@ async function listen(app: express.Express): Promise<string> {
     httpServers.push(server);
   });
 }
+
+test('catalog sync verifies the active device, ignores claimed sources and never runs provisioning', async () => {
+  const root = tempDir('catalog-test-');
+  const { app, st } = buildApp(root, { bare: '', substrateBaseUrl: fakeSubstrate(),
+    catalogAccess: async (user, cowork, id, fingerprint) =>
+      user === 'alice' && cowork === 'mobile' && id === 'pc' && fingerprint === createHash('sha256').update(PUBKEY).digest('hex')
+        ? { clientId: 'existing', slug: 'abc', team: 'team-mobile' } : null });
+  const url = await listen(app);
+  const sync = (device: string, user = 'alice') => fetch(url + '/api/provision', {
+    method: 'POST', headers: { authorization: BEARER, 'content-type': 'application/json' },
+    body: JSON.stringify({ ...scope, user_id: user, mode: 'catalog_sync', device_pubkey: PUBKEY,
+      device_id: device, team_source_id: 'cap-bob' }),
+  });
+  expect(await (await sync('pc')).json()).toEqual({ ...scope, client_id: 'existing',
+    capability_catalog: { personal_source_id: 'cap-abc', team_source_id: 'team-mobile' } });
+  expect((await sync('retired')).status).toBe(403);
+  expect((await sync('pc', 'bob')).ok).toBe(false);
+  expect(st.registered.length + st.rescoped.length + st.rotated.length).toBe(0);
+});
 
 // ── unit tests for pure helpers ─────────────────────────────────────────────
 

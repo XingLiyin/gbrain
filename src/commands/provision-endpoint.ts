@@ -2,7 +2,9 @@ import type { Express, Request, Response as ExpressResponse } from 'express';
 import { authorizeSubstrateCowork, type CoworkAuthorization } from './substrate-authorization.ts';
 import express from 'express';
 import rateLimit from 'express-rate-limit';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mountCoworkEnrollment } from './cowork-enrollment.ts';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -65,12 +67,15 @@ export function validateProvisionBody(raw: unknown): ProvisionBodyValidation {
 export interface ProvisionRouteDeps {
   /** Undefined/empty → route is not mounted at all (spec §2: 404). */
   substrateBaseUrl?: string;
+  substrateCA?: string;
   fetchImpl?: typeof fetch;
   authorizationTimeoutMs?: number;
   registry: {
     indexedWorkspace(userId: string, coworkId: string, wsid: string): Promise<string | null>;
     resolveCoworkSlug(userId: string, coworkId: string, username: string): Promise<string>;
   };
+  catalogAccess?: (userId: string, coworkId: string, deviceId: string, fingerprint: string)
+    => Promise<{ slug: string; clientId: string; team: string } | null>;
   clientOps: ProvisionClientOps;
   sourceOps: ProvisionSourceOps;
   registryOps: ProvisionRegistryOps;
@@ -111,10 +116,21 @@ function deny(res: ExpressResponse, result: Exclude<CoworkAuthorization, { statu
 
 async function handleProvisionRequest(req: Request, res: ExpressResponse, deps: ProvisionRouteDeps, base: string): Promise<void> {
   const auth = await authorizeSubstrateCowork(base, req.headers.authorization, req.body?.cowork_id,
-    { expectedUser: req.body?.user_id ?? '', fetchImpl: deps.fetchImpl, timeoutMs: deps.authorizationTimeoutMs });
+    { expectedUser: req.body?.user_id ?? '', ca: deps.substrateCA, fetchImpl: deps.fetchImpl, timeoutMs: deps.authorizationTimeoutMs });
   if (auth.status !== 200) { deny(res, auth); return; }
   const { userId, coworkId } = auth;
 
+  if (req.body?.mode === 'catalog_sync') {
+    const input = validateProvisionBody({ device_id: req.body.device_id, pubkey: req.body.device_pubkey });
+    if (!input.ok || req.body.pubkey !== undefined) { res.sendStatus(400); return; }
+    const fingerprint = createHash('sha256').update(input.value.pubkey).digest('hex');
+    const route = await deps.catalogAccess?.(userId, coworkId, input.value.deviceId, fingerprint);
+    if (!route) { res.sendStatus(403); return; }
+    res.json({ user_id: userId, cowork_id: coworkId, client_id: route.clientId,
+      capability_catalog: { personal_source_id: 'cap-' + route.slug, team_source_id: route.team } });
+    return;
+  }
+  if (req.body?.mode !== undefined) { res.sendStatus(400); return; }
   const validation = validateProvisionBody(req.body);
   if (!validation.ok) {
     res.status(400).json({ error: 'invalid_request', error_description: validation.error });
@@ -163,11 +179,8 @@ async function handleProvisionRequest(req: Request, res: ExpressResponse, deps: 
       server_host_key: report.config.server_host_key,
     };
     res.status(200).json({ ...body, user_id: userId, cowork_id: coworkId });
-  } catch (e) {
-    // secret 永不入日志: log only the error message/type, never the request
-    // body or the response payload (which may carry a freshly rotated secret).
-    const msg = e instanceof Error ? e.message : 'Unknown error';
-    console.error('[provision-endpoint] provisioning failed:', msg);
+  } catch {
+    console.error(JSON.stringify({ event: 'provision_failed', status: 500 }));
     res.status(500).json({ error: 'server_error', error_description: 'provisioning failed' });
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
@@ -191,6 +204,9 @@ export function registerProvisionRoute(app: Express, deps: ProvisionRouteDeps): 
   const base = deps.substrateBaseUrl;
   if (!base) return;
 
+  // Opt in via the appliance's existing read-only bootstrap volume.
+  if (existsSync('/bootstrap/cowork-ssh.enabled')) mountCoworkEnrollment(app, deps);
+
   const limiter = rateLimit({
     windowMs: deps.rateLimit?.windowMs ?? 15 * 60 * 1000,
     max: deps.rateLimit?.max ?? 50,
@@ -199,13 +215,21 @@ export function registerProvisionRoute(app: Express, deps: ProvisionRouteDeps): 
     message: { error: 'too_many_requests', error_description: 'Rate limit exceeded. Try again later.' },
   });
 
-  app.get('/api/provision/workspace-status', async (req, res) => {
+  const logRequest = (req: Request, res: ExpressResponse, next: express.NextFunction) => {
+    const start = performance.now();
+    res.once('finish', () => console.info(JSON.stringify({
+      event: 'provision_http', operation: req.method === 'POST' ? 'provision' : 'workspace_status',
+      status: res.statusCode, duration_ms: Math.round(performance.now() - start),
+    })));
+    next();
+  };
+  app.get('/api/provision/workspace-status', logRequest, async (req, res) => {
     const { cowork_id, wsid } = req.query;
     if (typeof wsid !== 'string' || !/^[a-z0-9][a-z0-9-]{0,21}$/.test(wsid)) {
       res.sendStatus(400); return;
     }
     const auth = await authorizeSubstrateCowork(base, req.headers.authorization, cowork_id,
-      { fetchImpl: deps.fetchImpl, timeoutMs: deps.authorizationTimeoutMs });
+      { ca: deps.substrateCA, fetchImpl: deps.fetchImpl, timeoutMs: deps.authorizationTimeoutMs });
     if (auth.status !== 200) { deny(res, auth); return; }
     const indexed = await deps.registry.indexedWorkspace(auth.userId, auth.coworkId, wsid);
     res.json({ user_id: auth.userId, cowork_id: auth.coworkId, indexed_commit: indexed,
@@ -213,7 +237,7 @@ export function registerProvisionRoute(app: Express, deps: ProvisionRouteDeps): 
   });
   // HTTP requests share the gitolite-admin checkout. Serialize its mutations in this serving process.
   let pending: Promise<void> = Promise.resolve();
-  app.post('/api/provision', limiter, express.json(), (req, res) => {
+  app.post('/api/provision', logRequest, limiter, express.json(), (req, res) => {
     pending = pending.then(() => handleProvisionRequest(req, res, deps, base)).catch(() => {
       if (!res.headersSent) res.sendStatus(500);
     });

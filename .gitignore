@@ -73,3 +73,7 @@ graphify-out/
 /deploy/docker/data/
 /deploy/docker/hostkeys/
 /deploy/docker/bootstrap/
+/deploy/docker/certs/
+/deploy/docker/images.tar
+/deploy/docker/out/
+!/deploy/docker/.env.example

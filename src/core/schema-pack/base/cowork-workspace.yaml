@@ -1,26 +1,11 @@
-# cowork-workspace — schema pack for cowork workspace mirror repos.
-#
-# A cowork terminal mirrors each workspace into a git repo
-# (files/ mirrored documents, sessions/ distilled session pages,
-# _state project-state page) and pushes it to the team server, where
-# the checkout is registered as a gbrain source. The repo carries
-# `schema: cowork-workspace` in its gbrain.yml (resolution tier 5),
-# so the source activates this pack with zero server-side config.
-#
-# Retrieval filters on these types (type=session vs type=workspace-file)
-# to separate distilled session knowledge from raw file knowledge inside
-# the same source. Only session pages are extractable: their facts fences
-# feed the facts table; mirrored files and the state page stay out of the
-# extract_facts type gate.
-
 api_version: gbrain-schema-pack-v1
 name: cowork-workspace
-version: 0.1.0
+version: 0.2.0
 gbrain_min_version: 0.42.72.1
 extends: gbrain-base
 description: |
   cowork workspace mirror repos: files/ mirrored workspace documents,
-  sessions/ distilled session pages, _state project-state page.
+  sessions/ goal histories, tasks/ task publications and process reports, _state project-state page.
 
 page_types:
   - name: workspace-file
@@ -39,6 +24,14 @@ page_types:
     extractable: true
     expert_routing: false
 
+  - name: task-publication
+    primitive: temporal
+    path_prefixes:
+      - tasks/
+    aliases: []
+    extractable: true
+    expert_routing: false
+
   - name: state
     primitive: media
     path_prefixes:
@@ -46,3 +39,7 @@ page_types:
     aliases: []
     extractable: false
     expert_routing: false
+
+link_types:
+  - name: cites
+  - name: revises

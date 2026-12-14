@@ -242,6 +242,8 @@ def verify(root, prefix):
                 "-e",
                 "NLC_SUBSTRATE_BASE_URL=http://substrate:8080/substrate/api/",
                 "-e",
+                "NETLIVE_RERANKER_ENABLED=false",
+                "-e",
                 "GBRAIN_PUBLIC_URL=" + base,
                 "-e",
                 "GBRAIN_GITOLITE_PUBLIC_HOST=git@127.0.0.1",
@@ -267,6 +269,8 @@ def verify(root, prefix):
         else:
             raise AssertionError("appliance did not become healthy")
         print("Postgres-backed appliance healthy", flush=True)
+        assert '"status":401' in docker("exec", "-u", "gbrain", app, "gbrain", "netlive-check")
+        assert "false" in docker("exec", app, "su", "-", "gbrain", "-c", "gbrain config get search.reranker.enabled")
 
         def provision(user, cowork, path, bearer):
             return request(
@@ -417,6 +421,16 @@ def verify(root, prefix):
         docker("stop", "-t", "1", auth)
         assert provision("alice", "alpha", path, "alice")[0] == 503
         assert status("alice", "alpha", "local-one")[0] == 503
+        check = command(["docker", "exec", "-u", "gbrain", app, "gbrain", "netlive-check"], check=False)
+        assert check.returncode != 0 and '"ok":false' in check.stdout
+        logs = command(["docker", "logs", app])
+        output = logs.stdout + logs.stderr
+        assert not any(token in output for token in tokens.values())
+        events = [json.loads(line) for line in output.splitlines() if line.startswith('{"event":"')]
+        for operation in ("provision", "workspace_status"):
+            assert any(row.get("operation") == operation and row.get("status") == 503 for row in events)
+        assert any(row["event"] == "substrate_authorization" and row.get("status") == 503
+                   and row.get("reason") in {"dns", "connection", "timeout"} for row in events)
         print(
             "Index SHA, MCP content, foreign MCP reads, workspace status, and foreign Git reads/writes verified",
             flush=True,

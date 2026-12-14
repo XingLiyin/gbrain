@@ -4,7 +4,7 @@
 // OAuth client / source / provision registry 操作用内存 stub。
 import { afterEach, describe, expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -26,7 +26,7 @@ afterEach(() => {
   for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-function bareAdminRepo(root: string): string {
+function bareAdminRepo(root: string, coworkKey?: string): string {
   const bare = join(root, 'gitolite-admin.git');
   const seed = join(root, 'seed');
   spawnSync('git', ['init', '--bare', bare], { encoding: 'utf-8' });
@@ -38,6 +38,10 @@ function bareAdminRepo(root: string): string {
   git('config', 'user.email', 't@example.com');
   git('config', 'user.name', 't');
   writeFileSync(join(seed, 'conf'), '');
+  if (coworkKey) {
+    mkdirSync(join(seed, 'keydir'));
+    writeFileSync(join(seed, 'keydir', 'ckey-' + 'c'.repeat(32) + '.pub'), coworkKey);
+  }
   spawnSync('git', ['-C', seed, 'add', '.'], { encoding: 'utf-8' });
   git('commit', '-m', 'seed', '--allow-empty');
   git('remote', 'add', 'origin', bare);
@@ -135,6 +139,19 @@ test('published Git SSH endpoint is independent of the internal route', () => {
 });
 
 describe('runProvisionCore', () => {
+  test('a cowork public key cannot double as a personal device key', async () => {
+    const root = tempDir('gbrain-prov-');
+    const bare = bareAdminRepo(root, PUBKEY.split(' ').slice(0, 2).join(' '));
+    const st = stubs();
+    await expect(runProvisionCore({
+      userSlug: 'alice1', pubkeyPath: writePubkey(root, PUBKEY), adminUrl: bare,
+      workDir: join(root, 'admin-work'), hostLabel: 'git@team-server', gitPort: 2222,
+      teamSources: [],
+    }, st.clientOps, st.sourceOps, st.registryOps)).rejects.toThrow('cowork key');
+    expect(adminLsTree(bare)).not.toContain('keydir/alice1@cli.pub');
+    expect(st.registered).toHaveLength(0);
+  });
+
   test('first run: pubkey lands in gitolite-admin under <slug>@<device>.pub, client registered, cap source ensured', async () => {
     const root = tempDir('gbrain-prov-');
     const bare = bareAdminRepo(root);

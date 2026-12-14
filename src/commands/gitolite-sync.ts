@@ -24,7 +24,7 @@
  */
 
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, rmdirSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, rmdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { ProvisionRegistry } from '../core/provision-registry.ts';
@@ -32,6 +32,7 @@ import { sqlQueryForEngine } from '../core/sql-query.ts';
 import type { BrainEngine } from '../core/engine.ts';
 import { cliOptsToProgressOptions, getCliOptions } from '../core/cli-options.ts';
 import { createProgress } from '../core/progress.ts';
+import { resolveGbrainYmlSchemaPack } from '../core/storage-config.ts';
 import { addSource, SourceOpError } from '../core/sources-ops.ts';
 import type { DeviceSweepReport, SkippedDevice, SweptDevice } from './device-sweep.ts';
 
@@ -348,7 +349,15 @@ export async function runGitoliteSync(engine: BrainEngine, args: string[]): Prom
           if (!(e instanceof SourceOpError && e.code === 'source_id_taken')) throw e;
           status = 'exists';
         }
-        if (!dryRun) await registry.grantWorkspaceRead(id);
+        if (!dryRun) {
+          // The DB extractor and remote graph readers resolve a pack without a checkout path.
+          const packKey = `schema_pack.source.${id}`;
+          if (lstatSync(join(dir, 'gbrain.yml'), { throwIfNoEntry: false })?.isFile()
+              && resolveGbrainYmlSchemaPack(dir) === 'cowork-workspace' && !(await engine.getConfig(packKey))) {
+            await engine.setConfig(packKey, 'cowork-workspace');
+          }
+          await registry.grantWorkspaceRead(id);
+        }
         return status;
       },
       indexedCommit: async (id) => {

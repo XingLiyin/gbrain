@@ -42,7 +42,7 @@
 
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { sqlQueryForEngine } from '../core/sql-query.ts';
@@ -273,6 +273,15 @@ export async function runProvisionCore(
     must(git(opts.workDir, ['pull', '--ff-only'], opts.gitEnv), 'gitolite-admin pull');
   }
   const keyRel = join('keydir', `${slug}@${deviceId}.pub`);
+  // OpenSSH must resolve a cowork key to exactly one Gitolite principal.
+  const keyDir = join(opts.workDir, 'keydir');
+  if (existsSync(keyDir)) {
+    for (const name of readdirSync(keyDir)) {
+      if (!/^ckey-[a-f0-9]{32}\.pub$/.test(name)) continue;
+      const key = readFileSync(join(keyDir, name), 'utf8').trim().split(/\s+/)[1];
+      if (key === pubkey.split(' ')[1]) throw new Error('cowork key cannot be used as a device key');
+    }
+  }
   const keyAbs = join(opts.workDir, keyRel);
   const before = existsSync(keyAbs) ? readFileSync(keyAbs, 'utf-8').trim() : null;
   let pubkeyOutcome: ProvisionReport['pubkey'];

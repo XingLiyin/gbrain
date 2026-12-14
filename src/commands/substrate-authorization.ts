@@ -1,3 +1,6 @@
+import { X509Certificate } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+
 /** Shared by device provisioning and workspace index status. */
 const SEGMENT = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
 
@@ -19,11 +22,48 @@ export function resolveSubstrateBaseUrl(env: NodeJS.ProcessEnv = process.env): s
   return url.href.replace(/\/+$/, '').replace(/\/api$/i, '');
 }
 
+/** Load once at startup. Never silently fall back to public roots if a CA was configured. */
+export function substrateCA(base: string, file = process.env.NLC_SUBSTRATE_CA_FILE): string | undefined {
+  if (!file?.trim()) return;
+  if (!base.startsWith('https://')) throw new Error('NLC_SUBSTRATE_CA_FILE requires HTTPS');
+  try {
+    const pem = readFileSync(file.trim(), 'utf8');
+    const blocks = /-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g;
+    const certs = pem.match(blocks);
+    if (!certs || pem.replace(blocks, '').trim() || certs.some(cert => !new X509Certificate(cert).ca)) {
+      throw new Error();
+    }
+    return pem;
+  } catch {
+    throw new Error('NLC_SUBSTRATE_CA_FILE must be a readable PEM CA bundle');
+  }
+}
+
+export function networkFailure(error: unknown): string {
+  const e = error as { name?: string; code?: string; cause?: { code?: string } };
+  const code = e?.cause?.code ?? e?.code ?? '';
+  if (e?.name === 'TimeoutError' || /TIMEOUT|TIMEDOUT/.test(code)) return 'timeout';
+  if (/DNS|ENOTFOUND|EAI_|EGETADDRINFO/.test(code)) return 'dns';
+  if (/TLS|CERT|SSL|ISSUER|VERIFY_LEAF|SELF_SIGNED/.test(code)) return 'tls';
+  if (/ECONN|EHOST|ENET|Connection|Socket/.test(code)) return 'connection';
+  if (e?.name === 'SyntaxError') return 'invalid_json';
+  return 'request_failed';
+}
+
+export function requestGrants(base: string, ca?: string, token?: string, request = fetch, timeoutMs = 5000) {
+  return request(base + '/api/me/agents', {
+    headers: token ? { Authorization: 'Bearer ' + token } : {},
+    redirect: 'error',
+    signal: AbortSignal.timeout(timeoutMs),
+    ...(ca ? { tls: { ca, rejectUnauthorized: true } } : {}),
+  });
+}
+
 export type CoworkAuthorization =
   | { status: 200; userId: string; coworkId: string }
   | { status: 400 | 401 | 403 | 503 };
 
-function acceptedTokenSubject(token: string): string | undefined {
+export function acceptedTokenSubject(token: string): string | undefined {
   // The caller must first authenticate these exact token bytes with Substrate.
   try {
     const parts = token.split('.');
@@ -38,33 +78,37 @@ function acceptedTokenSubject(token: string): string | undefined {
 
 export async function authorizeSubstrateCowork(
   base: string, authorization: string | undefined, coworkId: unknown,
-  options: { expectedUser?: unknown; fetchImpl?: typeof fetch; timeoutMs?: number } = {},
+  options: { expectedUser?: unknown; fetchImpl?: typeof fetch; timeoutMs?: number; ca?: string } = {},
 ): Promise<CoworkAuthorization> {
+  const start = performance.now();
+  let upstream_status: number | undefined;
+  const fail = (status: 400 | 401 | 403 | 503, reason: string) => {
+    // No exception text, URLs, headers, identities or response bodies.
+    console.warn(JSON.stringify({ event: 'substrate_authorization', status, reason, upstream_status,
+      duration_ms: Math.round(performance.now() - start) }));
+    return { status };
+  };
   const token = /^Bearer ([^\s,]+)$/i.exec(authorization ?? '')?.[1];
-  if (!token) return { status: 401 };
-  if (typeof coworkId !== 'string' || !SEGMENT.test(coworkId)) return { status: 400 };
-  const request = options.fetchImpl ?? fetch;
+  if (!token) return fail(401, 'missing_bearer');
+  if (typeof coworkId !== 'string' || !SEGMENT.test(coworkId)) return fail(400, 'invalid_cowork');
   try {
-    const grantsResponse = await request(base + '/api/me/agents', {
-      headers: { Authorization: 'Bearer ' + token },
-      redirect: 'error',
-      signal: AbortSignal.timeout(options.timeoutMs ?? 5000),
-    });
+    const grantsResponse = await requestGrants(base, options.ca, token, options.fetchImpl, options.timeoutMs);
+    upstream_status = grantsResponse.status;
     if (grantsResponse.status !== 200) {
       await grantsResponse.body?.cancel();
-      if (grantsResponse.status === 401 || grantsResponse.status === 403) return { status: grantsResponse.status };
-      return { status: 503 };
+      if (upstream_status === 401 || upstream_status === 403) return fail(upstream_status, 'upstream_denied');
+      return fail(503, 'upstream_http');
     }
     const grants: unknown = await grantsResponse.json();
     if (!Array.isArray(grants) || !grants.every(item => typeof item?.agentId === 'string' && item.agentId.trim())) {
-      return { status: 503 };
+      return fail(503, 'invalid_grants');
     }
     const userId = acceptedTokenSubject(token);
-    if (!userId) return { status: 401 };
-    if (options.expectedUser !== undefined && options.expectedUser !== userId) return { status: 403 };
-    if (!grants.some(item => item.agentId === coworkId)) return { status: 403 };
+    if (!userId) return fail(401, 'invalid_subject');
+    if (options.expectedUser !== undefined && options.expectedUser !== userId) return fail(403, 'identity_mismatch');
+    if (!grants.some(item => item.agentId === coworkId)) return fail(403, 'cowork_denied');
     return { status: 200, userId, coworkId };
-  } catch {
-    return { status: 503 };
+  } catch (error) {
+    return fail(503, networkFailure(error));
   }
 }

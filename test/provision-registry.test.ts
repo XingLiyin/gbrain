@@ -285,6 +285,52 @@ test('cowork identity is stable across devices and distinct across coworkers and
   expect(new Set([first, otherSuite, otherUser, legacy]).size).toBe(4);
 });
 
+test('catalog route requires a live device, stable member and both exact grants', async () => {
+  const { catalogAccess } = await import('../src/commands/serve-http-provision.ts');
+  // The bootstrap fixture predates the access_members migration.
+  const { getPGLiteFreshSchema } = await import('../src/core/pglite-fresh-schema.ts');
+  const migrated = new PGlite({ extensions: { vector, pg_trgm } });
+  try {
+    await migrated.exec(getPGLiteFreshSchema(1536, 'test'));
+    const sql = async (strings: TemplateStringsArray, ...values: unknown[]) => {
+      const query = strings.reduce((s, part, i) => s + part + (i < values.length ? '$' + (i + 1) : ''), '');
+      return (await migrated.query(query, values)).rows as any[];
+    };
+    const registry = new ProvisionRegistry({ sql });
+    const access = catalogAccess(sql, 'team-a');
+    const slug = await registry.resolveCoworkSlug('a1', 'suite-a', 'Alice');
+    const member = 'cowork-' + slug;
+    const personal = 'cap-' + slug;
+    await sql`INSERT INTO sources (id, name) VALUES (${personal}, 'personal'), ('team-a', 'Team')`;
+    await sql`INSERT INTO access_members (id) VALUES (${member})`;
+    await sql`INSERT INTO oauth_clients (client_id, client_name, source_id, member_id, federated_read)
+         VALUES ('catalog-client', 'catalog', ${personal}, ${member}, ARRAY[${personal}, 'team-a'])`;
+    await registry.upsertDeviceBySlug(slug, 'pc', { clientId: 'catalog-client', pubkeyFp: 'fp' });
+    const read = () => access('a1', 'suite-a', 'pc', 'fp');
+    expect(await read()).toEqual({ slug, clientId: 'catalog-client', team: 'team-a' });
+    expect(await access('a2', 'suite-a', 'pc', 'fp')).toBeNull();
+    expect(await access('a1', 'suite-b', 'pc', 'fp')).toBeNull();
+    expect(await access('a1', 'suite-a', 'pc', 'other')).toBeNull();
+    const second = await registry.resolveCoworkSlug('a1', 'suite-b', 'Alice');
+    const personalB = 'cap-' + second;
+    const memberB = 'cowork-' + second;
+    await sql`INSERT INTO sources (id, name) VALUES (${personalB}, 'personal B')`;
+    await sql`INSERT INTO access_members (id) VALUES (${memberB})`;
+    await sql`INSERT INTO oauth_clients (client_id, client_name, source_id, member_id, federated_read)
+         VALUES ('client-b', 'catalog B', ${personalB}, ${memberB}, ARRAY[${personalB}, 'team-a'])`;
+    await registry.upsertDeviceBySlug(second, 'pc', { clientId: 'client-b', pubkeyFp: 'fp' });
+    expect(await access('a1', 'suite-b', 'pc', 'fp')).toEqual({ slug: second, clientId: 'client-b', team: 'team-a' });
+    expect(await catalogAccess(sql)('a1', 'suite-b', 'pc', 'fp')).toBeNull();
+    await sql`UPDATE access_members SET disabled_at = now() WHERE id = ${member}`;
+    expect(await read()).toBeNull();
+    await sql`UPDATE access_members SET disabled_at = NULL WHERE id = ${member}`;
+    await sql`UPDATE oauth_clients SET federated_read = ARRAY[${personal}] WHERE client_id = 'catalog-client'`;
+    expect(await read()).toBeNull();
+  } finally {
+    await migrated.close();
+  }
+}, 30_000);
+
 test('new workspace reads follow the active user and Cowork device binding', async () => {
   const mine = await registry.resolveCoworkSlug('u1', 'suite-a', 'Alice');
   const other = await registry.resolveCoworkSlug('u1', 'suite-b', 'Alice');

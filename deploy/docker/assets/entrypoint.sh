@@ -17,6 +17,14 @@ ADMIN_KEY="$GBRAIN_KEYS/gbrain-admin"
 log() { echo "[entrypoint] $*"; }
 die() { echo "[entrypoint] FATAL: $*" >&2; exit 1; }
 
+# Both Compose and plain docker run can bind empty, root-owned directories.
+chown git:git /home/git && chown gbrain:gbrain /srv/gbrain-checkouts "$GBRAIN_HOME" &&
+  chmod 700 /home/git /srv/gbrain-checkouts "$GBRAIN_HOME" || die "无法初始化应用卷权限"
+if [ -n "${NLC_SUBSTRATE_CA_FILE:-}" ]; then
+  su --whitelist-environment=NLC_SUBSTRATE_CA_FILE - gbrain -c 'test -r "$NLC_SUBSTRATE_CA_FILE" && test -s "$NLC_SUBSTRATE_CA_FILE"' ||
+    die "gbrain 无法读取 NLC_SUBSTRATE_CA_FILE，请检查挂载和父目录权限"
+fi
+
 # 存量卷里的 .bash_logout(建卷时从镜像继承)同样会污染 `su -` 退出码,
 # 镜像侧已删,这里补收存量(/home/git 是卷,镜像的删除不会回溯)。
 rm -f /home/git/.bash_logout /home/gbrain/.bash_logout
@@ -47,15 +55,15 @@ if [ ! -f "$MARKER" ]; then
   # gitolite setup 会在 repositories/ 下建仓,属主不对则 mkdir Permission denied。
   mkdir -p /home/git/repositories && chown git:git /home/git/repositories
 
-  # 新建 wild repo 的裸仓 HEAD 取 git 默认分支名。cowork 镜像仓推 main,
-  # 默认 master 会让服务端克隆出空工作树 + 跟踪不存在的分支(sync 侧另有
-  # 收敛兜底,这里让常规路径一开始就对齐)。
-  su - git -c "git config --global init.defaultBranch main"
+  # Gitolite 的 admin 更新钩子及下方种子推送使用 master。
+  su - git -c "git config --global init.defaultBranch master" || die "无法设置管理仓默认分支"
 
   # gitolite 以 git 用户初始化,admin 公钥即引导密钥
   cp "$ADMIN_PUB" /tmp/admin.pub && chown git /tmp/admin.pub
   su - git -c "gitolite setup -pk /tmp/admin.pub" \
     || die "gitolite setup 失败(不落初始化标记,重启可重试)"
+  # 后续创建的领域仓与个人仓使用 main。
+  su - git -c "git config --global init.defaultBranch main" || die "无法设置业务仓默认分支"
 
   touch "$MARKER"
 fi
@@ -162,7 +170,17 @@ su - gbrain -c "rm -rf /tmp/gl-seed" || true
 
 # migrations + serve(gbrain 用户)
 su - gbrain -c "gbrain apply-migrations --yes" || log "apply-migrations 非零退出(首启库可能尚未就绪,serve 侧会重试)"
-su --whitelist-environment=GBRAIN_GITOLITE_PUBLIC_HOST,GBRAIN_GITOLITE_PUBLIC_PORT,NLC_SUBSTRATE_BASE_URL - gbrain -c "\
+if [ "${NETLIVE_GBRAIN_RELATION_LINES:-0}" = 1 ]; then
+  su - gbrain -c "gbrain config set line_grammar.enabled true" || die "无法启用 Keeper 引用的原生关系行"
+fi
+case "${NETLIVE_RERANKER_ENABLED:-preserve}" in
+  true|false)
+    su - gbrain -c "gbrain config set search.reranker.enabled $NETLIVE_RERANKER_ENABLED" || die "无法配置重排序"
+    ;;
+  preserve) ;;
+  *) die "NETLIVE_RERANKER_ENABLED 只接受 true、false 或 preserve" ;;
+esac
+su --whitelist-environment=GBRAIN_GITOLITE_PUBLIC_HOST,GBRAIN_GITOLITE_PUBLIC_PORT,GBRAIN_CATALOG_TEAM_SOURCE,NLC_SUBSTRATE_BASE_URL,NLC_SUBSTRATE_CA_FILE - gbrain -c "\
   GBRAIN_SERVE=1 \
   GBRAIN_GITOLITE_SSH_KEY='$GBRAIN_GITOLITE_SSH_KEY' \
   GBRAIN_GITOLITE_ADMIN_SSH_KEY='$GBRAIN_GITOLITE_ADMIN_SSH_KEY' \
