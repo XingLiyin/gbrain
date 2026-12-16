@@ -39,6 +39,23 @@ export function substrateCA(base: string, file = process.env.NLC_SUBSTRATE_CA_FI
   }
 }
 
+export type SubstrateTLS = { rejectUnauthorized: false } | { rejectUnauthorized: true; ca?: string };
+
+/** Only pass these options to Substrate requests. Never change the process-wide TLS policy. */
+export function resolveSubstrateTLS(base: string, env: NodeJS.ProcessEnv = process.env): SubstrateTLS | undefined {
+  const verify = env.NLC_SUBSTRATE_TLS_VERIFY?.trim() || 'true';
+  if (verify !== 'true' && verify !== 'false') {
+    throw new RangeError('NLC_SUBSTRATE_TLS_VERIFY must be true or false');
+  }
+  if (verify === 'false' && base.startsWith('https://')) {
+    console.warn(JSON.stringify({ event: 'substrate_tls_verification_disabled' }));
+    return { rejectUnauthorized: false };
+  }
+  const ca = substrateCA(base, env.NLC_SUBSTRATE_CA_FILE ?? '');
+  if (!base.startsWith('https://')) return;
+  return ca ? { ca, rejectUnauthorized: true } : { rejectUnauthorized: true };
+}
+
 export function networkFailure(error: unknown): string {
   const e = error as { name?: string; code?: string; cause?: { code?: string } };
   const code = e?.cause?.code ?? e?.code ?? '';
@@ -50,12 +67,12 @@ export function networkFailure(error: unknown): string {
   return 'request_failed';
 }
 
-export function requestGrants(base: string, ca?: string, token?: string, request = fetch, timeoutMs = 5000) {
+export function requestGrants(base: string, tls?: SubstrateTLS, token?: string, request = fetch, timeoutMs = 5000) {
   return request(base + '/api/me/agents', {
     headers: token ? { Authorization: 'Bearer ' + token } : {},
     redirect: 'error',
     signal: AbortSignal.timeout(timeoutMs),
-    ...(ca ? { tls: { ca, rejectUnauthorized: true } } : {}),
+    tls,
   });
 }
 
@@ -76,10 +93,10 @@ export function acceptedTokenSubject(token: string): string | undefined {
   } catch { /* Malformed or unsupported credential. */ }
 }
 
-export async function authorizeSubstrateCowork(
-  base: string, authorization: string | undefined, coworkId: unknown,
-  options: { expectedUser?: unknown; fetchImpl?: typeof fetch; timeoutMs?: number; ca?: string } = {},
-): Promise<CoworkAuthorization> {
+export async function authorizeSubstrateUser(
+  base: string, authorization: string | undefined,
+  options: { expectedUser?: unknown; fetchImpl?: typeof fetch; timeoutMs?: number; tls?: SubstrateTLS } = {},
+): Promise<Exclude<CoworkAuthorization, { status: 200 }> | { status: 200; userId: string; grants: string[] }> {
   const start = performance.now();
   let upstream_status: number | undefined;
   const fail = (status: 400 | 401 | 403 | 503, reason: string) => {
@@ -90,9 +107,8 @@ export async function authorizeSubstrateCowork(
   };
   const token = /^Bearer ([^\s,]+)$/i.exec(authorization ?? '')?.[1];
   if (!token) return fail(401, 'missing_bearer');
-  if (typeof coworkId !== 'string' || !SEGMENT.test(coworkId)) return fail(400, 'invalid_cowork');
   try {
-    const grantsResponse = await requestGrants(base, options.ca, token, options.fetchImpl, options.timeoutMs);
+    const grantsResponse = await requestGrants(base, options.tls, token, options.fetchImpl, options.timeoutMs);
     upstream_status = grantsResponse.status;
     if (grantsResponse.status !== 200) {
       await grantsResponse.body?.cancel();
@@ -106,9 +122,20 @@ export async function authorizeSubstrateCowork(
     const userId = acceptedTokenSubject(token);
     if (!userId) return fail(401, 'invalid_subject');
     if (options.expectedUser !== undefined && options.expectedUser !== userId) return fail(403, 'identity_mismatch');
-    if (!grants.some(item => item.agentId === coworkId)) return fail(403, 'cowork_denied');
-    return { status: 200, userId, coworkId };
+    return { status: 200, userId, grants: grants.map(item => item.agentId) };
   } catch (error) {
     return fail(503, networkFailure(error));
   }
+}
+
+export async function authorizeSubstrateCowork(
+  base: string, authorization: string | undefined, coworkId: unknown,
+  options: Parameters<typeof authorizeSubstrateUser>[2] = {},
+): Promise<CoworkAuthorization> {
+  if (!/^Bearer ([^\s,]+)$/i.test(authorization ?? '')) return { status: 401 };
+  if (typeof coworkId !== 'string' || !SEGMENT.test(coworkId)) return { status: 400 };
+  const user = await authorizeSubstrateUser(base, authorization, options);
+  if (user.status !== 200) return user;
+  if (!user.grants.includes(coworkId)) return { status: 403 };
+  return { status: 200, userId: user.userId, coworkId };
 }

@@ -26,7 +26,7 @@ afterEach(() => {
   for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-function bareAdminRepo(root: string, coworkKey?: string): string {
+function bareAdminRepo(root: string, writerKey?: string, prefix = 'ckey-'): string {
   const bare = join(root, 'gitolite-admin.git');
   const seed = join(root, 'seed');
   spawnSync('git', ['init', '--bare', bare], { encoding: 'utf-8' });
@@ -38,9 +38,9 @@ function bareAdminRepo(root: string, coworkKey?: string): string {
   git('config', 'user.email', 't@example.com');
   git('config', 'user.name', 't');
   writeFileSync(join(seed, 'conf'), '');
-  if (coworkKey) {
+  if (writerKey) {
     mkdirSync(join(seed, 'keydir'));
-    writeFileSync(join(seed, 'keydir', 'ckey-' + 'c'.repeat(32) + '.pub'), coworkKey);
+    writeFileSync(join(seed, 'keydir', prefix + 'c'.repeat(32) + '.pub'), writerKey);
   }
   spawnSync('git', ['-C', seed, 'add', '.'], { encoding: 'utf-8' });
   git('commit', '-m', 'seed', '--allow-empty');
@@ -139,15 +139,15 @@ test('published Git SSH endpoint is independent of the internal route', () => {
 });
 
 describe('runProvisionCore', () => {
-  test('a cowork public key cannot double as a personal device key', async () => {
+  test.each(['cowork', 'general'])('a %s public key cannot double as a personal device key', async scope => {
     const root = tempDir('gbrain-prov-');
-    const bare = bareAdminRepo(root, PUBKEY.split(' ').slice(0, 2).join(' '));
+    const bare = bareAdminRepo(root, PUBKEY.split(' ').slice(0, 2).join(' '), scope === 'general' ? 'gkey-' : 'ckey-');
     const st = stubs();
     await expect(runProvisionCore({
       userSlug: 'alice1', pubkeyPath: writePubkey(root, PUBKEY), adminUrl: bare,
       workDir: join(root, 'admin-work'), hostLabel: 'git@team-server', gitPort: 2222,
       teamSources: [],
-    }, st.clientOps, st.sourceOps, st.registryOps)).rejects.toThrow('cowork key');
+    }, st.clientOps, st.sourceOps, st.registryOps)).rejects.toThrow(scope + ' key');
     expect(adminLsTree(bare)).not.toContain('keydir/alice1@cli.pub');
     expect(st.registered).toHaveLength(0);
   });

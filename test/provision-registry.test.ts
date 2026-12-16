@@ -321,6 +321,22 @@ test('catalog route requires a live device, stable member and both exact grants'
     await registry.upsertDeviceBySlug(second, 'pc', { clientId: 'client-b', pubkeyFp: 'fp' });
     expect(await access('a1', 'suite-b', 'pc', 'fp')).toEqual({ slug: second, clientId: 'client-b', team: 'team-a' });
     expect(await catalogAccess(sql)('a1', 'suite-b', 'pc', 'fp')).toBeNull();
+    const { reconcileCatalog } = await import('../src/commands/catalog-access.ts');
+    const config = { general: 'team-general', coworkers: new Map([['suite-a', 'team-a']]) };
+    const v2 = catalogAccess(sql, config);
+    const lookup = () => v2('a1', 'suite-b', 'pc', 'fp');
+    expect(await lookup()).toBeNull();
+    await sql`INSERT INTO sources (id, name) VALUES ('team-general', 'General')`;
+    await sql`UPDATE oauth_clients SET member_id = NULL WHERE client_id = 'client-b'`;
+    expect(await reconcileCatalog(sql, config, second, false)).toBe(1);
+    expect(await reconcileCatalog(sql, config, second, false)).toBe(1);
+    expect(await lookup()).toEqual({ slug: second, clientId: 'client-b', general: 'team-general', team: null });
+    expect(await access('a1', 'suite-b', 'pc', 'fp')).toBeNull();
+    await reconcileCatalog(sql, config, second, true);
+    expect(await lookup()).toBeNull();
+    await reconcileCatalog(sql, config, slug, false);
+    expect(await v2('a1', 'suite-a', 'pc', 'fp')).toEqual({ slug, clientId: 'catalog-client',
+      general: 'team-general', team: 'team-a' });
     await sql`UPDATE access_members SET disabled_at = now() WHERE id = ${member}`;
     expect(await read()).toBeNull();
     await sql`UPDATE access_members SET disabled_at = NULL WHERE id = ${member}`;

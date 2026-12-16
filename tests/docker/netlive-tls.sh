@@ -26,4 +26,12 @@ export NLC_SUBSTRATE_CA_FILE="$work/ca.crt"
 gbrain netlive-check | grep '"status":401'
 NLC_SUBSTRATE_CA_FILE="$work/server.key" expect_failure invalid_or_unreadable_ca
 NLC_SUBSTRATE_BASE_URL=https://localhost:8443/substrate expect_failure '"reason":"tls"'
-echo 'Verified private CA, anonymous 401, invalid CA, and hostname mismatch'
+NLC_SUBSTRATE_TLS_VERIFY=typo expect_failure invalid_tls_verify
+export NLC_SUBSTRATE_TLS_VERIFY=false NLC_SUBSTRATE_CA_FILE="$work/missing.crt"
+export NLC_SUBSTRATE_BASE_URL=https://localhost:8443/substrate
+gbrain netlive-check 2>warning.log | grep '"status":401'
+grep -q 'substrate_tls_verification_disabled' warning.log
+OLLAMA_BASE_URL=https://localhost:8443 GBRAIN_EMBEDDING_MODEL=ollama:fixture \
+  expect_failure '"service":"ollama","ok":false,"reason":"tls"'
+grep -q '"service":"substrate","ok":true' check.log
+echo 'Verified strict CA and hostname checks, scoped Substrate bypass and strict Ollama TLS'

@@ -6,6 +6,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { catalogSources, catalogRepos } from '../src/commands/catalog-sources.ts';
 import {
   parseGitoliteInfo,
   repoToSourceId,
@@ -120,6 +121,25 @@ function fixture(): Fixture {
 }
 
 describe('runGitoliteSyncCore', () => {
+  test('catalog mapping is explicit, isolated and idempotent', async () => {
+    const f = fixture();
+    const root = tempDir('gbrain-catalog-');
+    const config = { GBRAIN_CATALOG_GENERAL_SOURCE: 'team-general', GBRAIN_CATALOG_COWORK_SOURCES: 'dev:team-dev' };
+    const catalogs = catalogRepos(catalogSources(config));
+    expect(() => catalogSources({ ...config, GBRAIN_CATALOG_TEAM_SOURCE: 'old' })).toThrow();
+    for (const value of ['a:team-general', 'a:team-a,b:team-a', 'a:ws-me', 'a:cap-abc', '../a:team-a']) {
+      expect(() => catalogSources({ ...config, GBRAIN_CATALOG_COWORK_SOURCES: value })).toThrow();
+    }
+    f.setRepos({ general: seedBareRepo(root, 'general').bare, 'cowork/dev': seedBareRepo(root, 'dev').bare,
+      'cowork/other': 'not-authorized' });
+    const run = () => runGitoliteSyncCore({ checkoutsDir: f.checkouts, catalogs }, f.deps);
+    expect((await run()).ok).toBe(true);
+    expect(f.syncCalls.sort()).toEqual(['team-dev', 'team-general']);
+    f.syncCalls.length = 0;
+    expect((await run()).ok).toBe(true);
+    expect(f.syncCalls).toEqual([]);
+  });
+
   test('converges: clone+register+sync → idempotent → incremental on new commit', async () => {
     const f = fixture();
     const root = tempDir('gbrain-bare-');

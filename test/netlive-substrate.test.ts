@@ -1,5 +1,33 @@
 import { expect, spyOn, test } from 'bun:test';
-import { authorizeSubstrateCowork, networkFailure, substrateCA } from '../src/commands/substrate-authorization.ts';
+import { authorizeSubstrateCowork, networkFailure, resolveSubstrateTLS, substrateCA } from '../src/commands/substrate-authorization.ts';
+
+test('Substrate TLS defaults to strict and rejects invalid settings', () => {
+  const base = 'https://example.invalid';
+  expect(resolveSubstrateTLS(base, {})).toEqual({ rejectUnauthorized: true });
+  expect(resolveSubstrateTLS('http://example.invalid', {})).toBeUndefined();
+  expect(() => resolveSubstrateTLS(base, { NLC_SUBSTRATE_TLS_VERIFY: 'flase' })).toThrow('must be true or false');
+  expect(() => resolveSubstrateTLS(base, { NLC_SUBSTRATE_TLS_VERIFY: 'true',
+    NLC_SUBSTRATE_CA_FILE: 'missing-netlive-file.pem' })).toThrow('readable PEM');
+});
+
+test('explicit bypass skips CA loading but preserves redirect and authorization checks', async () => {
+  const log = spyOn(console, 'warn').mockImplementation(() => {});
+  try {
+    const base = 'https://example.invalid';
+    const tls = resolveSubstrateTLS(base, { NLC_SUBSTRATE_TLS_VERIFY: 'false', NLC_SUBSTRATE_CA_FILE: '/unused' });
+    expect(log).toHaveBeenCalledWith(JSON.stringify({ event: 'substrate_tls_verification_disabled' }));
+    let sent: RequestInit | undefined;
+    const fetchImpl = (async (_url, init) => {
+      sent = init;
+      return new Response(null, { status: 403 });
+    }) as typeof fetch;
+    const result = await authorizeSubstrateCowork(base, 'Bearer token', 'cowork', { tls, fetchImpl });
+    expect(sent).toMatchObject({ tls: { rejectUnauthorized: false }, redirect: 'error' });
+    expect(result).toEqual({ status: 403 });
+  } finally {
+    log.mockRestore();
+  }
+});
 
 test('Substrate CA fails closed on misconfiguration', () => {
   expect(substrateCA('https://example.invalid', '')).toBeUndefined();
@@ -16,7 +44,7 @@ test('authorize sends a scoped CA and logs only safe failure data', async () => 
       throw Object.assign(new Error('Bearer private-token'), { code: 'CERT_HAS_EXPIRED' });
     }) as typeof fetch;
     const output = await authorizeSubstrateCowork('https://example.invalid', 'Bearer private-token',
-      'private-cowork', { ca: 'test-bundle', fetchImpl });
+      'private-cowork', { tls: { ca: 'test-bundle', rejectUnauthorized: true }, fetchImpl });
     expect(output).toEqual({ status: 503 });
     expect(sent).toMatchObject({ tls: { ca: 'test-bundle', rejectUnauthorized: true }, redirect: 'error' });
     expect(log).toHaveBeenCalledTimes(1);

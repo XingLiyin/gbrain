@@ -9,7 +9,7 @@ trap 'rm -rf "$work"' EXIT
 cp deploy.sh .env.example "$work"
 cp compose.netlive.yaml "$work/compose.yaml"
 cd "$work"
-mkdir certs hostkeys bootstrap
+mkdir hostkeys bootstrap
 ssh-keygen -q -t ed25519 -N '' -f hostkeys/ssh_host_ed25519_key
 cp hostkeys/ssh_host_ed25519_key.pub bootstrap/admin.pub
 cat >docker <<'DOCKER'
@@ -24,6 +24,7 @@ case "$1 ${2:-}" in
   'inspect -f') echo healthy ;;
   'run --rm')
     if [[ "$*" == *netlive-check* ]]; then
+      [[ "$NLC_SUBSTRATE_TLS_VERIFY" == "${EXPECTED_VERIFY:-false}" ]] || exit 1
       [[ "$NLC_SUBSTRATE_BASE_URL" == https://netlive.example.org/substrate && ! -e offline ]] || exit 1
     fi ;;
 esac
@@ -45,6 +46,19 @@ grep -q 'chown postgres:postgres' calls
 [[ $(grep -c -- '--dns 10.0.0.1 --dns 10.0.0.2' calls) -ge 3 ]]
 grep -q -- '--network-alias db' calls
 grep -q -- '-e NLC_SUBSTRATE_CA_FILE' calls
+[[ $(grep -c -- '-e NLC_SUBSTRATE_TLS_VERIFY' calls) -ge 3 ]]
+if grep -q '/certs:ro' calls; then exit 1; fi
+sed -i 's|^NLC_SUBSTRATE_CA_FILE=.*|NLC_SUBSTRATE_CA_FILE=/certs/ca.crt|' .env
+bash deploy.sh check
+sed -i 's/^NLC_SUBSTRATE_TLS_VERIFY=.*/NLC_SUBSTRATE_TLS_VERIFY=typo/' .env
+if bash deploy.sh check; then exit 1; fi
+sed -i '/^NLC_SUBSTRATE_TLS_VERIFY=/d' .env
+if EXPECTED_VERIFY=true bash deploy.sh check; then exit 1; fi
+mkdir certs
+echo fixture >certs/ca.crt
+EXPECTED_VERIFY=true bash deploy.sh check
+grep -q '/certs:ro' calls
+echo 'NLC_SUBSTRATE_TLS_VERIFY=false' >> .env
 grep -q -- '-e GBRAIN_CATALOG_TEAM_SOURCE' calls
 if grep -Eq 'testsecret|docker0|--pull=always' calls; then exit 1; fi
 touch data/pgdata/existing

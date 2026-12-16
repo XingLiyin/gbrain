@@ -47,6 +47,8 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { sqlQueryForEngine } from '../core/sql-query.ts';
 import { ProvisionRegistry } from '../core/provision-registry.ts';
+import { bindCatalogMember, reconcileCatalog } from './catalog-access.ts';
+import { catalogSources } from './catalog-sources.ts';
 import { GBrainOAuthProvider } from '../core/oauth-provider.ts';
 import type { BrainEngine } from '../core/engine.ts';
 import { addSource, SourceOpError } from '../core/sources-ops.ts';
@@ -137,6 +139,7 @@ export function parseRevokeTarget(ref: string | undefined): ParsedRevokeTarget {
 }
 
 export interface ProvisionClientOps {
+  bindMember?(slug: string, clientId: string): Promise<void>;
   register(name: string, sourceId: string, federatedRead: string[]):
     Promise<{ clientId: string; clientSecret: string | null }>;
   /** 幂等重跑时刷新读面(不滚动 secret)。 */
@@ -277,9 +280,12 @@ export async function runProvisionCore(
   const keyDir = join(opts.workDir, 'keydir');
   if (existsSync(keyDir)) {
     for (const name of readdirSync(keyDir)) {
-      if (!/^ckey-[a-f0-9]{32}\.pub$/.test(name)) continue;
+      if (!/^[cg]key-[a-f0-9]{32}\.pub$/.test(name)) continue;
       const key = readFileSync(join(keyDir, name), 'utf8').trim().split(/\s+/)[1];
-      if (key === pubkey.split(' ')[1]) throw new Error('cowork key cannot be used as a device key');
+      if (key === pubkey.split(' ')[1]) {
+        const scope = name.startsWith('gkey-') ? 'general' : 'cowork';
+        throw new Error(scope + ' key cannot be used as a device key');
+      }
     }
   }
   const keyAbs = join(opts.workDir, keyRel);
@@ -313,11 +319,13 @@ export async function runProvisionCore(
   if (existingDevice) {
     // 设备重跑(注册表命中):刷新读面 + rotate secret。client_id 不变,
     // 旧 secret 对新的 client_credentials 交换立即失效。
+    if (opts.teamSources?.length) await clientOps.bindMember?.(slug, existingDevice.clientId);
     await clientOps.rescope(existingDevice.clientId, federatedRead);
     const { clientSecret } = await clientOps.rotate(existingDevice.clientId);
     client = { clientId: existingDevice.clientId, clientSecret, created: false };
   } else {
     const { clientId, clientSecret } = await clientOps.register(clientName, capId, federatedRead);
+    if (opts.teamSources?.length) await clientOps.bindMember?.(slug, clientId);
     client = { clientId, clientSecret, created: true };
   }
 
@@ -359,6 +367,7 @@ const PROVISION_USAGE = [
   'Usage:',
   '  gbrain provision <user-slug> --pubkey <file> [--device <id>] [--team-sources a,b] [--json]',
   '  gbrain provision list <user-slug> [--json]',
+  '  gbrain provision catalog-reconcile <user-slug> [--revoke]',
   '  gbrain provision revoke <user-slug>@<device-id> [--json]',
   '',
   'revoke != ban. Revoke only clears ONE device\'s credentials (OAuth client +',
@@ -370,6 +379,7 @@ const PROVISION_USAGE = [
 
 export function provisionOperations(engine: BrainEngine, oauthProvider: GBrainOAuthProvider, provisionRegistry: ProvisionRegistry) {
   const clientOps: ProvisionClientOps = {
+    bindMember: (slug, client) => bindCatalogMember(sqlQueryForEngine(engine), slug, client),
     register: async (name, sourceId, federatedRead) => {
       const { clientId, clientSecret } = await oauthProvider.registerClientManual(
         name, ['client_credentials'], PROVISION_CLIENT_SCOPES, [], sourceId, federatedRead,
@@ -414,6 +424,15 @@ export function provisionOperations(engine: BrainEngine, oauthProvider: GBrainOA
 }
 
 export async function runProvision(engine: BrainEngine, args: string[]): Promise<void> {
+  if (args[0] === 'catalog-reconcile') {
+    if (!/^[a-z0-9]{1,6}$/.test(args[1] ?? '') || args.length > 3 || (args[2] && args[2] !== '--revoke')) {
+      throw new Error('Usage: gbrain provision catalog-reconcile <user-slug> [--revoke]');
+    }
+    const count = await engine.transaction(tx =>
+      reconcileCatalog(sqlQueryForEngine(tx), catalogSources(), args[1], args[2] === '--revoke'));
+    console.log('Catalog devices reconciled: ' + count);
+    return;
+  }
   if (args[0] === 'list') {
     await runProvisionList(engine, args.slice(1));
     return;

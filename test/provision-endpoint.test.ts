@@ -72,13 +72,13 @@ const GOOD = testToken();
 const BEARER = 'Bearer ' + GOOD;
 const scope = { user_id: 'alice', cowork_id: 'mobile' };
 
-function fakeSubstrate(): string {
+function fakeSubstrate(grants = [{ agentId: scope.cowork_id, version: 1 }]): string {
   const server = Bun.serve({
     port: 0,
     fetch(req) {
       if (new URL(req.url).pathname !== '/api/me/agents') return new Response(null, { status: 404 });
       if (req.headers.get('Authorization') !== BEARER) return new Response(null, { status: 401 });
-      return Response.json([{ agentId: scope.cowork_id, version: 1 }]);
+      return Response.json(grants);
     },
   });
   servers.push(server);
@@ -145,6 +145,8 @@ function buildApp(root: string, deps: Partial<ProvisionRouteDeps> & { bare: stri
     authorizationTimeoutMs: deps.authorizationTimeoutMs ?? 500,
     registry: deps.registry ?? st.registry,
     catalogAccess: deps.catalogAccess,
+    catalogs: deps.catalogs,
+    browseGeneral: deps.browseGeneral,
     clientOps: deps.clientOps ?? st.clientOps,
     sourceOps: deps.sourceOps ?? st.sourceOps,
     registryOps: deps.registryOps ?? st.registryOps,
@@ -171,6 +173,27 @@ async function listen(app: express.Express): Promise<string> {
     httpServers.push(server);
   });
 }
+
+test('catalog v2 routes and fixed general browsing without Cowork membership', async () => {
+  const root = tempDir('general-test-');
+  const { app, st } = buildApp(root, { bare: '', substrateBaseUrl: fakeSubstrate(),
+    catalogAccess: async () => ({ slug: 'abc', clientId: 'existing', team: null, general: 'team-general' }),
+    browseGeneral: async input => input });
+  const url = await listen(app);
+  const headers = { authorization: BEARER, 'content-type': 'application/json' };
+  const sync = await fetch(url + '/api/provision', { method: 'POST', headers,
+    body: JSON.stringify({ ...scope, mode: 'catalog_sync', device_pubkey: PUBKEY, device_id: 'pc', general_source_id: 'other' }) });
+  expect((await sync.json()).capability_catalog).toEqual({ version: 2, personal_source_id: 'cap-abc',
+    general_source_id: 'team-general', cowork_source_id: null });
+  const withoutCowork = buildApp(root, { bare: '', substrateBaseUrl: fakeSubstrate([]),
+    browseGeneral: async input => input });
+  const browse = await listen(withoutCowork.app) + '/api/catalog/general';
+  expect((await fetch(browse)).status).toBe(401);
+  expect((await fetch(browse + '?source_id=team-other', { headers })).status).toBe(400);
+  expect((await fetch(browse + '?slug=workspaces/x', { headers })).status).toBe(400);
+  expect(await (await fetch(browse + '?q=browser', { headers })).json()).toEqual({ q: 'browser', offset: 0 });
+  expect(st.registered).toHaveLength(0);
+});
 
 test('catalog sync verifies the active device, ignores claimed sources and never runs provisioning', async () => {
   const root = tempDir('catalog-test-');
@@ -300,6 +323,22 @@ describe('Substrate authorization', () => {
 });
 
 describe('POST /api/provision', () => {
+  test('catalog enrollment binds the verified member and only mapped sources', async () => {
+    const root = tempDir('gbrain-catalog-enroll-');
+    const { app, st } = buildApp(root, { bare: bareAdminRepo(root), substrateBaseUrl: fakeSubstrate(),
+      catalogs: { general: 'team-general', coworkers: new Map([['mobile', 'team-mobile'], ['dev', 'team-dev']]) } });
+    const bound: string[] = [];
+    st.clientOps.bindMember = async (slug, client) => { bound.push(slug + ':' + client); };
+    const url = await listen(app);
+    const res = await fetch(url + '/api/provision', {
+      method: 'POST', headers: { authorization: BEARER, 'content-type': 'application/json' },
+      body: JSON.stringify({ ...scope, pubkey: PUBKEY, device_id: 'laptop', team_source_id: 'team-dev' }),
+    });
+    expect(res.status).toBe(200);
+    expect(st.registered[0].federatedRead).toEqual(['cap-scope1', 'team-mobile', 'team-general']);
+    expect(bound).toEqual(['scope1:client-1']);
+  });
+
   test('success: first-time provision returns device settings and lands the pubkey', async () => {
     const root = tempDir('gbrain-provep-');
     const bare = bareAdminRepo(root);

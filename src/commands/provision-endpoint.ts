@@ -1,6 +1,8 @@
 import type { Express, Request, Response as ExpressResponse } from 'express';
-import { authorizeSubstrateCowork, type CoworkAuthorization } from './substrate-authorization.ts';
+import { authorizeSubstrateCowork, authorizeSubstrateUser, type CoworkAuthorization, type SubstrateTLS } from './substrate-authorization.ts';
+import type { GeneralRequest } from './general-catalog.ts';
 import express from 'express';
+import { catalogGrants, type CatalogSources } from './catalog-sources.ts';
 import rateLimit from 'express-rate-limit';
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { mountCoworkEnrollment } from './cowork-enrollment.ts';
@@ -67,15 +69,17 @@ export function validateProvisionBody(raw: unknown): ProvisionBodyValidation {
 export interface ProvisionRouteDeps {
   /** Undefined/empty → route is not mounted at all (spec §2: 404). */
   substrateBaseUrl?: string;
-  substrateCA?: string;
+  substrateTLS?: SubstrateTLS;
   fetchImpl?: typeof fetch;
   authorizationTimeoutMs?: number;
   registry: {
     indexedWorkspace(userId: string, coworkId: string, wsid: string): Promise<string | null>;
     resolveCoworkSlug(userId: string, coworkId: string, username: string): Promise<string>;
   };
+  catalogs?: CatalogSources;
+  browseGeneral?: (request: GeneralRequest) => Promise<unknown>;
   catalogAccess?: (userId: string, coworkId: string, deviceId: string, fingerprint: string)
-    => Promise<{ slug: string; clientId: string; team: string } | null>;
+    => Promise<{ slug: string; clientId: string; team: string | null; general?: string } | null>;
   clientOps: ProvisionClientOps;
   sourceOps: ProvisionSourceOps;
   registryOps: ProvisionRegistryOps;
@@ -116,7 +120,7 @@ function deny(res: ExpressResponse, result: Exclude<CoworkAuthorization, { statu
 
 async function handleProvisionRequest(req: Request, res: ExpressResponse, deps: ProvisionRouteDeps, base: string): Promise<void> {
   const auth = await authorizeSubstrateCowork(base, req.headers.authorization, req.body?.cowork_id,
-    { expectedUser: req.body?.user_id ?? '', ca: deps.substrateCA, fetchImpl: deps.fetchImpl, timeoutMs: deps.authorizationTimeoutMs });
+    { expectedUser: req.body?.user_id ?? '', tls: deps.substrateTLS, fetchImpl: deps.fetchImpl, timeoutMs: deps.authorizationTimeoutMs });
   if (auth.status !== 200) { deny(res, auth); return; }
   const { userId, coworkId } = auth;
 
@@ -125,9 +129,11 @@ async function handleProvisionRequest(req: Request, res: ExpressResponse, deps: 
     if (!input.ok || req.body.pubkey !== undefined) { res.sendStatus(400); return; }
     const fingerprint = createHash('sha256').update(input.value.pubkey).digest('hex');
     const route = await deps.catalogAccess?.(userId, coworkId, input.value.deviceId, fingerprint);
-    if (!route) { res.sendStatus(403); return; }
+    if (!route) { res.status(403).json({ error: 'catalog_grant_unavailable' }); return; }
     res.json({ user_id: userId, cowork_id: coworkId, client_id: route.clientId,
-      capability_catalog: { personal_source_id: 'cap-' + route.slug, team_source_id: route.team } });
+      capability_catalog: { personal_source_id: 'cap-' + route.slug,
+        ...(route.team ? { team_source_id: route.team } : {}),
+        ...(route.general ? { version: 2, cowork_source_id: route.team, general_source_id: route.general } : {}) } });
     return;
   }
   if (req.body?.mode !== undefined) { res.sendStatus(400); return; }
@@ -152,6 +158,7 @@ async function handleProvisionRequest(req: Request, res: ExpressResponse, deps: 
     const report = await runProvisionCore(
       {
         userSlug: slug,
+        teamSources: deps.catalogs ? catalogGrants(deps.catalogs, coworkId) : undefined,
         pubkeyPath,
         deviceId,
         deviceName,
@@ -223,13 +230,36 @@ export function registerProvisionRoute(app: Express, deps: ProvisionRouteDeps): 
     })));
     next();
   };
+  if (deps.browseGeneral) {
+    app.get('/api/catalog/general', limiter, async (req, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const { slug, q, offset = '0' } = req.query;
+      if (Object.keys(req.query).some(k => !['q', 'slug', 'offset'].includes(k))
+          || (slug !== undefined && (typeof slug !== 'string' || q !== undefined
+            || !/^capabilities\/[a-z0-9_-]+(?:\/[a-z0-9_-]+)*$/.test(slug) || slug.length > 1024))
+          || (q !== undefined && (typeof q !== 'string' || !q.trim() || q.length > 512))
+          || typeof offset !== 'string' || !/^\d{1,5}$/.test(offset)) {
+        res.sendStatus(400); return;
+      }
+      const auth = await authorizeSubstrateUser(base, req.headers.authorization,
+        { tls: deps.substrateTLS, fetchImpl: deps.fetchImpl, timeoutMs: deps.authorizationTimeoutMs });
+      if (auth.status !== 200) { deny(res, auth); return; }
+      try {
+        const result = await deps.browseGeneral!({ slug, q, offset: Number(offset) });
+        if (result == null) { res.sendStatus(404); return; }
+        res.json(result);
+      } catch (error) {
+        res.sendStatus((error as { code?: string })?.code === 'page_not_found' ? 404 : 503);
+      }
+    });
+  }
   app.get('/api/provision/workspace-status', logRequest, async (req, res) => {
     const { cowork_id, wsid } = req.query;
     if (typeof wsid !== 'string' || !/^[a-z0-9][a-z0-9-]{0,21}$/.test(wsid)) {
       res.sendStatus(400); return;
     }
     const auth = await authorizeSubstrateCowork(base, req.headers.authorization, cowork_id,
-      { ca: deps.substrateCA, fetchImpl: deps.fetchImpl, timeoutMs: deps.authorizationTimeoutMs });
+      { tls: deps.substrateTLS, fetchImpl: deps.fetchImpl, timeoutMs: deps.authorizationTimeoutMs });
     if (auth.status !== 200) { deny(res, auth); return; }
     const indexed = await deps.registry.indexedWorkspace(auth.userId, auth.coworkId, wsid);
     res.json({ user_id: auth.userId, cowork_id: auth.coworkId, indexed_commit: indexed,

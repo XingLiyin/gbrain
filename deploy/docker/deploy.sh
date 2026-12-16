@@ -40,8 +40,8 @@ esac
 # Read only named, unquoted fields. Never source user-supplied shell code.
 [[ -f .env ]] || die '请先按 README 配置 .env'
 unset GBRAIN_HTTP_BIND GBRAIN_HTTP_PORT GBRAIN_GITOLITE_PUBLIC_PORT GBRAIN_EMBEDDING_MODEL \
-  GBRAIN_EMBEDDING_DIMENSIONS GBRAIN_CATALOG_TEAM_SOURCE NETLIVE_RERANKER_ENABLED \
-  GBRAIN_DNS_1 GBRAIN_DNS_2 NLC_SUBSTRATE_CA_FILE
+  GBRAIN_EMBEDDING_DIMENSIONS GBRAIN_CATALOG_TEAM_SOURCE GBRAIN_CATALOG_GENERAL_SOURCE GBRAIN_CATALOG_COWORK_SOURCES NETLIVE_RERANKER_ENABLED \
+  GBRAIN_DNS_1 GBRAIN_DNS_2 NLC_SUBSTRATE_TLS_VERIFY NLC_SUBSTRATE_CA_FILE
 declare -A seen=()
 while IFS= read -r line || [[ -n "$line" ]]; do
   line=${line%$'\r'}
@@ -51,11 +51,15 @@ while IFS= read -r line || [[ -n "$line" ]]; do
   value=${BASH_REMATCH[2]}
   case "$key" in
     GBRAIN_COWORK_AUTHORITY_URL) die '旧变量 GBRAIN_COWORK_AUTHORITY_URL 已停用，请配置 NLC_SUBSTRATE_BASE_URL' ;;
-    POSTGRES_PASSWORD|GBRAIN_PUBLIC_URL|GBRAIN_HTTP_BIND|GBRAIN_HTTP_PORT|GBRAIN_GITOLITE_PUBLIC_HOST|GBRAIN_GITOLITE_PUBLIC_PORT|NLC_SUBSTRATE_BASE_URL|NLC_SUBSTRATE_CA_FILE|OLLAMA_BASE_URL|GBRAIN_EMBEDDING_MODEL|GBRAIN_EMBEDDING_DIMENSIONS|GBRAIN_CATALOG_TEAM_SOURCE|NETLIVE_RERANKER_ENABLED|GBRAIN_DNS_1|GBRAIN_DNS_2) ;;
+    POSTGRES_PASSWORD|GBRAIN_PUBLIC_URL|GBRAIN_HTTP_BIND|GBRAIN_HTTP_PORT|GBRAIN_GITOLITE_PUBLIC_HOST|GBRAIN_GITOLITE_PUBLIC_PORT|NLC_SUBSTRATE_BASE_URL|NLC_SUBSTRATE_TLS_VERIFY|NLC_SUBSTRATE_CA_FILE|OLLAMA_BASE_URL|GBRAIN_EMBEDDING_MODEL|GBRAIN_EMBEDDING_DIMENSIONS|GBRAIN_CATALOG_TEAM_SOURCE|GBRAIN_CATALOG_GENERAL_SOURCE|GBRAIN_CATALOG_COWORK_SOURCES|NETLIVE_RERANKER_ENABLED|GBRAIN_DNS_1|GBRAIN_DNS_2) ;;
     *) die "未支持的 .env 配置项 $key" ;;
   esac
   [[ -z "${seen[$key]:-}" ]] || die "重复配置 $key"
-  [[ "$value" =~ ^[a-zA-Z0-9_./:@+-]*$ ]] || die "$key 含不支持的字符，请使用未加引号的值"
+  if [[ "$key" == GBRAIN_CATALOG_COWORK_SOURCES ]]; then
+    [[ "$value" =~ ^[a-z0-9:,-]*$ ]] || die "$key 须使用 dev:team-dev,ops:team-ops 格式"
+  else
+    [[ "$value" =~ ^[a-zA-Z0-9_./:@+-]*$ ]] || die "$key 含不支持的字符，请使用未加引号的值"
+  fi
   seen[$key]=1
   export "$key=$value"
 done < .env
@@ -84,9 +88,15 @@ for ip in "${GBRAIN_DNS_1:-}" "${GBRAIN_DNS_2:-}"; do
   [[ -z "$ip" ]] || dns+=(--dns "$ip")
 done
 if ! grep -Eq '^[[:space:]]*nameserver[[:space:]]+' /etc/resolv.conf; then warn '宿主机没有 nameserver，请确认容器 DNS'; fi
-if [[ -n "${NLC_SUBSTRATE_CA_FILE:-}" ]]; then
+export NLC_SUBSTRATE_TLS_VERIFY=${NLC_SUBSTRATE_TLS_VERIFY:-true}
+[[ "$NLC_SUBSTRATE_TLS_VERIFY" =~ ^(true|false)$ ]] || die 'NLC_SUBSTRATE_TLS_VERIFY 只能是 true 或 false'
+substrate_args=(-e NLC_SUBSTRATE_BASE_URL -e NLC_SUBSTRATE_TLS_VERIFY -e NLC_SUBSTRATE_CA_FILE)
+if [[ "$NLC_SUBSTRATE_TLS_VERIFY" == false && "$NLC_SUBSTRATE_BASE_URL" == https://* ]]; then
+  warn '已跳过 Substrate HTTPS 证书及主机名校验，仅限可信内网'
+elif [[ -n "${NLC_SUBSTRATE_CA_FILE:-}" ]]; then
   [[ "$NLC_SUBSTRATE_CA_FILE" =~ ^/certs/[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$ && -s ".$NLC_SUBSTRATE_CA_FILE" ]] || die '请将 CA 放入 certs 并填写 /certs/文件名'
   [[ "$NLC_SUBSTRATE_BASE_URL" == https://* ]] || die '配置 CA 时必须使用 HTTPS'
+  substrate_args+=(-v "$root/certs:/certs:ro")
 fi
 [[ -f bootstrap/admin.pub ]] && ssh-keygen -lf bootstrap/admin.pub >/dev/null || die '缺少有效的 bootstrap/admin.pub'
 [[ -s hostkeys/ssh_host_ed25519_key && -s hostkeys/ssh_host_ed25519_key.pub ]] || die '请先按 README 生成 SSH 主机密钥'
@@ -96,7 +106,6 @@ if [[ "$action" != check ]]; then
 fi
 pub=$(ssh-keygen -y -P '' -f hostkeys/ssh_host_ed25519_key) || die '检查私钥权限（0600）和格式'
 [[ $(awk '{print $1,$2}' <<< "$pub") == "$(awk '{print $1,$2}' hostkeys/ssh_host_ed25519_key.pub)" ]] || die '主机公私钥不匹配'
-[[ -d certs ]] || die '请先创建 certs 目录（无内网 CA 时可为空）'
 
 # Reuse the two literal image names from the shipped Netlive manifest.
 manifest=compose.yaml
@@ -155,9 +164,9 @@ else
 fi
 
 # Test DNS, TLS and Ollama on a user-defined network before stopping anything.
-probe_env=(-e NLC_SUBSTRATE_BASE_URL -e NLC_SUBSTRATE_CA_FILE -e OLLAMA_BASE_URL -e GBRAIN_EMBEDDING_MODEL)
+probe_args=("${substrate_args[@]}" -e OLLAMA_BASE_URL -e GBRAIN_EMBEDDING_MODEL)
 docker run --rm --pull=never --network "$network" "${dns[@]}" --user gbrain --entrypoint gbrain \
-  -v "$root/certs:/certs:ro" "${probe_env[@]}" "$app_image" netlive-check
+  "${probe_args[@]}" "$app_image" netlive-check
 
 # Query the image account rather than assuming 999. Only initialize an empty
 # mount root. Existing clusters are checked read-only, never recursively chowned.
@@ -210,14 +219,14 @@ export DATABASE_URL="postgres://gbrain:$POSTGRES_PASSWORD@db:5432/gbrain?sslmode
 if managed container "$brain"; then
   docker start "$brain"
 else
-  docker run "${run_args[@]}" --name "$brain" "${probe_env[@]}" \
+  docker run "${run_args[@]}" --name "$brain" "${probe_args[@]}" \
     -e DATABASE_URL -e GBRAIN_PUBLIC_URL -e GBRAIN_GITOLITE_PUBLIC_HOST -e GBRAIN_GITOLITE_PUBLIC_PORT \
-    -e GBRAIN_CATALOG_TEAM_SOURCE -e GBRAIN_EMBEDDING_DIMENSIONS -e NETLIVE_RERANKER_ENABLED \
+    -e GBRAIN_CATALOG_TEAM_SOURCE -e GBRAIN_CATALOG_GENERAL_SOURCE -e GBRAIN_CATALOG_COWORK_SOURCES \
+    -e GBRAIN_EMBEDDING_DIMENSIONS -e NETLIVE_RERANKER_ENABLED \
     -e NETLIVE_GBRAIN_RELATION_LINES=1 -e PULL_SYNC_INTERVAL=120 \
     -p "$GBRAIN_GITOLITE_PUBLIC_PORT:22" -p "$GBRAIN_HTTP_BIND:$GBRAIN_HTTP_PORT:3001" \
     -v "$root/data/git-home:/home/git" -v "$root/data/checkouts:/srv/gbrain-checkouts" \
     -v "$root/data/gbrain-home:/home/gbrain/.gbrain" -v "$root/bootstrap:/bootstrap:ro" \
-    -v "$root/certs:/certs:ro" \
     -v "$root/hostkeys/ssh_host_ed25519_key:/etc/ssh/ssh_host_ed25519_key:ro" \
     -v "$root/hostkeys/ssh_host_ed25519_key.pub:/etc/ssh/ssh_host_ed25519_key.pub:ro" "$app_image"
 fi

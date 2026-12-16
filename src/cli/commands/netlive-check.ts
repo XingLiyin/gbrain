@@ -1,4 +1,4 @@
-import { networkFailure, requestGrants, resolveSubstrateBaseUrl, substrateCA } from '../../commands/substrate-authorization.ts';
+import { networkFailure, requestGrants, resolveSubstrateBaseUrl, resolveSubstrateTLS } from '../../commands/substrate-authorization.ts';
 import { setCliExitVerdict } from '../../core/cli-force-exit.ts';
 
 /** Runs in the same binary and as the same user as serve. No DB, JWT or device enrollment. */
@@ -19,15 +19,16 @@ export async function run(args: string[]): Promise<void> {
   } else {
     let configured = false;
     try {
-      const ca = substrateCA(base);
+      const tls = resolveSubstrateTLS(base);
       configured = true;
-      const response = await requestGrants(base, ca);
+      const response = await requestGrants(base, tls);
       await response.body?.cancel();
       // The real endpoint must challenge an anonymous caller.
       const ok = response.status === 401;
       report('substrate', ok, ok ? 'anonymous_denied' : 'expected_401', response.status);
     } catch (err) {
-      report('substrate', false, configured ? networkFailure(err) : 'invalid_or_unreadable_ca');
+      const configReason = err instanceof RangeError ? 'invalid_tls_verify' : 'invalid_or_unreadable_ca';
+      report('substrate', false, configured ? networkFailure(err) : configReason);
     }
   }
 

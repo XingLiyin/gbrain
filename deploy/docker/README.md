@@ -1,6 +1,6 @@
 # gbrain 服务端部署与验收
 
-如需由领域管理员直接维护独立 Git 仓库，参见 [Cowork 领域仓开通与撤权](cowork-ssh.md)。该入口默认关闭，当前采用静态授权，管理员角色变化后需运维手动撤权。
+系统管理员和领域管理员分别维护通用仓与领域仓，参见 [Git 仓库开通与撤权](cowork-ssh.md)。该入口默认关闭，当前采用静态授权，管理员角色变化后需运维手动撤权。
 
 适用于 Netlive Cowork 地端和云端接入同一套 gbrain。上游基线为 `v0.60.824.0`，服务端代码来自 `feat/gitolite-kb-integration`，宿主来自 NetliveCoworkPy 的 `codex/gbrain-integration`。下文从空库安装到首个工作区完成索引。[gbrain 架构图与权限模型](../../docs/architecture/netlive-cowork.md)
 
@@ -14,7 +14,7 @@
 | `GBRAIN_GITOLITE_PUBLIC_PORT` | 对外 Git SSH 端口 | gbrain 默认公布 `2222`。Compose 用同一个值映射到容器 22，客户端按响应中的 `git_port` 连接 |
 | `GBRAIN_GITOLITE_HOST` | gbrain 容器内 → Gitolite | 同容器部署使用默认 `git@localhost`（22），用于开通写公钥和同步拉仓。服务端未设置对外主机时沿用此地址 |
 
-地端和云端后端均携带当前用户的业务 JWT 直接向 gbrain 开通。gbrain 须能访问 Substrate 的用户授权清单 `/api/me/agents`。gbrain 和两种 Netlive 部署均须信任各自访问地址的 TLS 证书。Netlive 的 MCP 客户端直接向已配置的 gbrain 地址换令牌。若另接依赖 OAuth discovery 的客户端，检查元数据中的 `issuer`；当前容器入口脚本没有把 `GBRAIN_PUBLIC_URL` 同时传给 `serve --public-url`，部署这类客户端时应给服务启动命令显式加上该参数。
+地端和云端后端均携带当前用户的业务 JWT 直接向 gbrain 开通。gbrain 须能访问 Substrate 的用户授权清单 `/api/me/agents`。地端和云端仍需信任 gbrain 入口的 TLS 证书。下文的开关仅影响 gbrain 访问 Substrate 的 HTTPS 请求。Netlive 的 MCP 客户端直接向已配置的 gbrain 地址换令牌。若另接依赖 OAuth discovery 的客户端，检查元数据中的 `issuer`；当前容器入口脚本没有把 `GBRAIN_PUBLIC_URL` 同时传给 `serve --public-url`，部署这类客户端时应给服务启动命令显式加上该参数。
 
 ## 2. 首次安装
 
@@ -22,16 +22,16 @@
 
 下方 Compose 的数据库仅在同机 Docker 私有网络中开放，连接串显式使用 `sslmode=disable`。使用外部数据库时启用 TLS，并按部署证书配置 `sslmode=verify-full`。
 
-离线包适用于 Linux x86-64，包含固定版本的 gbrain 和 PostgreSQL 18 + pgvector。包内的 `compose.yaml` 与仓库的 [Netlive 部署 Compose](compose.netlive.yaml) 一致。仓内的[通用冒烟模板](docker-compose.yml)使用同样的服务器目录布局，其中 PostgreSQL 16 的容器挂载点为 `/var/lib/postgresql/data`。
+离线包适用于 Linux x86-64，包含固定版本的 gbrain 和 PostgreSQL 18 + pgvector。包内的 `compose.yaml` 来自仓库的 [Netlive 部署 Compose](compose.netlive.yaml)，实际镜像标签见包内 `images.txt`。仓内的[通用冒烟模板](docker-compose.yml)使用同样的服务器目录布局，其中 PostgreSQL 16 的容器挂载点为 `/var/lib/postgresql/data`。
 
-以下命令针对新包。旧镜像没有 `netlive-check` 和专用 CA 支持，需要重新构建并装入应用镜像。部署机不需要联网。将离线包解压到支持 Linux 文件权限的专用目录（例如 `/opt/gbrain`），进入目录，先校验再装入镜像。
+以下命令针对新包。要使用证书校验开关，请同时更新应用镜像、部署脚本和 Compose 文件。部署机不需要联网。将离线包解压到支持 Linux 文件权限的专用目录（例如 `/opt/gbrain`），进入目录，先校验再装入镜像。
 
 ```bash
 sha256sum -c SHA256SUMS
 docker load -i images.tar
 ```
 
-从源码自行构建应用时，使用 `docker build -t gbrain-server:0.60.824.0-netlive.20261208-substrate -f deploy/docker/Dockerfile .`。部署机还需要 Compose 指定的本地数据库镜像。
+从源码自行构建应用时，使用 `docker build -t gbrain-server:0.60.826.0-netlive.20261215-2221 -f deploy/docker/Dockerfile .`。部署机还需要 Compose 指定的本地数据库镜像。
 
 **构建机导出离线包。** 在仓库根目录执行 `./deploy/docker/export-offline.ps1 -Destination ./deploy/docker/out/offline`，目标须为新目录。该命令检查本地 Linux amd64 镜像和诊断入口，导出镜像、Compose 文件、脚本、示例配置、说明和校验清单。可选 `-AppImage gbrain-server:自己的构建标签` 只更新导出包引用，不重打本机标签。传输时保留隐藏文件 `.env.example`，不要复制真实环境变量、证书或数据卷。
 
@@ -40,7 +40,6 @@ docker load -i images.tar
 ```bash
 umask 077
 mkdir -p bootstrap hostkeys
-install -d -m 0755 certs
 # 外层 data 仅供部署用户访问；PG 18 的 postgres 进程需能穿过挂载根。
 install -d -m 0700 data data/git-home data/checkouts data/gbrain-home
 install -d -m 0755 data/pgdata
@@ -61,8 +60,10 @@ GBRAIN_GITOLITE_PUBLIC_PORT=2222
 
 ### 内网 TLS、DNS 与模型
 
-- 从受信的企业 PKI 获取 CA，核对指纹后使用 `install -m 0644 "$APPROVED_CA" certs/internal-root-ca.crt`。只挂载公开 CA 证书，目录必须允许容器内的 gbrain 用户遍历。不要放私钥。支持多个 PEM CA 证书连续拼接。
-- 在 `.env` 设置 `NLC_SUBSTRATE_CA_FILE=/certs/internal-root-ca.crt`，并将 `NLC_SUBSTRATE_BASE_URL` 指向证书覆盖的真实 HTTPS 域名（保留部署前缀）。该 CA 仅用于授权回查，继续验证主机名。公共 CA 留空。旧的 `GBRAIN_COWORK_AUTHORITY_URL` 已停用。由 Bun 编译的进程直接读取此文件，更新证书后重建容器。无需 9443 转发器。已有转发器先保留作回滚，完成两端验收后再停用。
+- 新包复制 `.env.example` 后，`NLC_SUBSTRATE_TLS_VERIFY=false` 已生效。填写 Substrate 的 HTTPS 地址并保留部署路径前缀即可。预检、开通、目录同步、工作区状态和领域仓管理员回查均跳过证书链及主机名校验，忽略 `NLC_SUBSTRATE_CA_FILE`，无需准备证书。启动时会记录 `substrate_tls_verification_disabled`。
+- **仅限可信内网。** 此设置保留 HTTPS 加密，但无法确认对方身份。能劫持连接的人可以获取用户或管理员 JWT、伪造授权结果。Ollama 和客户端访问 gbrain 的证书校验不受影响。
+- **已有环境升级**时保留原 `.env`、密钥和数据目录。导入新镜像并更新部署文件后，在原 `.env` 增加 `NLC_SUBSTRATE_TLS_VERIFY=false`，再执行 `bash deploy.sh recreate`。Compose 部署按下文重新预检并执行 `docker compose up -d --pull never`。仅重启旧容器不会加载新配置。
+- **恢复校验**时设为 `true` 并重建容器。未设置开关时也会校验。使用证书覆盖的 HTTPS 域名。公共 CA 留空即可。使用企业 CA 时，执行 `install -d -m 0755 certs` 和 `install -m 0644 "$APPROVED_CA" certs/internal-root-ca.crt`，再设置 `NLC_SUBSTRATE_CA_FILE=/certs/internal-root-ca.crt`。支持多个 PEM CA 证书，目录中不要放私钥。
 - 用 `getent hosts` 分别验证 Substrate 和 Ollama 域名。若需固定内网 DNS，填写 `GBRAIN_DNS_1` 和 `GBRAIN_DNS_2`。下方脚本支持单个 DNS。Compose 使用双 DNS 覆盖文件。更改后须重建容器。
 - Ollama 地址示例为 `http://ollama.example.org:11434/v1`，模型名应与 `/api/tags` 返回值匹配。新包示例用 `NETLIVE_RERANKER_ENABLED=false` 关闭外部重排序。设为 `true` 需另配可用的重排序服务。旧部署未配置时默认 `preserve`，保留数据库原设置。显式 true/false 在每次启动时写入 gbrain 配置。
 - 默认 `GBRAIN_HTTP_BIND=127.0.0.1`。需要 IP 直连时可指定服务器内网 IPv4，并同步设置外部 URL 和网络访问范围。HTTP 会明文传递 JWT 和 OAuth 凭据。建议在前端部署 HTTPS 反代，地端和云端分别配置信任。Substrate 的出站 CA 设置不负责此段连接。
@@ -127,13 +128,31 @@ curl -fsS http://127.0.0.1:3001/health
   backup="../gbrain-backup-$(date -u +%Y%m%dT%H%M%SZ).tar.gz"
   trap 'docker compose start' EXIT
   docker compose stop -t 120
-  sudo tar --numeric-owner -czf - compose.yaml compose.dns.yaml deploy.sh .env bootstrap hostkeys certs data > "$backup.partial"
+  set -- compose.yaml compose.dns.yaml deploy.sh .env bootstrap hostkeys data
+  if [ -d certs ]; then set -- "$@" certs; fi
+  sudo tar --numeric-owner -czf - "$@" > "$backup.partial"
   mv "$backup.partial" "$backup"
   sha256sum "$backup" > "$backup.sha256"
 )
 ```
 
 **恢复。** 从原部署目录运行 `sha256sum -c "$backup.sha256"`（`backup` 取实际归档路径），或在新机器上对照摘要校验归档。用已装入同版镜像的 Linux 主机和空部署目录，运行 `sudo tar --numeric-owner -xzpf /path/to/gbrain-backup.tar.gz -C /path/to/empty-deployment`，进入恢复出的部署目录后执行 `docker compose up -d --pull never`。用 `/health` 和一项已知工作区的 Git 提交、索引提交核验恢复结果。
+
+### 能力目录配置
+
+旧部署可继续使用 `GBRAIN_CATALOG_TEAM_SOURCE`。启用 v2 时将该变量清空，在部署环境配置独立来源并重新创建容器。
+
+```dotenv
+GBRAIN_CATALOG_TEAM_SOURCE=
+GBRAIN_CATALOG_GENERAL_SOURCE=team-general
+GBRAIN_CATALOG_COWORK_SOURCES=dev:team-dev,ops:team-ops
+```
+
+系统管理员通过 Netlive 的 `deploy/cowork_admin.py grant --general --apply` 在应用外开通 `general`，再手工维护内容。Substrate 确认系统管理员身份后才可登记专用写密钥。Gitolite 引导身份 `admin` 仅保留管理仓权限，升级前使用该身份维护通用仓的管理员需重新开通。索引账号只读 `general` 与领域仓，已配置的仓按映射注册并同步。仓根使用 `capabilities/`。每个 source ID 只绑定一个仓，禁止复用其他业务源。未配置专属源的 Cowork 仍可使用通用与个人源。
+
+检查索引版本后，使用与服务相同的环境和数据库，以本地运维身份执行 `gbrain provision catalog-reconcile <slug>`。该命令针对已确认拥有相应 Cowork 权限的用户逐个运行，按该绑定重算所有有效设备的读取范围，仅保留个人源、已授权的本人工作区和配置中的目录源。它不会轮换密钥。撤销 Cowork 权限时同步执行 `gbrain provision catalog-reconcile <slug> --revoke` 清除设备的团队目录读权。Git 写密钥须另行收回。
+
+有效用户可携带业务令牌访问 `GET /api/catalog/general`，使用 `q` 查询或 `slug` 读取详情。此入口只读、固定来源，无需加入 Cowork。任务的 `catalog_sync` 仍要求业务身份、Cowork、设备和各源授权全部有效。
 
 ## 3. 初始化 Netlive 并启用知识发布
 
@@ -156,9 +175,9 @@ SQL
 以下用 `COWORK_GATEWAY` 表示云端会话 API、`GBRAIN_URL` 表示 gbrain，用 `NLC_SUBSTRATE_BASE_URL` 表示配置的 Substrate 地址。使用有授权的测试账号、`COWORK_ID` 和这个账号的 `NETLIVE_JWT`。从 gbrain 所在网络验证回查可达；从桌面与云端 Agent 所在网络分别验证 gbrain HTTPS 和配置的 SSH 端口（示例为 2222）可达。
 
 ```bash
-substrate="${NLC_SUBSTRATE_BASE_URL%/}"
-curl -fsS "${substrate%/api}/api/me/agents" \
-  -H "Authorization: Bearer $NETLIVE_JWT"
+# 在部署机检查回查链路，预期 Substrate 匿名请求返回 401
+docker exec -u gbrain gbrain-brain gbrain netlive-check
+# Compose 部署改用 docker compose exec -T -u gbrain brain gbrain netlive-check
 curl -fsS "$GBRAIN_URL/health"
 ```
 

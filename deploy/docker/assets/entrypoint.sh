@@ -20,7 +20,7 @@ die() { echo "[entrypoint] FATAL: $*" >&2; exit 1; }
 # Both Compose and plain docker run can bind empty, root-owned directories.
 chown git:git /home/git && chown gbrain:gbrain /srv/gbrain-checkouts "$GBRAIN_HOME" &&
   chmod 700 /home/git /srv/gbrain-checkouts "$GBRAIN_HOME" || die "无法初始化应用卷权限"
-if [ -n "${NLC_SUBSTRATE_CA_FILE:-}" ]; then
+if [ "${NLC_SUBSTRATE_TLS_VERIFY:-true}" != false ] && [ -n "${NLC_SUBSTRATE_CA_FILE:-}" ]; then
   su --whitelist-environment=NLC_SUBSTRATE_CA_FILE - gbrain -c 'test -r "$NLC_SUBSTRATE_CA_FILE" && test -s "$NLC_SUBSTRATE_CA_FILE"' ||
     die "gbrain 无法读取 NLC_SUBSTRATE_CA_FILE，请检查挂载和父目录权限"
 fi
@@ -180,7 +180,7 @@ case "${NETLIVE_RERANKER_ENABLED:-preserve}" in
   preserve) ;;
   *) die "NETLIVE_RERANKER_ENABLED 只接受 true、false 或 preserve" ;;
 esac
-su --whitelist-environment=GBRAIN_GITOLITE_PUBLIC_HOST,GBRAIN_GITOLITE_PUBLIC_PORT,GBRAIN_CATALOG_TEAM_SOURCE,NLC_SUBSTRATE_BASE_URL,NLC_SUBSTRATE_CA_FILE - gbrain -c "\
+su --whitelist-environment=GBRAIN_GITOLITE_PUBLIC_HOST,GBRAIN_GITOLITE_PUBLIC_PORT,GBRAIN_CATALOG_TEAM_SOURCE,GBRAIN_CATALOG_GENERAL_SOURCE,GBRAIN_CATALOG_COWORK_SOURCES,NLC_SUBSTRATE_BASE_URL,NLC_SUBSTRATE_TLS_VERIFY,NLC_SUBSTRATE_CA_FILE - gbrain -c "\
   GBRAIN_SERVE=1 \
   GBRAIN_GITOLITE_SSH_KEY='$GBRAIN_GITOLITE_SSH_KEY' \
   GBRAIN_GITOLITE_ADMIN_SSH_KEY='$GBRAIN_GITOLITE_ADMIN_SSH_KEY' \
@@ -195,7 +195,7 @@ su --whitelist-environment=GBRAIN_GITOLITE_PUBLIC_HOST,GBRAIN_GITOLITE_PUBLIC_PO
 SERVE_PID=$!
 
 # pull-sync 循环(gitolite-sync 的 while/sleep 外壳;轮尾含 device sweep)
-su - gbrain -c "\
+su --whitelist-environment=GBRAIN_CATALOG_TEAM_SOURCE,GBRAIN_CATALOG_GENERAL_SOURCE,GBRAIN_CATALOG_COWORK_SOURCES - gbrain -c "\
   PULL_SYNC_INTERVAL=${PULL_SYNC_INTERVAL:-120} \
   GBRAIN_GITOLITE_SSH_KEY='$GBRAIN_GITOLITE_SSH_KEY' \
   GBRAIN_GITOLITE_ADMIN_SSH_KEY='$GBRAIN_GITOLITE_ADMIN_SSH_KEY' \

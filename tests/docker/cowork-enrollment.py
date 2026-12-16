@@ -24,13 +24,17 @@ const token = btoa(JSON.stringify({alg:'HS256'})) + '.' +
   btoa(JSON.stringify({surrogate_id:'s-1',exp:Math.floor(Date.now()/1000)+600})).replace(/=+$/,'') + '.fixture';
 mountCoworkEnrollment(app, {
   substrateBaseUrl:'https://fixture.invalid', gitPort:Number(PORT), hostLabel:'git@127.0.0.1',
+  substrateTLS:{rejectUnauthorized:false},
   adminUrl:'ssh://git@127.0.0.1:'+PORT+'/gitolite-admin', hostKeyPath:PUB,
   gitEnv:{GIT_SSH_COMMAND:ADMIN_SSH},
   fetchImpl:async (url,req) => {
+    if (req.tls?.rejectUnauthorized !== false || req.redirect !== 'error') throw Error('missing Substrate options');
     if (req.headers.Authorization !== 'Bearer '+token) return new Response('',{status:401});
-    const id=url.split('/').at(-1);
-    return Response.json({coworkId:id==='mismatch'?'other':id, state:id==='disabled'?'disabled':'active',
-      domainAdmin:true, domainRole:id==='viewer'?'VIEWER':'ADMIN'});
+    if (url === 'https://fixture.invalid/api/admin/session/me') {
+      return Response.json({subject:'operator',isAdmin:true,coworkAdminOf:['network','disabled'],
+        activeCoworkAdminOf:['network'],coworkViewerOf:['viewer']});
+    }
+    return new Response(null,{status:404});
   }
 });
 const server = app.listen(0,'127.0.0.1',()=>console.log(JSON.stringify([server.address().port,token])));
@@ -75,7 +79,7 @@ def test(root, client):
             http, token = json.loads(server.stdout.readline())
             os.environ["NLC_SUBSTRATE_TOKEN"] = token
             post = client.client(f"http://127.0.0.1:{http}", None)
-            opts = SimpleNamespace(cowork_id="network", dir=None, apply=False, pubkey=None)
+            opts = SimpleNamespace(cowork_id="network", general=False, dir=None, apply=False, pubkey=None)
             home = root/"test home"
             client.grant(opts, post, home)
             assert not home.exists()
@@ -111,14 +115,29 @@ def test(root, client):
             assert (opts.dir/"hello.md").read_text()=="hello"
             cmd("git","pull","--ff-only",cwd=admin,env=env)
             principal=next((admin/"keydir").glob("ckey-*.pub")).stem
-            for path in ["testing","gitolite-admin","cowork/other","ws/"+principal+"/bad"]:
+            for path in ["testing","gitolite-admin","general","cowork/other","ws/"+principal+"/bad"]:
                 assert cmd("git","ls-remote",base+path,cwd=checkout,check=False,stderr=subprocess.PIPE).returncode
             assert cmd("docker","exec",name,"test","!","-e","/home/git/repositories/ws/"+principal+"/bad.git").returncode==0
+            os.environ["NLC_SUBSTRATE_TOKEN"] = token
+            general_post = client.client(f"http://127.0.0.1:{http}", None, general=True)
+            general_opts = SimpleNamespace(general=True, cowork_id=None, dir=None, apply=True, pubkey=None)
+            client.grant(general_opts, general_post, home)
+            general = home/"general"
+            cmd("git","-c","user.name=fixture","-c","user.email=test@example.org","commit","--allow-empty",
+                "-m","check access",cwd=general)
+            cmd("git","push","origin","HEAD:main",cwd=general)
+            cmd("git","pull","--ff-only",cwd=admin,env=env)
+            writer = next((admin/"keydir").glob("gkey-*.pub")).stem
+            for path in ["testing","gitolite-admin","cowork/network","ws/"+writer+"/bad"]:
+                assert cmd("git","ls-remote",base+path,cwd=general,check=False,stderr=subprocess.PIPE).returncode
+            assert cmd("git","ls-remote",base+"general",cwd=admin,env=env,check=False,stderr=subprocess.PIPE).returncode
             # Manual operator revocation should deny the next connection without deleting data.
+            cmd("git","rm","conf/general.d/"+writer+".conf","keydir/"+writer+".pub",cwd=admin)
             cmd("git","rm","conf/cowork.d/network--"+principal+".conf","keydir/"+principal+".pub",cwd=admin)
             cmd("git","-c","user.name=fixture","-c","user.email=test@example.org","commit","-m","revoke",cwd=admin)
             cmd("git","push","origin","HEAD",cwd=admin,env=env)
             assert cmd("git","ls-remote","origin",cwd=checkout,check=False,stderr=subprocess.PIPE).returncode
+            assert cmd("git","ls-remote","origin",cwd=general,check=False,stderr=subprocess.PIPE).returncode
             cmd("docker","exec",name,"test","-d","/home/git/repositories/cowork/network.git")
             print("PASS: roles, conflicting key, SSH clone/push, retry, custom directory, isolation, revocation")
         finally:
