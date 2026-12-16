@@ -17,8 +17,8 @@ async function fixture() {
   execFileSync('ssh-keygen', ['-t', 'ed25519', '-N', '', '-q', '-f', key]);
   const pubkey = readFileSync(key + '.pub', 'utf8').trim().split(/\s+/).slice(0, 2).join(' ');
   const state = { subject: 'operator', isAdmin: true as unknown, checks: 0, withdrawAt: Infinity,
-    domainSubject: 'user-id', domains: ['general', 'dev', 'disabled'] as unknown,
-    active: ['general', 'dev'] as unknown, domainChecks: 0, disableAt: Infinity };
+    domainSubject: 'user-id', domains: ['general', 'dev'] as unknown,
+    domainChecks: 0, revokeDomainAt: Infinity };
   const substrate = Bun.serve({
     port: 0, hostname: '127.0.0.1',
     fetch(req) {
@@ -29,7 +29,7 @@ async function fixture() {
         state.domainChecks++;
         return Response.json({
           subject: state.domainSubject, isAdmin: false, consoleAccess: true,
-          coworkAdminOf: state.domains, activeCoworkAdminOf: state.domainChecks < state.disableAt ? state.active : [],
+          coworkAdminOf: state.domainChecks < state.revokeDomainAt ? state.domains : [],
           coworkViewerOf: ['viewer'], coworkAccessOf: ['viewer', 'dev'], teamAdminOf: ['other'],
         });
       }
@@ -102,25 +102,24 @@ test('general requires a confirmed system role, with no caller-selected target o
   } finally { f.close(); }
 }, 30_000);
 
-test('domain grants require explicit active administration of the exact Cowork in session/me', async () => {
+test('domain grants require the exact Cowork in the existing session/me admin list', async () => {
   const f = await fixture();
   try {
     const preview = (cowork_id: string, token = 'domain-session') => f.post('preview', {cowork_id}, token, 'cowork');
     expect((await preview('dev')).status).toBe(200);
     expect((await preview('dev', 'opaque-session')).status).toBe(403);
     expect((await preview('dev', 'expired')).status).toBe(401);
-    for (const id of ['viewer', 'disabled', 'other', 'de']) expect((await preview(id)).status).toBe(403);
+    for (const id of ['viewer', 'unassigned', 'other', 'de']) expect((await preview(id)).status).toBe(403);
     f.state.domains = 'dev';
     expect((await preview('dev')).status).toBe(403);
     f.state.domains = [];
     expect((await preview('dev')).status).toBe(403);
-    f.state.domains = ['dev'];
-    f.state.active = undefined;
+    f.state.domains = undefined;
     expect((await preview('dev')).status).toBe(403);
   } finally { f.close(); }
 }, 30_000);
 
-test('domain grants recheck session identity and activation and keep the existing ckey name', async () => {
+test('domain grants recheck session identity and admin role and keep the existing ckey name', async () => {
   const f = await fixture();
   try {
     f.seed();
@@ -131,10 +130,10 @@ test('domain grants recheck session identity and activation and keep the existin
     f.state.domainSubject = 'someone-else';
     expect((await grant(proof)).status).toBe(403);
     f.state.domainSubject = 'user-id';
-    f.state.disableAt = f.state.domainChecks + 2;
+    f.state.revokeDomainAt = f.state.domainChecks + 2;
     expect((await grant(proof)).status).toBe(403);
     expect(f.show('-s')).toBe(before);
-    f.state.disableAt = Infinity;
+    f.state.revokeDomainAt = Infinity;
     const principal = 'ckey-' + createHash('sha256').update('domain\0' + f.pubkey).digest('hex').slice(0, 32);
     expect(await (await grant(await issue())).json()).toMatchObject({repository: 'cowork/dev', principal});
     const after = f.show('-s');

@@ -11,7 +11,7 @@
 | 仓库 | 开通命令 |
 | --- | --- |
 | 通用仓 | `python deploy/cowork_admin.py grant --general --url https://brain.example.org --apply` |
-| network 领域仓 | `python deploy/cowork_admin.py grant --cowork-id network --url https://brain.example.org --apply` |
+| network 领域仓 | `python deploy/cowork_admin.py grant --cowork-id network --url https://brain.example.org --substrate-url https://platform.example.org/substrate --apply` |
 
 ## 授权契约
 
@@ -19,9 +19,9 @@
 
 每个通用仓写密钥对应一个独立的 `gkey-…` 身份，只有 `general` 的 `RW`。部署引导身份 `admin` 和服务身份 `gbrain-admin` 保留管理仓权限，不直接获得通用仓写权。通用仓密钥不得复用领域、设备或服务密钥。开通脚本只准备工作副本，内容由系统管理员在应用外手工维护。
 
-领域仓使用 `POST /api/provision/cowork/preview`、`challenge`、`grant` 和 JSON 请求体中的 `cowork_id`。GBrain 在每一步和写授权前同样只回查 `GET /api/admin/session/me`。目标 ID 必须同时出现在 `coworkAdminOf` 和 `activeCoworkAdminOf` 中。`isAdmin`、只读角色、团队角色和控制台访问权均不能授予领域仓写权限。挑战绑定响应中的 `subject`。为兼容存量密钥，已获 Substrate 认证的令牌中的 `surrogate_id` 仅用于沿用 `ckey-` 标识。
+领域仓使用 `POST /api/provision/cowork/preview`、`challenge`、`grant` 和 JSON 请求体中的 `cowork_id`。GBrain 在每一步和写授权前同样只回查 `GET /api/admin/session/me`。目标 ID 必须出现在 `coworkAdminOf` 中。`isAdmin`、只读角色、团队角色和控制台访问权均不能授予领域仓写权限。挑战绑定响应中的 `subject`。为兼容存量密钥，已获 Substrate 认证的令牌中的 `surrogate_id` 仅用于沿用 `ckey-` 标识。
 
-**先升级 Substrate，再升级 GBrain。** `coworkAdminOf` 保留管理台所需的全部管理员领域，`activeCoworkAdminOf` 仅含启用中的管理员领域。缺少新字段时拒绝开通领域仓。已开通的静态 SSH 密钥不受接口升级影响。
+领域仓开通脚本使用 `--substrate-url` 或 `NLC_SUBSTRATE_BASE_URL` 指定的 Substrate，在预览和提交授权前查询 `GET /api/admin/coworks/{coworkId}`。只有领域 ID 匹配且 `state=active` 时才继续。此检查在脚本中执行，直接调用 GBrain API 时仅校验身份、角色及授权请求，不检查领域状态。领域停用不会自动撤销静态 SSH 密钥。
 
 预览返回仓库、主机、端口和主机公钥。挑战另需 Ed25519 公钥，绑定用户、仓库和公钥，有效期两分钟、仅一次。领域仓使用 `gbrain-cowork` 命名空间签名。授权请求附公钥、挑战和签名。挑战保存在进程内，多实例需保持同一实例，重启或并发推送冲突后重新申请。
 

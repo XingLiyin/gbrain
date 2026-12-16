@@ -48,8 +48,7 @@ async function admin(deps: Options, repository: Repository, auth?: string): Prom
     if (result.isAdmin !== true) throw new Denied(403);
   } else {
     const cowork = repository.slice('cowork/'.length);
-    if (!Array.isArray(result.coworkAdminOf) || !result.coworkAdminOf.includes(cowork)
-        || !Array.isArray(result.activeCoworkAdminOf) || !result.activeCoworkAdminOf.includes(cowork)) {
+    if (!Array.isArray(result.coworkAdminOf) || !result.coworkAdminOf.includes(cowork)) {
       throw new Denied(403);
     }
   }

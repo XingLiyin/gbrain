@@ -32,10 +32,16 @@ mountCoworkEnrollment(app, {
     if (req.headers.Authorization !== 'Bearer '+token) return new Response('',{status:401});
     if (url === 'https://fixture.invalid/api/admin/session/me') {
       return Response.json({subject:'operator',isAdmin:true,coworkAdminOf:['network','disabled'],
-        activeCoworkAdminOf:['network'],coworkViewerOf:['viewer']});
+        coworkViewerOf:['viewer']});
     }
     return new Response(null,{status:404});
   }
+});
+// Only the standalone client queries domain status. GBrain uses session/me above.
+app.get('/api/admin/coworks/:id', (req,res) => {
+  if (req.headers.authorization !== 'Bearer '+token) return res.sendStatus(401);
+  const coworkId = req.params.id;
+  res.json({coworkId, state: coworkId === 'disabled' ? 'disabled' : 'active'});
 });
 const server = app.listen(0,'127.0.0.1',()=>console.log(JSON.stringify([server.address().port,token])));
 """
@@ -78,7 +84,8 @@ def test(root, client):
         try:
             http, token = json.loads(server.stdout.readline())
             os.environ["NLC_SUBSTRATE_TOKEN"] = token
-            post = client.client(f"http://127.0.0.1:{http}", None)
+            base_url = f"http://127.0.0.1:{http}"
+            post = client.client(base_url, None, substrate_url=base_url)
             opts = SimpleNamespace(cowork_id="network", general=False, dir=None, apply=False, pubkey=None)
             home = root/"test home"
             client.grant(opts, post, home)
@@ -87,7 +94,7 @@ def test(root, client):
                 try:
                     post("preview", {"cowork_id":bad})
                 except ValueError as exc:
-                    assert "403" in str(exc)
+                    assert ("未启用" if bad == "disabled" else "403") in str(exc)
                 else:
                     raise AssertionError("unauthorized preview")
             opts.apply=True
