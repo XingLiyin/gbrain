@@ -31,7 +31,7 @@ sha256sum -c SHA256SUMS
 docker load -i images.tar
 ```
 
-从源码自行构建应用时，使用 `docker build -t gbrain-server:0.60.826.0-netlive.20261215-2221 -f deploy/docker/Dockerfile .`。部署机还需要 Compose 指定的本地数据库镜像。
+从源码自行构建应用时，使用 `docker build -t gbrain-server:0.60.826.0-netlive.20261215-2303 -f deploy/docker/Dockerfile .`。部署机还需要 Compose 指定的本地数据库镜像。
 
 **构建机导出离线包。** 在仓库根目录执行 `./deploy/docker/export-offline.ps1 -Destination ./deploy/docker/out/offline`，目标须为新目录。该命令检查本地 Linux amd64 镜像和诊断入口，导出镜像、Compose 文件、脚本、示例配置、说明和校验清单。可选 `-AppImage gbrain-server:自己的构建标签` 只更新导出包引用，不重打本机标签。传输时保留隐藏文件 `.env.example`，不要复制真实环境变量、证书或数据卷。
 

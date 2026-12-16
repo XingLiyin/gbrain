@@ -16,7 +16,7 @@ services:
     restart: unless-stopped
 
   brain:
-    image: gbrain-server:0.60.826.0-netlive.20261215-2221
+    image: gbrain-server:0.60.826.0-netlive.20261215-2303
     pull_policy: never
     depends_on:
       db:
