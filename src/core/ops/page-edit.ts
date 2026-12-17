@@ -4,9 +4,10 @@
 import type { Operation } from './contract.ts';
 import { enforceClientSlugFence, enforceSubagentSlugFence, validatePageSlug } from './context.ts';
 import { pageMutationSource, submitPageMutation } from '../persistence/page-mutations.ts';
-import { PAGE_MUTATION_PARAMS, REASON_PARAM, WRITE_REQUEST_PARAM } from '../persistence/params.ts';
+import { PAGE_MUTATION_PARAMS, REASON_PARAM, REFUSE_LOWERING_PARAM, WRITE_REQUEST_PARAM } from '../persistence/params.ts';
 import { EDIT_PAGE_MAX_EDITS, EDIT_PAGE_MAX_EXPECT_MATCHES, parseEditTarget } from '../persistence/page-edit.ts';
 import { rethrowNamingRevisionSource } from './put-page-revision-source.ts';
+import { guardUnsourcedPutEarly } from '../persistence/unsourced-put-fork.ts';
 
 const edit_page: Operation = {
   name: 'edit_page',
@@ -51,10 +52,12 @@ const edit_page: Operation = {
     source_id: PAGE_MUTATION_PARAMS.source_id,
     request_id: WRITE_REQUEST_PARAM,
     reason: REASON_PARAM,
+    refuse_lowering: REFUSE_LOWERING_PARAM,
   },
   mutating: true,
   scope: 'write',
   area: 'pages',
+  cliHints: { name: 'edit', positional: ['slug'] },
   handler: async (ctx, p) => {
     const sourceId = pageMutationSource(ctx, p, 'edit_page');
     parseEditTarget(p);
@@ -64,9 +67,11 @@ const edit_page: Operation = {
         enforceClientSlugFence(ctx, p.slug, 'edit_page');
         enforceSubagentSlugFence(ctx, p.slug, 'edit_page');
       }
+      await guardUnsourcedPutEarly(ctx, sourceId, p, 'edit_page');
       return { dry_run: true, action: 'edit_page', slug: p.slug };
     }
-    return submitPageMutation(ctx, { operation: 'edit_page', params: p, includeDanglingLinks: true }).catch(error => rethrowNamingRevisionSource(ctx, sourceId, p, error));
+    await guardUnsourcedPutEarly(ctx, sourceId, p, 'edit_page');
+    return submitPageMutation(ctx, { operation: 'edit_page', params: p, unsourcedForkGuard: true, includeDanglingLinks: true }).catch(error => rethrowNamingRevisionSource(ctx, sourceId, p, error));
   },
 };
 

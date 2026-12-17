@@ -2,12 +2,14 @@ import { searchAnswerFeedback } from '../feedback/record.ts';
 import { recordFunnelEvent, recordRecallOutcome } from '../funnel.ts';
 import { parseRelationalPlan } from '../search/relational-plan.ts';
 import { RECALL_TELEMETRY_MODE, recordLookupTelemetry } from '../search/telemetry.ts';
+import { markSearchOutcomeCacheHit, recordSearchOutcomeRetrievalMeta, withSearchOutcome } from '../search/outcome-telemetry.ts';
 import { loadSearchModeConfig, resolveSearchMode } from '../search/mode.ts';
 import { WRITE_REQUEST_PARAM } from '../persistence/params.ts';
 import { parseWriteRequestId } from '../persistence/preconditions.ts';
 import { countEvidenceTokens, deliverEvidence, effectivePlan, resolveEvidencePlan, type DeliveryMeta, type EvidencePlan } from '../search/evidence-delivery.ts';
 import { INCLUDE_META_PARAM, includeFullMeta, recallDeliveredField, shouldKeepDeliveryMeta } from '../lean-meta.ts';
 import { withFactDateHeaders } from '../search/evidence-date.ts';
+import { contentChunkDate } from '../search/chunk-header.ts';
 import { fenceTranscriptText, quoteFacts, quoteSearchRows } from '../search/transcript-quote.ts';
 import { randomUUID } from 'node:crypto';
 import { readHolders } from './context.ts';
@@ -34,7 +36,7 @@ import { parseSourceIdsParam, requestSourceScope, SOURCE_IDS_PARAM } from './sea
 import { boundRecallChars, MEMORY_RECALL_MAX_CHARS, parseMaxChars } from './qm-memory.ts';
 import { markKeywordHits } from '../search/evidence.ts';
 import { hybridSearchCached, stampContentFlags, type HybridSearchOpts } from '../search/hybrid.ts';
-import { filterExcludedRows, matchesNegativeFilter, type ParsedQueryOperators } from '../search/query-operators.ts';
+import { filterExcludedRows, LITERAL_QUERY_OPERATORS, matchesNegativeFilter, type ParsedQueryOperators } from '../search/query-operators.ts';
 import { emitQueryOperatorNotices, parseAndValidateQueryOperators, safeOperatorsMeta } from '../search/operator-errors.ts';
 import { dedupResults } from '../search/dedup.ts';
 import { bumpLastRetrievedAt } from '../last-retrieved.ts';
@@ -309,7 +311,7 @@ const recall: Operation = {
   description: 'Facts by entity, since or session_id; `query` also searches pages. Remote: world facts only. Card: entity; reasoning: synthesize.',
   params: {
     entity: { type: 'string', description: 'Entity slug.' },
-    question: { type: 'string', description: 'Rank facts by relevance.' },
+    question: { type: 'string', description: 'Rank facts and search pages (prose).' },
     query: { type: 'string', description: 'Search pages and rank facts.' },
     budget_tokens: { type: 'number', description: 'Token budget (facts first).' },
     budget_policy: { type: 'string', enum: ['facts_first', 'query_first'], description: 'Default facts_first.', fullSurfaceOnly: true },
@@ -432,10 +434,11 @@ const recall: Operation = {
     const queryOps = queryText ? parseAndValidateQueryOperators(queryText, 'recall', opOpts) : undefined;
     if (queryOps) emitQueryOperatorNotices(ctx, queryOps);
     const activeFactOps = queryOps;
-    // #10225: a query with no fact selector ranks facts by the query instead of returning the newest ones (cleanQuery for ranking).
-    // Explicit question is natural-language prose (up to QUESTION_MAX_CHARS), never search-operator syntax.
+    // #10225 + GST-5929: unqualified query ranks facts; unqualified question also searches pages (literal prose, no operator syntax).
+    const noFactSelector = !entityParam && !sessionParam && !since && !grep && p.supersessions !== true;
     const question = explicitQuestion ?? (queryOps && !entityParam && !sessionParam && !since && p.supersessions !== true && !lacksRawSql(ctx.engine)
       ? queryOps.cleanQuery.slice(0, QUESTION_MAX_CHARS) : null);
+    const pageQuery = queryText ?? (explicitQuestion && noFactSelector ? explicitQuestion : null);
     let ranking: QuestionRecall | null = null;
     // Shared per-source opts for the fact-list arms (visibility, grep and the
     // audit exclusion all filter at the ENGINE level, before each source's
@@ -552,23 +555,18 @@ const recall: Operation = {
     let searchDegraded: string | undefined;
     let pageSearchCounted = false;
     let delivery: DeliveryMeta | undefined;
-    const evidencePlan = queryText ? await recallEvidencePlan(ctx, p) : null;
+    const evidencePlan = pageQuery ? await recallEvidencePlan(ctx, p) : null;
     const rankCutOpts: Pick<HybridSearchOpts, 'pageRankCut'> = evidencePlan?.rankCut ? { pageRankCut: evidencePlan.rankCut } : {};
-    if (queryText && !readsNoSource) {
-      // #3242 parity (#4707): the page-search arm widens an unqualified
-      // no-grant caller across the transport-computed federated set, exactly
-      // like search/query/get_page/list_pages/resolve_slugs. sourceScopeOpts
-      // alone pinned this arm to the scalar source, so a `federated: true`
-      // source was invisible to recall while visible to every sibling read op.
-      const searchScope = { ...scope, ...(eligibility.floor ? { minTrust: eligibility.floor } : {}) };
-      // #4352 — recall's page-search arm enforces `visibility: private` for
-      // untrusted callers with the excludePrivate resolved above.
-      ({ rows: searchResults, keywordOnly: searchDegraded, searched: pageSearchCounted } = await recallPageRows(ctx, queryText, limit, excludePrivate, searchScope, rankCutOpts, queryOps));
+    if (pageQuery && !readsNoSource) {
+      // #3242 parity (#4707): widen unqualified callers across federated sources; #4352: enforce private visibility.
+      const searchScope = { ...scope, ...(eligibility.floor ? { minTrust: eligibility.floor } : {}), ...(eligibility.suppressFlagged ? { suppressFlagged: true } : {}) };
+      const pageCleanQuery = queryOps?.cleanQuery ?? pageQuery;
+      ({ rows: searchResults, keywordOnly: searchDegraded, searched: pageSearchCounted } = await recallPageRows(ctx, pageQuery, limit, excludePrivate, searchScope, rankCutOpts, queryOps));
       bumpLastRetrievedAt(ctx.engine, searchResults.map(r => r.page_id));
-      const applied = recallDeliveryPlan(effectivePlan(evidencePlan, searchResults), p.budget_policy, queryOps!.cleanQuery, budgetTokens, rows);
+      const applied = recallDeliveryPlan(effectivePlan(evidencePlan, searchResults), p.budget_policy, queryText, budgetTokens, rows);
       if (applied) {
-        ({ results: searchResults, delivery } = await deliverEvidence(ctx.engine, searchResults, applied, { ...searchScope, excludePrivate, requireSafeChunks: ctx.remote !== false }, { query: queryOps!.cleanQuery }));
-        if (queryOps!.hasExclusions) searchResults = filterExcludedRows(searchResults, queryOps!);
+        ({ results: searchResults, delivery } = await deliverEvidence(ctx.engine, searchResults, applied, { ...searchScope, excludePrivate, requireSafeChunks: ctx.remote !== false }, { query: pageCleanQuery }));
+        if (queryOps?.hasExclusions) searchResults = filterExcludedRows(searchResults, queryOps);
       }
       searchResults = await stampPageTrust(ctx.engine, searchResults, eligibility.floor, undefined, worldOnlyFacts(ctx.remote));
     } else if (activeFactOps) { const opMeta = safeOperatorsMeta(activeFactOps); if (opMeta) ctx.emitResponseMeta?.('retrieval', { operators: opMeta }); }
@@ -657,15 +655,18 @@ const recall: Operation = {
       ...(pending_consolidation_count !== undefined ? { pending_consolidation_count } : {}),
       // MEMORY_VERBS v1 envelope (G1B superset — additive on every response).
       protocol_version: MEMORY_VERBS_VERSION,
-      ...(queryText
+      ...(queryText || searchResults.length > 0
         ? {
             results: packedResults.map(r => {
               const delivered = recallDeliveredField(r.delivered, fullMeta);
+              const contentDate = contentChunkDate(r);
               return {
                 slug: r.slug, title: r.title, chunk: r.chunk_text, evidence: r.evidence, create_safety: r.create_safety, provenance: r.slug,
+                ...(contentDate ? { effective_date: contentDate, effective_date_source: r.effective_date_source } : {}),
                 ...((r.source_id ?? scalarSource) ? { source_id: r.source_id ?? scalarSource } : {}), // #4830: scalar source or absent on federated
                 ...(delivered ? { delivered } : {}), ...(r.quoted ? { quoted: r.quoted } : {}),
                 ...(r.relational ? { relational: r.relational } : {}),
+                ...(r.superseded ? { superseded: true, ...(r.superseded_by ? { superseded_by: r.superseded_by } : {}) } : {}), ...(r.superseded_claim ? { superseded_claim: r.superseded_claim } : {}),
                 ...(r.trust_tier ? { trust_tier: r.trust_tier, origin: r.origin, ...(r.unconfirmed ? { unconfirmed: true } : {}) } : {}),
               };
             }),
@@ -813,6 +814,7 @@ const context_pack: Operation = {
         // #5575 ENG-15: same rule as get_page: quarantined cards only on an authorized explicit ask.
         includeQuarantined,
         untrusted: ctx.remote !== false,
+        fallbackToKeyword: true,
       });
     // Always-loaded core tier (core-memory.ts): owner-designated pages of
     // `default` plus this source, inside the caller's grant; it packs first.
@@ -1456,8 +1458,9 @@ export function parseTtlParam(raw: unknown): Date | null {
   );
 }
 
+const meteredRecall: Operation = { ...recall, handler: (ctx, p) => withSearchOutcome('recall', ctx, p, c => recall.handler(c, p)) };
 export const factsOperations: Operation[] = [
-  extract_facts, recall, context_pack, delta, forget_fact,
+  extract_facts, meteredRecall, context_pack, delta, forget_fact,
 ];
 
 /** Why recall's page-search arm runs keyword-only, or null: the brain opted out (no query text sent), or no provider. */
@@ -1474,30 +1477,27 @@ async function recallKeywordOnlyReason(ctx: OperationContext): Promise<string | 
  */
 async function recallPageRows(
   ctx: OperationContext, queryText: string, limit: number, excludePrivate: boolean,
-  searchScope: { sourceId?: string; sourceIds?: string[]; minTrust?: TrustTier }, rankCutOpts: Pick<HybridSearchOpts, 'pageRankCut'>,
+  searchScope: { sourceId?: string; sourceIds?: string[]; minTrust?: TrustTier; suppressFlagged?: boolean }, rankCutOpts: Pick<HybridSearchOpts, 'pageRankCut'>,
   operators?: ParsedQueryOperators,
 ): Promise<{ rows: SearchResult[]; keywordOnly?: string; searched: boolean }> {
   const keywordOnly = await recallKeywordOnlyReason(ctx);
   const stages: DegradedStageEntry[] = [];
   const searched = !keywordOnly || await keylessChainQuestion(ctx, operators?.cleanQuery ?? queryText);
-  const rows = searched
+  const takesHoldersAllowList = readHolders(ctx);
+  let rows = searched
     ? await hybridSearchCached(ctx.engine, queryText, {
+      ...(operators ? {} : LITERAL_QUERY_OPERATORS),
       limit, expansion: false, excludePrivate, requireSafeChunks: ctx.remote !== false,
-      takesHoldersAllowList: readHolders(ctx), ...searchScope, ...rankCutOpts,
-      onMeta: m => { stages.push(...(m.degraded ?? [])); },
+      takesHoldersAllowList, ...searchScope, ...rankCutOpts,
+      onMeta: m => { stages.push(...(m.degraded ?? [])); if (m.cache?.status === 'hit') markSearchOutcomeCacheHit(); },
     })
-    : await keylessKeywordRows(ctx, queryText, limit, excludePrivate, searchScope, stages, operators);
+    : await (await import('./recall-collapse.ts')).recallKeylessKeywordRows(ctx, queryText, limit, excludePrivate, searchScope, stages, operators, takesHoldersAllowList);
+  if (searched && rows.some(r => r.superseded && r.superseded_by)) {
+    rows = await (await import('./recall-collapse.ts')).promoteRecallSuperseders(ctx, rows, limit, excludePrivate, searchScope, stages, operators, takesHoldersAllowList);
+  }
   const opMeta = operators ? safeOperatorsMeta(operators) : undefined;
-  if (stages.length || opMeta) ctx.emitResponseMeta?.('retrieval', { ...(stages.length ? { degraded: stages } : {}), ...(opMeta ? { operators: opMeta } : {}) });
+  if (stages.length) recordSearchOutcomeRetrievalMeta({ degraded: stages }); if (stages.length || opMeta) ctx.emitResponseMeta?.('retrieval', { ...(stages.length ? { degraded: stages } : {}), ...(opMeta ? { operators: opMeta } : {}) });
   return { rows, searched, ...(keywordOnly ? { keywordOnly } : {}) };
-}
-
-async function keylessKeywordRows(
-  ctx: OperationContext, queryText: string, limit: number, excludePrivate: boolean,
-  searchScope: { sourceId?: string; sourceIds?: string[]; minTrust?: TrustTier }, stages: DegradedStageEntry[],
-  operators?: ParsedQueryOperators,
-): Promise<SearchResult[]> {
-  return (await import('./recall-collapse.ts')).recallKeylessKeywordRows(ctx, queryText, limit, excludePrivate, searchScope, stages, operators);
 }
 
 /** Keyless recall routes a planned multi-relation question through the relational chain when the planner is on. */

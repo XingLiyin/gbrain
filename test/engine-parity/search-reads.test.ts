@@ -26,6 +26,7 @@ import { testBackends } from '../helpers/test-backends.ts';
 import { chunk, seedPage } from './chunk-fixtures.ts';
 import { structuralExactLookup } from '../../src/core/search/exact-lookup.ts';
 import { hybridSearch, _resetSupersedeProbeForTests } from '../../src/core/search/hybrid.ts';
+import { namedRefusalOf } from '../../src/core/rust-engine/errors.ts';
 
 const { parityTest } = parityArms(testBackends());
 
@@ -73,6 +74,26 @@ describe('engine parity: search reads', () => {
       expect(scoped).toEqual(open);
       expect(elsewhere).toEqual([]);
       return { before, after, open, scoped, elsewhere, none };
+    },
+  );
+
+  parityTest(
+    'supersedingPageSlugs: self-edges never mark a live page superseded while distinct superseders still do',
+    { methods: ['putPage', 'addLink', 'supersedingPageSlugs'] },
+    async (engine) => {
+      const solo = await put(engine, 'notes/self-only');
+      const replaced = await put(engine, 'notes/self-and-other');
+      await put(engine, 'notes/z-distinct-canon');
+      await engine.addLink('notes/self-only', 'notes/self-only', '', 'supersedes', 'manual');
+      await engine.addLink('notes/self-and-other', 'notes/self-and-other', '', 'supersedes', 'manual');
+      await engine.addLink('notes/z-distinct-canon', 'notes/self-and-other', '', 'supersedes', 'manual');
+      const name = slugsOf([solo, replaced]);
+      const view = (m: Map<number, string>) => sorted([...m].map(([id, by]) => `${name([id])[0]}<${by}`));
+      const open = view(await engine.supersedingPageSlugs([solo.id, replaced.id]));
+      const scoped = view(await engine.supersedingPageSlugs([solo.id, replaced.id], { sourceId: 'default' }));
+      expect(open).toEqual(['notes/self-and-other<notes/z-distinct-canon']);
+      expect(scoped).toEqual(open);
+      return { open, scoped };
     },
   );
 
@@ -188,6 +209,29 @@ describe('engine parity: search reads', () => {
       const empty = key(await engine.aliasCanonicalRefs([]));
       expect(open).toEqual(['default::concepts/after']);
       return { open, scoped, elsewhere, empty };
+    },
+  );
+
+  // SQL's master contract treats an explicit empty sourceIds array as absent here; the Rust store would instead widen its
+  // null source scope, so it stops with named `empty_source_scope` rather than returning aliases from another source.
+  parityTest(
+    'aliasCanonicalRefs: an explicit empty sourceIds array keeps the SQL master output while Rust refuses its unmodelled empty scope',
+    { methods: ['putPage', 'updateSlug', 'aliasCanonicalRefs'] },
+    async (engine, backend) => {
+      await put(engine, 'concepts/before');
+      await engine.updateSlug('concepts/before', 'concepts/after');
+      const refs = [{ slug: 'concepts/after', source_id: 'default' }];
+      try {
+        const output = sorted((await engine.aliasCanonicalRefs(refs, { sourceIds: [] })).map((row) => `${row.source_id}::${row.canonical_slug}`));
+        expect(output).toEqual(['default::concepts/after']);
+        return output;
+      } catch (error) {
+        if (backend === 'rust') {
+          expect(error).toMatchObject({ code: 'engine_capability_missing' });
+          expect(namedRefusalOf(error)).toBe('empty_source_scope');
+        }
+        throw error;
+      }
     },
   );
 

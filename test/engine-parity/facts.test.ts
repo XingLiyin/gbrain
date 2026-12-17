@@ -22,6 +22,7 @@ import { basisEmbedding, parityArms, sorted } from './harness.ts';
 import { testBackends } from '../helpers/test-backends.ts';
 import { computeTrajectoryStats } from '../../src/core/trajectory.ts';
 import { computeFounderScorecard } from '../../src/commands/founder-scorecard.ts';
+import { namedRefusalOf } from '../../src/core/rust-engine/errors.ts';
 
 const { parityTest } = parityArms(testBackends());
 
@@ -370,6 +371,7 @@ describe('engine parity: facts', () => {
       const ent = 'people/hal-example';
       await remember(engine, ent, [
         { fact: 'h-open', valid_from: at('2026-01-01T00:00:00Z'), source_session: 'hs' },
+        // expiry-clock-ok: intentionally historical past date testing lapsed-fact filtering
         { fact: 'h-lapsed', valid_from: at('2026-01-02T00:00:00Z'), valid_until: at('2026-02-01T00:00:00Z'), source_session: 'hs' },
         { fact: 'h-future', valid_from: at('2026-01-03T00:00:00Z'), valid_until: at('2999-01-01T00:00:00Z'), source_session: 'hs' },
       ]);
@@ -673,6 +675,7 @@ describe('engine parity: facts', () => {
     { methods: ['insertFact', 'expireFact', 'consolidateFact', 'countUnconsolidatedFacts', 'addTakesBatch', 'putPage', 'listTakes'] },
     async (engine) => {
       const ent = 'people/rae-example';
+      // expiry-clock-ok: intentionally historical past date testing lapsed-fact exclusion
       const ids = await remember(engine, ent, [{ fact: 'r1' }, { fact: 'r2' }, { fact: 'r3' }, { fact: 'r4', valid_until: at('2026-01-01T00:00:00Z'), valid_from: at('2025-01-01T00:00:00Z') }]);
       await remember(engine, null, [{ fact: 'no-entity' }]);
       await remember(engine, ent, [{ fact: 'audit', source: 'cli:extract-conversation-facts:terminal:v2' }]);
@@ -702,6 +705,7 @@ describe('engine parity: facts', () => {
         { fact: 'c1 likes coffee', attributed_to: 'user' },
         { fact: 'c2 likes tea', attributed_to: 'assistant' },
         { fact: 'c3 likes water' },
+        // expiry-clock-ok: intentionally historical past date testing lapsed-fact exclusion
         { fact: 'c4 likes juice', valid_until: at('2026-01-01T00:00:00Z'), valid_from: at('2025-01-01T00:00:00Z') },
         { fact: 'c5 forgotten' },
         { fact: 'c6 audit', source: 'cli:extract-conversation-facts:terminal:v2' },
@@ -824,6 +828,29 @@ describe('engine parity: facts', () => {
         local: pts(local), remoteDefault: remoteDefault.map((p) => p.text), mrr: pts(mrr), metrics: metrics.map((p) => p.text),
         events: pts(events), window: window.map((p) => p.text), capped: capped.map((p) => p.text), otherSource, arraySource: arraySource.length,
       };
+    },
+  );
+
+  // SQL's master contract treats an explicit empty sourceIds array as absent here; Rust refuses because replacing that
+  // array with its default source would widen a deliberately empty scope.
+  parityTest(
+    'findTrajectory: an explicit empty sourceIds array keeps the SQL master output while Rust refuses its unmodelled empty scope',
+    { methods: ['putPage', 'insertFacts', 'findTrajectory'] },
+    async (engine, backend) => {
+      const entitySlug = 'companies/empty-source-scope';
+      await engine.putPage(entitySlug, { type: 'company', title: 'Empty source scope', compiled_truth: 'Fixture page' });
+      await engine.insertFacts([{ row_num: 1, source_markdown_slug: entitySlug, entity_slug: entitySlug, fact: 'Master trajectory point', source: 'fixture:trajectory', visibility: 'world', valid_from: at('2026-01-01T00:00:00Z') }], { source_id: SRC });
+      try {
+        const output = (await engine.findTrajectory({ entitySlug, remote: false, sourceId: SRC, sourceIds: [] })).map((point) => point.text);
+        expect(output).toEqual(['Master trajectory point']);
+        return output;
+      } catch (error) {
+        if (backend === 'rust') {
+          expect(error).toMatchObject({ code: 'engine_capability_missing' });
+          expect(namedRefusalOf(error)).toBe('empty_source_scope');
+        }
+        throw error;
+      }
     },
   );
 

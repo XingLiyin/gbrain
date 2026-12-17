@@ -288,7 +288,10 @@ export async function checkLinkResolutionOpportunity(
     const [segmented] = await engine.executeRaw<{ n: number }>(
       `SELECT COUNT(*)::int AS n FROM (SELECT body_storage FROM pages WHERE deleted_at IS NULL${scope} ORDER BY id DESC LIMIT ${SAMPLE_LIMIT}) s WHERE s.body_storage = 'segmented'`,
       scopeParams,
-    ).catch(() => []);
+    ).catch((e: unknown) => {
+      if (isMissingSchemaObject(e, 'column', 'body_storage')) return [];
+      throw e;
+    });
     const result = (check: Check) => withSkippedSegmented(check, Number(segmented?.n ?? 0));
     const totalPages = allSlugs.size;
     const sampledNote = totalPages > SAMPLE_LIMIT
@@ -356,11 +359,9 @@ export async function checkLinkResolutionOpportunity(
       ...(sampleDetails ? { details: sampleDetails } : {}),
     });
   } catch (e) {
-    return {
-      name,
-      status: 'ok',
-      message: `Skipped (${e instanceof Error ? e.message : String(e)})`,
-    };
+    return isMissingSchemaObject(e, 'table', 'pages')
+      ? { name, status: 'ok', message: 'Skipped (pages table unavailable)' }
+      : checkError(name, 'scan for bare wikilinks', e, { details: { health: 'unknown' } });
   }
 }
 
@@ -431,9 +432,10 @@ export async function checkCalibrationFreshness(engine: BrainEngine, opts: { sou
       };
     }
     const ageMs = Date.now() - new Date(generated).getTime();
-    const ageDays = Math.floor(ageMs / (1000 * 60 * 60 * 24));
+    const dayMs = 1000 * 60 * 60 * 24;
+    const ageDays = Math.floor(ageMs / dayMs);
     const staleDays = 7;
-    if (ageDays > staleDays) {
+    if (ageMs > staleDays * dayMs) {
       return {
         name: 'calibration_freshness',
         status: 'warn',

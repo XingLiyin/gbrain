@@ -13,6 +13,7 @@ import { runInitEmbedCheck } from '../core/init-embed-check.ts';
 import { PgliteBusyError } from '../core/pglite-lock.ts';
 import { inspectRemoteInitState, preserveConversionConfig, readInitConfigState, printInAgentReady } from '../core/agent-install/init-state.ts';
 import { isNewContentDatabase, setupSharedBrainContent, type SharedContentOptions } from '../core/shared-skills/setup.ts';
+import { ensureSoloDeclaredAudience } from '../core/facts/writeback-audience.ts';
 import { resolveSourceId } from '../core/source-resolver.ts';
 import type { BrainEngine } from '../core/engine.ts';
 import { readPrimaryEmbeddingStores, readStoredEmbeddingIdentity } from '../core/stored-embedding-identity.ts';
@@ -93,19 +94,12 @@ async function runInitBranches(args: string[]) {
     return initRemoteMcp({ args, jsonOutput, isForce, isNonInteractive });
   }
 
-  // Re-run guard (A8): if thin-client config is already present, refuse to
-  // create a local engine without --force. Catches the scripted-setup-loop
-  // friction (running setup-gbrain repeatedly on a thin-client machine).
+  // Re-run & host-only guard (A8 + GST-6066): refuse non---mcp-only init on thin clients (incl. --migrate-only & active/prepared launcher-root --force).
   const existing = loadConfigFileOnly();
-  if (isThinClient(existing) && !isForce && !isMigrateOnly) {
-    const url = existing!.remote_mcp!.mcp_url;
-    const msg = `Thin-client config already present at ${configPath()} (remote_mcp.mcp_url=${url}).\n` +
-      `Re-init would create a local engine and conflict with the remote MCP setup.\n` +
-      `Use --force to overwrite, or \`gbrain init --mcp-only --force\` to refresh thin-client config.`;
-    if (jsonOutput) process.exit(initJsonError({ status: 'error', reason: 'thin_client_config_present', mcp_url: url, message: msg }, 'config_error', msg,
-      'Pass --force to overwrite, or run `gbrain init --mcp-only --force` to refresh the thin-client config.'));
-    console.error(msg);
-    process.exit(1);
+  const { readActiveLauncherReceipt, refuseThinClientInit } = await import('./thin-client-routing.ts');
+  const receipt = await readActiveLauncherReceipt(gbrainPath('harness-connection.json'));
+  if (receipt.active || (isThinClient(existing) && (isMigrateOnly || !isForce))) {
+    await refuseThinClientInit(existing?.remote_mcp?.mcp_url ?? receipt.mcpUrl ?? '(harness-connection.json)', { configFile: configPath(), isLauncherRoot: receipt.active, isMigrateOnly, jsonOutput, launcherHarness: receipt.harness, launcherRoot: receipt.root });
   }
 
   // Schema-only path: apply initSchema against the already-configured engine
@@ -878,7 +872,7 @@ async function initMigrateOnly(opts: { jsonOutput: boolean }) {
   // of truth for configureGateway-before-initSchema + the schema bring-up).
   const { runMigrateOnlyCore, MigrateOnlyError } = await import('./migrations/in-process.ts');
   try {
-    const result = await runMigrateOnlyCore();
+    const result = await runMigrateOnlyCore({ forceReplay: true });
     if (opts.jsonOutput) {
       setInitJsonResult({ status: 'success', engine: result.engine, mode: 'migrate-only' });
     } else {
@@ -1036,7 +1030,7 @@ async function initRemoteMcp(opts: {
     console.log('Next steps:');
     console.log(`  1. Configure your agent's MCP client to point at ${config.remote_mcp!.mcp_url} (Claude Desktop / Hermes / openclaw).`);
     console.log('  2. Run `gbrain doctor` to re-verify connectivity at any time.');
-    console.log('  3. Run `gbrain remote ping` after writing markdown if you want the host to re-index immediately (Tier B).');
+    console.log('  3. Run `gbrain remote ping` to verify connectivity, or `gbrain jobs submit sync` (admin + git-backed source) to enqueue a host sync.');
   }
 }
 
@@ -1093,10 +1087,7 @@ async function assertInitEmbeddingIdentity(engine: BrainEngine, model: string | 
   const stored = await readStoredEmbeddingIdentity(engine);
   if (stored?.model === model) return;
   for (const table of await readPrimaryEmbeddingStores(engine)) {
-    const rows = await engine.executeRaw<{ present: boolean }>(
-      `SELECT EXISTS (SELECT 1 FROM ${table} WHERE embedding IS NOT NULL) AS present`,
-    );
-    if (rows[0]?.present) {
+    if (await engine.hasStoredVectors(table)) {
       throw new Error('Existing vectors belong to a different or unrecorded embedding model. Re-initialization cannot change their identity, even at the same width. Run gbrain migrate embeddings --status and preview an explicit migration with --dry-run.');
     }
   }
@@ -1274,6 +1265,7 @@ export async function initPGLite(opts: {
     // MEMORY_VERBS v1 [D6C]: TTHW stamp — `gbrain protocol stats` derives
     // install→first-verb-call from this. Idempotent on re-init.
     config.protocol_installed_at = config.protocol_installed_at ?? new Date().toISOString();
+    await ensureSoloDeclaredAudience(engine, config, { fresh: freshContentDatabase, skip: process.env.GBRAIN_SETUP_SKIP_AUDIENCE === '1' });
     preserveConversionConfig(false);
     saveConfig(config);
     if (freshContentDatabase) (await import('./migrations/fresh-install.ts')).recordFreshInstallMigrations();
@@ -1583,6 +1575,7 @@ export async function initPostgresCore(opts: {
     config.self_upgrade = { mode: 'notify', mode_prompted: true, ...(freshContentDatabase && !existingFile.engine ? { channel: 'stable' as const } : {}), ...(config.self_upgrade ?? {}) };
     // MEMORY_VERBS v1 [D6C]: TTHW stamp (see the PGLite path).
     config.protocol_installed_at = config.protocol_installed_at ?? new Date().toISOString();
+    await ensureSoloDeclaredAudience(engine, config, { fresh: freshContentDatabase, skip: process.env.GBRAIN_SETUP_SKIP_AUDIENCE === '1' });
     preserveConversionConfig(false);
     saveConfig(config);
     if (freshContentDatabase) (await import('./migrations/fresh-install.ts')).recordFreshInstallMigrations();
@@ -1870,14 +1863,14 @@ EXAMPLES
   gbrain init --pglite                      # Local-only, no API keys
   gbrain init --supabase                    # Interactive Supabase setup
   gbrain init --url postgresql://...        # Use a custom Postgres
-  gbrain init --mcp-only --issuer-url https://host:3001 --mcp-url https://host:3001/mcp --oauth-client-id <id> --oauth-client-secret <secret>  # Thin-client mode
+  gbrain init --mcp-only --issuer-url https://brain-host.example:3001 --mcp-url https://brain-host.example:3001/mcp --oauth-client-id <id>  # Thin-client mode (reads GBRAIN_REMOTE_CLIENT_SECRET from env or ~/.gbrain/.env)
 
 NOTES
   - Bare \`gbrain init\` always defaults to PGLite at ~/.gbrain/brain.pglite.
     In a directory with 1000+ .md files it prints a suggestion to use
     \`gbrain init --supabase\` (faster search at scale) but still proceeds
     with PGLite.
-  - Existing config is preserved unless --force is passed.
+  - Existing config is preserved unless --force is passed.\n  - Thin-client (--mcp-only): --issuer-url, --mcp-url, --oauth-client-id, and\n    --oauth-client-secret also read GBRAIN_REMOTE_ISSUER_URL, GBRAIN_REMOTE_MCP_URL,\n    GBRAIN_REMOTE_CLIENT_ID, and GBRAIN_REMOTE_CLIENT_SECRET. Prefer\n    GBRAIN_REMOTE_CLIENT_SECRET over --oauth-client-secret to avoid exposing the\n    secret in command arguments or shell history; init does not save a matching env\n    secret to config.json or write ~/.gbrain/.env (keep KEY=VALUE in chmod 600 ~/.gbrain/.env or process env; see docs/architecture/topologies.md).
 `.trim());
 }
 

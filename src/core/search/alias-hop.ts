@@ -7,8 +7,10 @@
 import type { SearchResult } from '../types.ts';
 import { isHardExcludedSlug } from './source-boost.ts';
 import { pageLeadSource, projectedLead } from '../page-window/bounded-lead.ts';
+import { truncateUtf8 } from '../text-safe.ts';
 import { isIdentityEntity } from '../entities/resolve.ts';
 import { normalizeAlias } from './alias-normalize.ts';
+import { pageSatisfiesDateBoundsExact } from './date-bounds.ts';
 import { isPrivatePageForCaller } from './private-visibility.ts';
 import { isPageHiddenByRederive } from '../eligibility/sql.ts';
 import { isSegmentedPage } from '../page-body/page-shape.ts';
@@ -74,6 +76,10 @@ export interface IdentityTierOpts {
   /** The caller's shape filters (#4480, #9923): `type` and `types` AND-applied, both empty = no gate. */
   type?: string;
   types?: string[];
+  afterDate?: string;
+  afterDateInclusive?: boolean;
+  beforeDate?: string;
+  beforeDateInclusive?: boolean;
 }
 
 /** Internal hygiene callbacks passed from hybrid search into applyAliasHopLookup (kept off exported IdentityTierOpts). */
@@ -150,7 +156,8 @@ export async function lookupAliasHop(
   const probe = fullQuery ? [qNorm, ...tokens, ...qualified] : qualified;
   try {
     return { qNorm, fullQuery, tokens, qualified, aliasMap: await engine.resolveAliases(probe, opts) };
-  } catch {
+  } catch (err) {
+    if (opts.beforeDate) rethrowCapabilityRefusal(err);
     return null; // pre-v110 table-missing OR transient error -> fail-open
   }
 }
@@ -339,6 +346,7 @@ async function fetchAliasCanonical(
   // an untrusted caller can't hop into a `visibility: private` page.
   if (opts.excludePrivate && isPrivatePageForCaller(page)) return null;
   if (await isPageHiddenByRederive(engine, page)) return null;
+  if (!(await pageSatisfiesDateBoundsExact(engine, page, opts))) return null;
   return page;
 }
 
@@ -437,7 +445,7 @@ async function aliasInjectedRow(
     type: page.type,
     source_id: page.source_id ?? ref.source_id,
     // Large pages: a bounded, withdrawal-overlaid prefix is sanitized, never the whole body.
-    chunk_text: (await projectedLead(engine, { slug: page.slug, source_id: page.source_id ?? ref.source_id, compiled_truth: leadSource !== undefined ? leadSource : await pageLeadSource(engine, page) })).slice(0, 200),
+    chunk_text: truncateUtf8(await projectedLead(engine, { slug: page.slug, source_id: page.source_id ?? ref.source_id, compiled_truth: leadSource !== undefined ? leadSource : await pageLeadSource(engine, page) }), 200),
     chunk_index: 0,
     chunk_id: 0,
     score,

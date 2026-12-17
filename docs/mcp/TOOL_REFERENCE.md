@@ -172,6 +172,7 @@ Change part of an existing page without resending it: prefer this over put_page 
 | `source_id` | string | starter | Source to mutate. Defaults to the selected source. Remote callers may only use their current write source. |
 | `request_id` | string | starter | Optional caller-generated UUID for this write. Reuse the same UUID and original arguments to recover its outcome after a timeout; a different intent requires a new UUID. |
 | `reason` | string | full only | Why this change, one line (max 500 chars); kept in page history. |
+| `refuse_lowering` | boolean | starter (callable) | Refuse with trust_lowering_refused if this write would lower the page's trust tier (for example overwriting a user_confirmed or operator_curated page); nothing is written. |
 
 ## `entity`
 
@@ -306,7 +307,7 @@ Read a page by slug (supports optional fuzzy matching). Slug aliases left by ren
 | `outline_from` | number | starter (callable) | Outline next_from_index. |
 | `section` | string | starter | Only the section under this heading (case-insensitive, first match), with `heading_path`, `line_start`, `line_end`, `edit_target` (stored byte range + revision when safe for this caller), and `duplicate_headings_count` when more than one matching heading exists. Advertised on core, starter, and full. |
 | `grep` | string | starter (callable) | Only the paragraphs containing this text (case-insensitive substring, not a regex; an inner `a\|b` also matches either side, listed in `grep.alternatives`), with line numbers and `total_matches`. Accepted on the starter surface; advertised on full. |
-| `context` | number | starter (callable) | Applies only with grep (ignored without it): paragraphs of context either side (default 1, max 5). |
+| `context` | number | starter (callable) | Applies only with grep (rejected on CLI/direct calls; ignored over MCP without grep): paragraphs of context either side (default 1, max 5). |
 | `include_deleted` | boolean | full only | Surface soft-deleted pages with deleted_at populated (default: false). Used by restore workflows. Full surface only: a starter caller that passes it is refused (`param_not_on_surface`). |
 | `include_timeline_entries` | boolean | full only | Also return `timeline_entries`, the page's timeline rows (the same rows and filtering as get_timeline for this caller). Default false to keep the payload small. |
 | `grammar_diagnostics` | boolean | starter (callable) | Also return every line-grammar finding for the page. |
@@ -420,6 +421,7 @@ Replace a complete canonical Markdown page. Read get_page with include_content:t
 | `allow_empty` | boolean | full only | Allow overwriting an existing non-empty page with empty/whitespace-only content (default: false). Without it, put_page rejects the empty overwrite — the empty-stdin failure class. |
 | `allow_shrink` | boolean | full only | Allow content under half a >256 KB page. To add text use append_page, not a re-put; a page over one request goes by begin_page_upload. |
 | `drop_timeline` | boolean | starter (callable) | No Timeline in content: delete its entries. |
+| `refuse_lowering` | boolean | starter (callable) | Refuse with trust_lowering_refused if this write would lower the page's trust tier (for example overwriting a user_confirmed or operator_curated page); nothing is written. |
 | `wait_ms` | number | starter | How long the reply waits for the commit, counted from arrival: 0-30000 ms, default 5000. Not part of the write's identity, so a replay with a different wait is still the same write. Out of range refuses with `invalid_write_wait` before anything is admitted. |
 | `reason` | string | full only | Why this change, one line (max 500 chars); kept in page history. |
 | `source_kind` | string | full only | Ingestion channel taxonomy (capture-cli \| put_page \| webhook \| …). Remote callers: SERVER-STAMPED, client value ignored. |
@@ -583,6 +585,8 @@ On a large Postgres brain a broad keyword statement can hit the keyword time lim
 | `token_budget` | number | full only | Token budget for delivered evidence when return_unit is not 'chunk' (default search.return_budget_default = 6000; auto: search.return_budget_conversation = 24000). Ignored in chunk mode. |
 | `salience` | string (`off`, `on`, `strong`) | full only | Salience boost (emotional_weight + take_count, no time component): 'off' \| 'on' \| 'strong'. Omit and gbrain auto-detects from query text. Independent of `recency`. |
 | `recency` | string (`off`, `on`, `strong`) | full only | Recency boost (per-prefix age decay, no mattering signal): 'off' \| 'on' \| 'strong'. Omit and gbrain auto-detects. Independent of `salience`. Ignored on the keyword-only opt-out path. |
+| `since` | string | starter (callable) | On/after: YYYY-MM-DD or 7d/2w/1y. |
+| `until` | string | starter (callable) | On/before. |
 | `fields` | string (`lean`, `full`) | starter (callable) | lean (remote default) or full. |
 | `include_meta` | boolean | starter | Restore full `_meta.retrieval` diagnostics (`timings`, counts, `rows`, `delivery`, full `freshness`, zero-call `cost`) and `_meta.access` on remote MCP (does not enable `_meta.brain_hot_memory`). |
 | `min_trust` | string (`user_confirmed`, `operator_curated`, `tool_observed`, `agent_written`, `unknown`, `external_untrusted`) | full only | Lowest trust tier to return (the connection floor still applies). |

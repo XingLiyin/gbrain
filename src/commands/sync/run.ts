@@ -6,7 +6,7 @@ import type { BrainEngine } from '../../core/engine.ts';
 import { isHostAbsolutePath, msysToNativePath } from '../../core/path-confine.ts';
 import { syncFailureJsonFields, readManagedSyncFailures } from '../../core/persistence/sync-failures.ts';
 import { syncHoldJsonFields } from '../../core/persistence/sync-holds.ts';
-import { printHoldNotes } from '../sync-diagnostics.ts';
+import { deletesWithheldLine, printHoldNotes } from '../sync-diagnostics.ts';
 import { getDefaultSourcePath } from '../../core/source-resolver.ts';
 import {
   resolveSyncAllEmbedPlan,
@@ -80,9 +80,18 @@ const failureContract = (error: unknown): Record<string, unknown> | undefined =>
  * scope): under `--json` as rendered `notices`, otherwise as stderr lines.
  */
 async function syncCapacityNotices(engine: BrainEngine, json: boolean, result?: SyncResult): Promise<{ notices?: unknown[] }> {
-  const { capacityNotices, CAPACITY_READ_WAIT_MS } = await import('../../core/persistence/capacity-snapshot.ts');
-  // #6712 PR 2 (L5): a degraded post-checkpoint tail rides the same notices. #6803 C4: the snapshot wait is bounded.
-  const capacity = await capacityNotices(engine, { throttle: true, deadlineAt: Date.now() + CAPACITY_READ_WAIT_MS }).catch(() => []);
+  const [{ capacityNotices, CAPACITY_READ_WAIT_MS }, { mutedNoticeCodes }, { fileSharedCapacityCache }] = await Promise.all([
+    import('../../core/persistence/capacity-snapshot.ts'),
+    import('../../core/notice-ledger.ts'),
+    import('../../cli/capacity-shared-cache.ts'),
+  ]);
+  // #6712 PR 2 (L5): a degraded post-checkpoint tail rides the same notices. #6803 C4 / #11380: bounded wait, cross-process cache, mute skip.
+  const capacity = await capacityNotices(engine, {
+    throttle: true,
+    deadlineAt: Date.now() + CAPACITY_READ_WAIT_MS,
+    muted: mutedNoticeCodes(),
+    sharedCache: fileSharedCapacityCache,
+  }).catch(() => []);
   const notices = [...(result ? runNotices(result) : []), ...capacity].map(notice => renderNotice(notice, cliRenderContext()));
   if (!json) for (const notice of notices) process.stderr.write(`[gbrain notice ${notice.code}] ${notice.why}\n`);
   return notices.length ? { notices } : {};
@@ -391,6 +400,21 @@ async function resolveCliSyncSource(
   // runs and the guard only WARNS that a real run would be refused). Escape:
   // `--source default` (tier 'flag', never seed_default) or
   // GBRAIN_ALLOW_DEFAULT_WRITE=1. Fail-open: a query error never blocks a sync.
+  // GST-7048: refuse single-source sync targeting a non-canonical duplicate-origin clone (via --repo or ambient cwd).
+  const checkAmbientCwd = !syncAll && !repoPath && process.env.GBRAIN_ENFORCED_MEMBER === undefined && resolved.tier !== 'flag' && resolved.tier !== 'env' && resolved.tier !== 'dotfile' && resolved.tier !== 'local_path';
+  if (!syncAll && (repoPath || checkAmbientCwd)) {
+    const [{ detectNonCanonicalDuplicateCheckout, nonCanonicalCheckoutError }, { localWriterAllowedSourceIds }] = await Promise.all([
+      import('../../core/source-resolver.ts'), import('../../core/persistence/unsourced-put-fork.ts')]);
+    const conflict = await detectNonCanonicalDuplicateCheckout(engine, repoPath, {
+      allowedSourceIds: await localWriterAllowedSourceIds(engine),
+      mode: repoPath ? 'explicit_checkout' : 'ambient_cwd',
+    });
+    if (conflict) {
+      const err = nonCanonicalCheckoutError('sync', conflict, undefined, { suggestSourceFlag: !repoPath });
+      console.error((dryRun ? '[dry-run] a real run would be refused:\n' : '') + `Error [${err.code}]: ${err.message}\nFix: ${err.suggestion}`);
+      if (!dryRun) process.exit(1);
+    }
+  }
   if (resolved.tier === 'seed_default' && !syncAll && !defaultWriteAllowedByEnv()) {
     const { assessDefaultWriteGuard, formatDefaultWriteRefusal } = await import('../../core/source-resolver.ts');
     const assessment = await assessDefaultWriteGuard(engine);
@@ -409,7 +433,7 @@ async function runSyncAll(
   input: { noEmbed: boolean; embeddingCredentialError: Error | undefined; resumeCommand: string; ownSignals: boolean },
 ): Promise<void> {
   const {
-    dryRun, full, noPull, noBulk, lanes, noExtract, skipFailed, retryFailed, noSchemaPack, includeGitignored,
+    dryRun, full, noPull, noBulk, lanes, noExtract, skipFailed, retryFailed, rebindCheckout, noSchemaPack, includeGitignored,
     workingTree, missingPathMode, jsonOut, yesFlag, serialFlag, noAutoEmbed, maxSources, concurrency, timeoutSeconds,
   } = flags;
   const { noEmbed, embeddingCredentialError, resumeCommand, ownSignals } = input;
@@ -585,7 +609,7 @@ async function runSyncAll(
       // #6696: a planned or cost-gate deferral (not the user's --no-embed) survives cursor adoption.
       embedDeferred: effectiveNoEmbed && !noEmbed,
       noExtract,
-      skipFailed, retryFailed, noSchemaPack,
+      skipFailed, retryFailed, rebindCheckout, noSchemaPack,
       includeGitignored,
       workingTree,
       sourceId: src.id,
@@ -908,7 +932,7 @@ async function runSingleSourceSync(
   input: { sourceId: string; companyPolicy: Awaited<ReturnType<typeof getCompanyBrainProfile>> | null; noEmbed: boolean; resumeCommand: string; args: string[]; ownSignals: boolean },
 ): Promise<void> {
   const {
-    repoPath, watch, interval, dryRun, full, noPull, noBulk, lanes, noExtract, skipFailed, retryFailed, resetCheckpoint, noSchemaPack,
+    repoPath, watch, interval, dryRun, full, noPull, noBulk, lanes, noExtract, skipFailed, retryFailed, resetCheckpoint, rebindCheckout, noSchemaPack,
     includeGitignored, workingTree, jsonOut, redactPaths, yesFlag, foreground, noAutoEmbed, strategyArg, srcSubpath,
     excludePatterns, includeHiddenPatterns, concurrency, timeoutSeconds,
   } = flags;
@@ -931,7 +955,7 @@ async function runSingleSourceSync(
   const singleSourceInterrupt = new AbortController();
   const onSingleSourceSigint = () => { try { singleSourceInterrupt.abort(new Error('SIGINT')); } catch { /* */ } };
   const opts: SyncOpts = {
-    repoPath, dryRun, full, noPull, noEmbed, noExtract, skipFailed, retryFailed, resetCheckpoint, noSchemaPack, includeGitignored, workingTree, sourceId,
+    repoPath, dryRun, full, noPull, noEmbed, noExtract, skipFailed, retryFailed, resetCheckpoint, rebindCheckout, noSchemaPack, includeGitignored, workingTree, sourceId,
     strategy: strategyArg, concurrency,
     srcSubpath,
     exclude: excludePatterns.length > 0 ? excludePatterns : undefined,
@@ -1161,6 +1185,7 @@ async function runSingleSourceSync(
       } else if (result.drain && result.drain.outcome !== 'synced') {
         for (const line of formatDrainSummary(result, resumeCommand, sourceId)) slog(`[${ts}] ${line}`);
       }
+      if (result.deletes_withheld?.newly_withheld) slog(`[${ts}] ${deletesWithheldLine(result.deletes_withheld).trimStart()}`);
       // Same gate as non-watch: only manage .gitignore on successful sync.
       // v0.41.13.0 (T7 / D-V3-5): partial joins the deferred posture.
       // Same repo-resolution path so watch mode catches the implicit-resolved case.

@@ -5,18 +5,19 @@ Use this map to find the right doc in one jump. Start with the track that matche
 ## 1. New users
 
 1. [Project overview and quick start](../README.md) — install keyless, import Markdown, search with citations, and inspect graph backlinks.
-2. [Install guide](INSTALL.md) and [CLI reference](CLI_REFERENCE.md) — PGLite default setup, Postgres + pgvector, keys, verification, and every contracted CLI command.
-3. [Personal brain tutorial](tutorials/personal-brain.md) — build a local brain from scratch (also see [company brain](tutorials/company-brain.md) and [household brain](tutorials/household-brain.md)).
-4. [Brains and sources](architecture/brains-and-sources.md) — the two-axis model: a brain is a database, a source is a repository inside it.
-5. [Where your memory lives](guides/where-your-memory-lives.md) — Git files vs database rows, and [memory boundaries](guides/memory-boundaries.md).
-6. [Engines](ENGINES.md) — PGLite vs Postgres + pgvector, and [moving from PGLite to Postgres](guides/move-to-postgres.md).
+2. [Verified benchmarks and proof](proof.md) — where gbrain wins, where simpler setups still beat it, per-model tables, cost caveats, and build pins.
+3. [Install guide](INSTALL.md) and [CLI reference](CLI_REFERENCE.md) — PGLite default setup, Postgres + pgvector, keys, verification, and every contracted CLI command.
+4. [Personal brain tutorial](tutorials/personal-brain.md) — build a local brain from scratch (also see [company brain](tutorials/company-brain.md) and [household brain](tutorials/household-brain.md)).
+5. [Brains and sources](architecture/brains-and-sources.md) — the two-axis model: a brain is a database, a source is a repository inside it.
+6. [Where your memory lives](guides/where-your-memory-lives.md) — Git files vs database rows, and [memory boundaries](guides/memory-boundaries.md).
+7. [Engines](ENGINES.md) — PGLite vs Postgres + pgvector, and [moving from PGLite to Postgres](guides/move-to-postgres.md).
 
 ## 2. Agent and MCP setup
 
 1. [Agent operating protocol](../AGENTS.md) and [agent install guide](../INSTALL_FOR_AGENTS.md) — step-by-step harness install and lookup rules.
 2. [MCP overview](mcp/README.md) — connect [Claude Code](mcp/CLAUDE_CODE.md), [Codex](mcp/CODEX.md), [ChatGPT](mcp/CHATGPT.md), [Claude Desktop](mcp/CLAUDE_DESKTOP.md), [OpenClaw](mcp/OPENCLAW.md), [Grok](mcp/GROK.md), [Hermes](mcp/HERMES.md), or [OpenCode](mcp/OPENCODE.md).
 3. [Connect a coding agent](tutorials/connect-coding-agent.md) — end-to-end walkthrough for local coding agents.
-4. [Hosted and remote MCP](guides/hosted-harness-access.md) — expose a brain over HTTPS ([remote MCP](guides/remote-mcp.md), [deploy](mcp/DEPLOY.md), [admin](mcp/ADMIN.md)).
+4. [Hosted and remote MCP](guides/hosted-harness-access.md) — expose a brain over HTTPS ([remote MCP](guides/remote-mcp.md), [deploy](mcp/DEPLOY.md), [admin](mcp/ADMIN.md)), or run the isolated [standalone relay MCP](guides/relay-mcp.md) (`gbrain relay`).
 5. [Tool reference](mcp/TOOL_REFERENCE.md) and [full tool catalog](TOOL_CATALOG.md) — 35-tool starter surface, opt-in packs, and full MCP catalog.
 6. [Agent operator protocol](protocol/AGENT_OPERATOR_v1.md) — machine-readable error envelopes, notices, exit codes, and [memory verbs](protocol/MEMORY_VERBS_v1.md).
 
@@ -36,10 +37,11 @@ Use this map to find the right doc in one jump. Start with the track that matche
 3. [Testing guide](TESTING.md) — unit, serial, slow, and E2E tiers, [CI guards](ci-guards.md), [CI event parity](ci-event-parity.md), and [CI red runbook](ci-red-runbook.md).
 4. [Releasing guide](RELEASING.md) — changelog fragments, direct landing, and the stable channel.
 5. [Eval benchmarks](eval-bench.md) and [proof table](proof.md) — BrainBench, LongMemEval, and query replay.
+6. [Research beliefs and hypotheses](research/README.md) — dated research entries, negative findings, and open retrieval/architecture hypotheses.
 
 ## Where everything else lives
 
-- [Guides index](guides/) — topic-specific how-to guides (sync, retrieval, facts, skills, Google, Apple, minions).
+- [Guides index](guides/) — topic-specific how-to guides (sync, retrieval, facts, skills, [ephemeral voice hints](guides/voice-hint.md), Google, Apple, minions).
 - [Integrations](integrations/README.md) — webhooks, pre-commit hooks, embedding providers, and credential gateways.
 - [Philosophy](ethos/ORIGIN.md) — [thin harness, fat skills](ethos/THIN_HARNESS_FAT_SKILLS.md) and [Markdown skills as recipes](ethos/MARKDOWN_SKILLS_AS_RECIPES.md).
-- Internal working artifacts (eval decision logs, design specs, research notes, audit reports, plans, and archived TODOs) live outside `docs/` under `internal/docs/` and `internal/archive/`.
+- Internal working artifacts (eval decision logs, design specs, earlier/internal research working notes, audit reports, plans, and archived TODOs) live outside `docs/` under `internal/docs/` and `internal/archive/`; the public research beliefs log and active hypotheses live in [docs/research/README.md](research/README.md).

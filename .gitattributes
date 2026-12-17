@@ -34,6 +34,11 @@
 # violation on a clean checkout.
 *.tsv text eol=lf
 
+# CLI dispatch tests compare generated JSON byte for byte on Windows too.
+test/fixtures/goldens/cli/dispatch-phase.json text eol=lf
+test/fixtures/goldens/cli/literal-imports.json text eol=lf
+test/fixtures/goldens/cli/membership-sets.json text eol=lf
+
 # Native source hashes and prebuilds must survive Windows checkout unchanged.
 native/locks/** text eol=lf
 native/locks/prebuilds/*.node binary

@@ -741,7 +741,7 @@ The check lists each page with its counts (world-visible facts counted apart), n
 
 **Say to your agent:** *"Which imported pages hold facts a sender could have planted? Show me before you remove anything."*
 
-**Imported transcripts in one pass (#9427).** A chat transcript that `gbrain transcripts ingest` imported is someone else's text by construction, and gbrain's own conversation-facts extraction indexes rows on it, so on a brain with many imported conversations the check lists hundreds of pages that need the same answer. `gbrain transcripts accept-fences --json` previews every listed conversation page the importer wrote and stamped (counts only, never a value) with a `plan_hash`; `gbrain transcripts accept-fences --yes --expect <plan_hash>` records those pages as reviewed, and the check leaves them out while their rows stay exactly as reviewed. A new, removed or changed row, or a later write by anything other than the importer that changes the page's text (a remote `put_page` included), puts the page back on the list; tag changes and re-embedding don't. Nothing in a page or its rows changes. Email, calendar and GitHub pages are never accepted this way; they stay listed one page at a time. `--source-id <id>` limits both steps to one source. The record is the config row `transcripts.fence_acceptance`, so repo-less and repo-backed brains behave the same, and doctor's details report the accepted count as `accepted_transcripts`.
+**Imported transcripts in one pass (#9427).** A chat transcript that `gbrain transcripts ingest` imported is someone else's text by construction, and gbrain's own conversation-facts extraction indexes rows on it, so on a brain with many imported conversations the check lists hundreds of pages that need the same answer. `gbrain transcripts accept-fences --json` previews every listed conversation page the importer wrote and stamped (counts only, never a value) with a `plan_hash`; `gbrain transcripts accept-fences --yes --expect <plan_hash>` records those pages as reviewed, and the check leaves them out while their rows stay exactly as reviewed. A new, removed or changed row, or a later write by anything other than the importer that changes the page's text (a remote `put_page` included), puts the page back on the list; tag changes and re-embedding don't. Nothing in a page or its rows changes. By default, only live importer-written transcripts are eligible; email, calendar, GitHub, and legacy/locally-edited conversation pages stay in `not_eligible` for review. After reviewing those pages with the user, pass `--include-reviewed` (optionally narrowed with `--type <type>` such as `conversation` or `email`, `--slug <slug>`, and `--source-id <id>`) to preview them with a `plan_hash` and apply with `--yes --expect <plan_hash>`. Every owner-reviewed acceptance is strictly bound to `(page_id, fingerprint, content_hash)` — there is no blanket allowlist, so any added, removed, or edited row or any change to the page text immediately re-triggers `outside_content_fences`. The record is the config row `transcripts.fence_acceptance`, so repo-less and repo-backed brains behave the same, and doctor's details report `accepted_transcripts` and `accepted_reviewed`.
 
 **Say to your agent:** *"The fence warning is all imported chat transcripts. Show me the list, then mark them reviewed."*
 
@@ -4316,10 +4316,12 @@ gbrain older than v0.60.47.0 blocks the source on the first file it refuses.
 Doctor reports the same state: `git_held_files` (warn per source with counts,
 the first paths and the commands; `fail` above `GBRAIN_SYNC_HOLD_ESCALATE_COUNT`,
 default 50) and `frontmatter_repairable` (files the repair can fix, including
-ones that import only after quoting). Both are explicit-only findings:
+ones that import only after quoting). `frontmatter_repairable` and frontmatter or
+mixed `git_held_files` holds are explicit-only findings:
 `gbrain doctor --remediation-plan --json` lists them as `explicit_kind_required`
 with `gbrain repair frontmatter --source <id>`, and `--remediate` never runs the
-repair. `frontmatter_hook` warns when an installed pre-commit hook is older
+frontmatter repair; fence-only `git_held_files` holds map to the `fences` repair
+kind instead. `frontmatter_hook` warns when an installed pre-commit hook is older
 than the running gbrain's hook; refresh it with `gbrain frontmatter install-hook --force`.
 
 **A hold that blames the write owner, not the file.** A `preparation_stalled`

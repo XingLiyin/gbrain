@@ -28,7 +28,7 @@ import { atomicStagingPath, atomicWriteFileSync } from './atomic-write.ts';
 import { flushDirectory } from './fs-durable.ts';
 import { isSegmentedPage } from './page-body/page-shape.ts';
 import type { BrainEngine } from './engine.ts';
-import type { StreamedFileContent } from './persistence/large-file.ts';
+import { hashFile, type StreamedFileContent } from './persistence/large-file.ts';
 import { isRelativeFileUri, serializePageToMarkdown, resolvePageFilePath, resolveSourceLocalFilePath } from './markdown.ts';
 import { isForeignAbsolutePath, isHostAbsolutePath, isWriteTargetContained, msysToNativePath } from './path-confine.ts';
 import { readSlugRootMode, resolveSlugRootMode, type SlugRootMode } from './sync-anchor.ts';
@@ -126,6 +126,8 @@ export interface WritePageThroughOpts {
    * (`skipped: 'file_changed'`). Omitted: no preimage check.
    */
   expectedFileBytes?: string | null;
+  /** Streaming preimage SHA-256 hash check for segmented files (null: file must be absent). */
+  expectedFileHash?: string | null;
   /** The caller commits the file itself (#8073: one commit per batch), so the hardened per-file commit is skipped. */
   deferCommit?: boolean;
   /** GST-2468: the exact file to write instead of the page rendered from its row (a label-only write keeps the file's own bytes). Inline pages only. */
@@ -386,12 +388,9 @@ export async function resolvePageWriteTarget(
   const rawLocalPath = srcRow?.local_path ?? null;
   const sourceLocalPath = rawLocalPath ? msysToNativePath(rawLocalPath) : null;
 
-  const pathRows = await engine.executeRaw<{ source_path: string | null; source_uri: string | null }>(
-    `SELECT source_path, source_uri FROM pages WHERE source_id = $1 AND slug = $2${opts.includeDeleted ? '' : ' AND deleted_at IS NULL'} LIMIT 1`,
-    [sourceId, slug],
-  );
-  const recordedPath = sanitizeRecordedSourcePath(pathRows[0]?.source_path);
-  const recordedUri = pathRows[0]?.source_uri ?? null;
+  const origin = await engine.readPageFileOrigin(sourceId, slug, { includeDeleted: opts.includeDeleted === true });
+  const recordedPath = sanitizeRecordedSourcePath(origin?.source_path);
+  const recordedUri = origin?.source_uri ?? null;
 
   if (sourceLocalPath) {
     // #7630: a relative local_path (a legacy ".") names whatever directory gbrain runs from, never the source's tree.
@@ -525,8 +524,9 @@ export async function writePageThrough(
     // EEXIST when the directory already exists (POSIX no-ops it). That aborts
     // the put_page / enrich / capture write-through whenever the prefix dir
     // already exists, silently leaving the DB and the .md file plane out of sync.
-    const fileChanged = () => opts.expectedFileBytes !== undefined
-      && (existsSync(filePath) ? readFileSync(filePath, 'utf-8') : null) !== opts.expectedFileBytes;
+    const fileChanged = () => (opts.expectedFileBytes !== undefined
+      && (existsSync(filePath) ? readFileSync(filePath, 'utf-8') : null) !== opts.expectedFileBytes)
+      || (opts.expectedFileHash !== undefined && hashFile(filePath) !== opts.expectedFileHash);
     if (fileChanged()) return { written: false, skipped: 'file_changed' };
 
     await engine.transaction(tx => bindOrigin(tx, { sourceId, slug, sourcePath: sourcePathToBind, onlyIfUnset: true, liveOnly: true }));

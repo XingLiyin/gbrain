@@ -31,7 +31,7 @@ export const help: CliHelpSpec = {
     { name: '--locks', type: 'boolean', desc: 'List idle-in-transaction backends holding locks (Postgres) and exit.' },
     { name: '--probe', type: 'boolean', desc: 'Also send one tiny paid test request to the configured embedding provider (plain doctor never calls a provider). Non-interactive runs need --yes.', consent: ['paid', 'egress'] },
     { name: '--probe-pglite', type: 'boolean', desc: 'Run the PGLite runtime probe (a 5-20 s cold start) even when the disk diagnosis explains a failed connect.' },
-    { name: '--index-audit', type: 'boolean', desc: 'Report Postgres indexes with zero recorded scans (informational; never drops anything).' },
+    { name: '--index-audit', type: 'boolean', desc: 'Check Postgres for invalid or unready indexes and report healthy indexes with zero recorded scans. Never drops anything.' },
     { name: '--content-audit', type: 'boolean', desc: 'Scan every page in the content-quality check instead of the first 1000.' },
     { name: '--remediation-plan', type: 'boolean', desc: 'Read-only: the job and repair steps that would raise the brain score, each with its exact command.' },
     { name: '--remediate', type: 'boolean', desc: 'Run the remediation job steps (asks before any work; non-interactive runs need --yes).', consent: ['paid'] },
@@ -42,7 +42,7 @@ export const help: CliHelpSpec = {
     { name: '--max-cost', type: 'number', desc: 'Alias of --max-usd.', consent: ['paid'] },
     { name: '--target-score', type: 'number', desc: 'Brain score the job steps aim for (default 90).' },
     { name: '--max-jobs', type: 'number', desc: 'Submit at most this many job steps.' },
-    { name: '--no-embed', type: 'boolean', desc: 'Repair steps re-seal or stamp text only (no paid embeddings).' },
+    { name: '--no-embed', type: 'boolean', desc: 'Repair steps skip their own inline embedding. Repairs that republish pages (timeline, visibility and the other effect kinds) still re-embed what they publish, and the plan marks them paid.' },
     { name: '--resume', type: 'string', desc: 'Resume a budget-stopped --remediate run (optionally naming its plan_hash).' },
   ],
   examples: [

@@ -67,8 +67,53 @@ export function hasOwnGitFile(root: string): boolean {
   const git = join(root, '.git');
   return existsSync(git) && !statSync(git).isDirectory();
 }
+/** True when `dir/.git` itself is a symbolic link (e.g. a subdirectory symlinked to an enclosing repo's `.git`). */
+export function hasSymlinkedDotGit(dir: string): boolean {
+  try {
+    // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- dir is a canonicalized Git toplevel joined with the literal '.git' segment; lstatSync boolean probe only
+    return lstatSync(join(dir, '.git')).isSymbolicLink();
+  } catch { // silent-read-ok: missing or unreadable .git is not a symlink
+    return false;
+  }
+}
+/** True when `top` is a linked Git worktree created by `git worktree add` (a `.git` file whose gitdir contains `commondir`). */
+export function isLinkedGitWorktree(top: string): boolean {
+  try {
+    const dotGit = join(top, '.git');
+    if (!lstatSync(dotGit).isFile()) return false;
+    const match = /^gitdir:\s*(.+)\s*$/m.exec(readFileSync(dotGit, 'utf8'));
+    if (!match) return false;
+    const gitDir = resolve(top, match[1]!.trim());
+    return existsSync(join(gitDir, 'commondir'));
+  } catch { // silent-read-ok: unreadable .git metadata is treated as non-worktree
+    return false;
+  }
+}
 export function belongsToGitCheckout(root: string): boolean {
   return checkoutGitMetadata(root) !== null;
+}
+/**
+ * #9546/#8886: true only when a registered local root is a readable directory with no recorded Git history
+ * (`last_commit` null), no own `.git` entry (valid or broken), and no enclosing Git checkout that tracks it.
+ * Missing roots, broken `.git` markers, and previously synced sources return false so callers keep their error paths.
+ */
+export function isPlainUnindexedDirectory(localPath: string | null, lastCommit: string | null): boolean {
+  if (lastCommit || !localPath || !isAbsolute(localPath)) return false;
+  let realRoot: string;
+  try {
+    realRoot = realpathSync(localPath);
+    if (!statSync(realRoot).isDirectory()) return false;
+  } catch (error) {
+    if (['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM', 'ELOOP'].includes((error as NodeJS.ErrnoException).code ?? '')) return false;
+    throw error;
+  }
+  try {
+    lstatSync(join(realRoot, '.git'));
+    return false;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return false;
+  }
+  return !belongsToGitCheckout(realRoot);
 }
 /** True when an enclosing Git repository holds `commit` (a source previously synced from that enclosing repo before upgrade). */
 export function enclosingRepoHasCommit(root: string, commit: string | null | undefined): boolean {

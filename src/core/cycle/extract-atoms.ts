@@ -69,6 +69,8 @@ import { createGlobalLlmHaltTracker, haltedClassOf, providerContentBlockReason, 
 import { derivedWriteThrough, reportDerivedWriteThrough } from './derived-write-through.ts';
 import { emptySessionSourceRouting, keepSessionSourceTranscripts, withSessionSourceRouting } from './synthesize-source-routing.ts';
 import { serializeMarkdown } from '../markdown.ts';
+import { buildExtractedAtomFrontmatter, extractorOwnedAtomSql, isExtractorOwnedAtom, isUserDeletedTombstone, shouldSkipUserDeletedAtom } from '../persistence/atom-preservation.ts';
+import { deriveTrust } from '../trust/taint.ts';
 import { DEFAULT_EXTRACT_MAX_INPUT_CHARS, extractAtomsInput, inputTruncatedLine, recordPartialDisposition, releasePartialDispositions, resolveExtractAtomsInputCap, stampTranscriptTombstone, type ExtractAtomsInput, type ExtractAtomsItem } from './extract-atoms-input.ts';
 import { commitExtractionPlan, readPageWatermark } from '../extraction-watermark.ts';
 import { claudeCliSelfSessionIds } from '../ai/providers/claude-cli-scratch.ts';
@@ -423,46 +425,26 @@ export async function discoverExtractablePages(
 ): Promise<AtomPageInput[]> {
   const hasFilter = Array.isArray(affectedSlugs) && affectedSlugs.length > 0;
   const connectorExclusion = await connectorAtomExclusionSql(engine);
-  const sql = `
-    SELECT p.id, p.knowledge_revision,
-           (SELECT s.incarnation FROM sources s WHERE s.id=p.source_id) AS source_incarnation,
-           p.slug,
-           p.content_hash
-    FROM pages p
-    WHERE p.source_id = $1
-      AND p.type = ANY($2::text[])
-      AND p.deleted_at IS NULL
-      AND p.content_hash IS NOT NULL
-      AND COALESCE(p.frontmatter->>'imported_from',   '') <> 'markdown-greenfield'
-      AND COALESCE(p.frontmatter->>'dream_generated', '') <> 'true'
-      ${RAW_SOURCE_HOLDER_EXCLUSION_SQL}
-      AND ${minCompiledTruthChars('$3')}
-      AND ((TRUE ${MANAGED_ATOM_DISCOVERY_SQL}
-      ${PAGE_SCAN_STATE_EXCLUSION_SQL}
-      ${PAGE_ATOMS_CURRENT_EXCLUSION_SQL}) OR ${renamedPrivateReofferSql()})
-      ${connectorExclusion}
-      ${SOURCE_ATOM_OPT_OUT_SQL}
-      ${heldAtomInputExclusionSql('$5')}
-      ${hasFilter ? "AND p.slug = ANY($6::text[])" : ''}
-    ORDER BY p.updated_at DESC
-    LIMIT $4
-  `;
+  const cols = `p.id, p.knowledge_revision, (SELECT s.incarnation FROM sources s WHERE s.id=p.source_id) AS source_incarnation, p.slug, p.content_hash, EXTRACT(EPOCH FROM p.updated_at)::double precision AS updated_ms`;
+  const where = `p.source_id = $1 AND p.type = ANY($2::text[]) AND p.deleted_at IS NULL AND p.content_hash IS NOT NULL
+      AND COALESCE(p.frontmatter->>'imported_from', '') <> 'markdown-greenfield' AND COALESCE(p.frontmatter->>'dream_generated', '') <> 'true'
+      ${RAW_SOURCE_HOLDER_EXCLUSION_SQL} AND ${minCompiledTruthChars('$3')}
+      AND ((TRUE ${MANAGED_ATOM_DISCOVERY_SQL} ${PAGE_SCAN_STATE_EXCLUSION_SQL} ${PAGE_ATOMS_CURRENT_EXCLUSION_SQL}) OR ${renamedPrivateReofferSql()})
+      ${connectorExclusion} ${SOURCE_ATOM_OPT_OUT_SQL} ${heldAtomInputExclusionSql('$5')} ${hasFilter ? 'AND p.slug = ANY($6::text[])' : ''}`;
+  // #10486: two bounded LIMIT subqueries interleave newest and oldest pages without starving older backlog or scanning with ROW_NUMBER().
+  const sql = `SELECT * FROM ((SELECT ${cols}, 0 AS side FROM pages p WHERE ${where} ORDER BY p.updated_at DESC, p.id DESC LIMIT (($4::int + 1) / 2))
+    UNION ALL
+    (SELECT ${cols}, 1 AS side FROM pages p WHERE ${where} ORDER BY p.updated_at ASC, p.id ASC LIMIT ($4::int / 2))) u LIMIT $4`;
   try {
-    const params: unknown[] = [
-      sourceId,
-      await resolveExtractableTypes(opts.sourceRoot),
-      MIN_PAGE_CHARS_FOR_EXTRACTION,
-      limit,
-      await currentHoldIds(engine, 'atom'),
-    ];
+    const params: unknown[] = [sourceId, await resolveExtractableTypes(opts.sourceRoot), MIN_PAGE_CHARS_FOR_EXTRACTION, limit, await currentHoldIds(engine, 'atom')];
     if (hasFilter) params.push(affectedSlugs);
-    const rows = await engine.executeRaw<{
-      id: number;
-      knowledge_revision: string;
-      source_incarnation: string;
-      slug: string;
-      content_hash: string;
-    }>(sql, params);
+    const raw = await engine.executeRaw<{ id: number; knowledge_revision: string; source_incarnation: string; slug: string; content_hash: string; updated_ms: number; side: number }>(sql, params);
+    const newest = raw.filter(r => Number(r.side) === 0).sort((a, b) => Number(b.updated_ms) - Number(a.updated_ms) || Number(b.id) - Number(a.id));
+    const oldest = raw.filter(r => Number(r.side) === 1).sort((a, b) => Number(a.updated_ms) - Number(b.updated_ms) || Number(a.id) - Number(b.id));
+    const seen = new Set<number>(), rows: typeof raw = [];
+    for (let i = 0; i < Math.max(newest.length, oldest.length) && rows.length < limit; i++) {
+      for (const r of [newest[i], oldest[i]]) if (r && !seen.has(Number(r.id)) && rows.length < limit) { seen.add(Number(r.id)); rows.push(r); }
+    }
     return await canonicalPageInputs(engine, sourceId, rows, opts);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -1215,7 +1197,7 @@ export async function runPhaseExtractAtoms(
         // deterministic slugs upsert instead of duplicating.
         const hash16 = item.contentHash.slice(0, 16);
         const importedSlugs: string[] = [];
-        const managedAtoms: Array<{ slug: string; content: string; links: LinkBatchInput[] }> = [];
+        const managedAtoms: Array<{ slug: string; content: string; links: LinkBatchInput[]; requestedVisibility?: string }> = [];
         const unmanagedAtoms: Array<{ slug: string; content: string }> = [];
         // #3961: provenance edges source-page → atom, accumulated during the
         // atom loop and flushed BEFORE the completion-receipt flip (see the
@@ -1223,13 +1205,19 @@ export async function runPhaseExtractAtoms(
         // pages, so there is no from-endpoint to link.
         const provenanceLinks: LinkBatchInput[] = [];
         const undatedDate = sourcePage?.created_at ? utcDate(new Date(sourcePage.created_at)) : 'undated';
+        const originTrust = atoms.length
+          ? (await deriveTrust(engine, item.kind === 'page' ? [{ table: 'pages', sourceId, slug: item.slug }] : [], { channel: 'derive:atoms' })).trust
+          : undefined;
         for (const atom of atoms) {
-          const srcRef = item.kind === 'transcript' ? item.filePath : item.slug;
           const slug =
             item.kind === 'page'
               ? await resolvePageAtomSlug(engine, atom.title, item.slug, sourceId, undatedDate, pageAtomTitles)
               : await resolveTranscriptAtomSlug(engine, sourceId, atom.title, item, undatedDate, atomSlug);
           if (importedSlugs.includes(slug)) continue; // #7514: a repeated title is one atom; a second item at its slug cannot publish
+          if (await shouldSkipUserDeletedAtom(engine, sourceId, slug, item)) {
+            console.error(`[extract_atoms] ${originLabel}: skipping user-deleted atom ${slug}`);
+            continue;
+          }
           const originFrontmatter =
             item.kind === 'transcript'
               ? { source_path: item.filePath }
@@ -1271,27 +1259,12 @@ export async function runPhaseExtractAtoms(
           // as an explicit override ahead of path inference, so the page type
           // survives the round-trip. sourceId stays threaded (v0.41.2.1 D9 #1)
           // so atoms still land in the source they were discovered from.
-          const md = serializeMarkdown(
-            {
-              atom_type: atom.atom_type,
-              ...originFrontmatter, ...(contentDate ? { date: contentDate } : {}),
-              // Provisional until the whole item's atoms persist (see above).
-              source_hash: `pending:${hash16}`,
-              visibility, ...(origin ? { managed_extraction: true } : {}),
-              ...quoteFields,
-              ...(atom.lesson && { lesson: atom.lesson }),
-              ...(atom.concepts && atom.concepts.length > 0 && { concepts: atom.concepts }),
-              ...(atom.virality_score !== undefined && { virality_score: atom.virality_score }),
-              ...(atom.emotional_register && { emotional_register: atom.emotional_register }),
-              extracted_at: new Date().toISOString(),
-              extracted_by: 'extract_atoms-v0.41.2.1',
-              dream_generated: true, // #5211: the flag every anti-loop guard keys on
-            },
-            atom.body,
-            '',
-            { type: 'atom', title: atom.title, tags: [] },
-          );
-          if (managed) managedAtoms.push({ slug, content: md, links: [] });
+          const atomFrontmatter = await buildExtractedAtomFrontmatter(engine, sourceId, slug, {
+            atom, originFrontmatter, contentDate, hash16, visibility, managed: Boolean(origin), quoteFields, writeTrust: originTrust,
+          });
+          const md = serializeMarkdown(atomFrontmatter, atom.body, '', { type: 'atom', title: atom.title, tags: [] });
+          const heldVis = visibility !== 'private' && atomFrontmatter.visibility === 'private' ? visibility : undefined;
+          if (managed) managedAtoms.push({ slug, content: md, links: [], ...(heldVis ? { requestedVisibility: heldVis } : {}) });
           else unmanagedAtoms.push({ slug, content: md });
           importedSlugs.push(slug);
           if (item.kind === 'page') {
@@ -1339,11 +1312,12 @@ export async function runPhaseExtractAtoms(
         } else {
         throwIfAborted(opts.signal, 'extract_atoms');
         const renamed = item.kind === 'page' && !truncated ? await retireRenamedOriginAtoms(engine, sourceId, item, { runId, originLabel, signal: opts.signal }) : [];
-        const outcome = await publishUnmanagedAtoms(engine, sourceId, item, unmanagedAtoms, provenanceLinks, { partial: truncated, runId, originLabel, embed: !batchRun.replayOnly });
+        const outcome = await publishUnmanagedAtoms(engine, sourceId, item, unmanagedAtoms, provenanceLinks, { partial: truncated, runId, originLabel, embed: !batchRun.replayOnly, requestedVisibility: visibility });
         if (outcome.state === 'held') { if (renamed.length) await atomFiles?.write([], renamed); continue; }
         await atomFiles?.write(unmanagedAtoms.map(atom => atom.slug), [...outcome.retired, ...renamed]);
         if (truncated) await recordPartialDisposition(engine, sourceId, item, maxInputChars);
         else if (item.kind === 'page') await stampAtomsScanHash(item, input.inputSha256);
+        else if (unmanagedAtoms.length === 0) await stampTranscriptTombstone(engine, sourceId, item.filePath, item.contentHash);
         await commitAtomsWatermark(item, input, []);
         }
       } else {
@@ -1590,17 +1564,35 @@ async function resolvePageAtomSlug(
   pageAtomTitles: Map<string, Map<string, string[]>>,
 ): Promise<string> {
   const slug = atomSlug(title, sourcePageSlug, sourcePageSlug, undatedDate);
-  if (await engine.getPage(slug, { sourceId })) return slug;
+  const directSnap = await engine.readPageSnapshot(slug, { sourceId, includeDeleted: true });
+  if (directSnap) {
+    const direct = directSnap.page;
+    if (isUserDeletedTombstone(direct)) return direct.type === 'atom' && isExtractorOwnedAtom(slug, direct.frontmatter) ? slug : atomSlug(title, sourcePageSlug, `extracted:${sourcePageSlug}`, undatedDate);
+    if (direct.type !== 'atom' || !isCompatibleAtomBinding(direct.frontmatter, sourcePageSlug) || isExtractorOwnedAtom(slug, direct.frontmatter)) return slug;
+    return atomSlug(title, sourcePageSlug, `extracted:${sourcePageSlug}`, undatedDate);
+  }
   const legacySlug = atomSlug(title, sourcePageSlug, undefined, undatedDate);
-  const legacy = await engine.getPage(legacySlug, { sourceId });
-  if (legacy && legacy.type === 'atom' && isCompatibleAtomBinding(legacy.frontmatter, sourcePageSlug)) {
-    return legacySlug;
+  const legacySnap = await engine.readPageSnapshot(legacySlug, { sourceId, includeDeleted: true });
+  if (legacySnap) {
+    const legacy = legacySnap.page;
+    if (isUserDeletedTombstone(legacy)) {
+      if (legacy.type === 'atom' && isExtractorOwnedAtom(legacySlug, legacy.frontmatter) && (legacy.frontmatter.source_slug === sourcePageSlug
+        || (legacy.frontmatter.source_slug == null && legacy.frontmatter.source_path == null))) {
+        return legacySlug;
+      }
+    } else if (
+      legacy.type === 'atom'
+      && (legacy.deleted_at ? legacy.frontmatter.source_slug === sourcePageSlug : isCompatibleAtomBinding(legacy.frontmatter, sourcePageSlug))
+      && isExtractorOwnedAtom(legacySlug, legacy.frontmatter)
+    ) {
+      return legacySlug;
+    }
   }
   let titles = pageAtomTitles.get(sourcePageSlug);
   if (!titles) {
     titles = new Map();
     const rows = await engine.executeRaw<{ slug: string; title: string }>(
-      `SELECT slug, title FROM pages WHERE type = 'atom' AND deleted_at IS NULL AND source_id = $1 AND frontmatter->>'source_slug' = $2`,
+      `SELECT slug, title FROM pages WHERE type = 'atom' AND deleted_at IS NULL AND source_id = $1 AND frontmatter->>'source_slug' = $2 AND ${extractorOwnedAtomSql('pages')}`,
       [sourceId, sourcePageSlug]);
     for (const row of rows) titles.set(row.title.toLowerCase(), [...(titles.get(row.title.toLowerCase()) ?? []), row.slug]);
     pageAtomTitles.set(sourcePageSlug, titles);
@@ -1640,13 +1632,20 @@ async function assertAtomImportBinding(
   sourceId: string,
   expectedSourceSlug: string,
 ): Promise<void> {
-  const existing = await engine.getPage(slug, { sourceId });
-  if (!existing) return;
+  const existingSnap = await engine.readPageSnapshot(slug, { sourceId, includeDeleted: true });
+  if (!existingSnap) return;
+  const existing = existingSnap.page;
+  if (isUserDeletedTombstone(existing)) {
+    throw new Error(`atom identity conflict for ${slug}: existing page was deleted by the user; refusing to revive it`);
+  }
   // A pre-binding-era atom (no source_slug/source_path at all) is not bound
   // to a different source — claiming it is the legacy-adoption upsert path
   // (resolvePageAtomSlug), not a clobber. Anything that is not an atom (a
   // note squatting on the slug) or is bound elsewhere is refused.
-  if (existing.type === 'atom' && isCompatibleAtomBinding(existing.frontmatter, expectedSourceSlug)) return;
+  if (existing.type === 'atom' && isCompatibleAtomBinding(existing.frontmatter, expectedSourceSlug)) {
+    if (isExtractorOwnedAtom(slug, existing.frontmatter)) return;
+    throw new Error(`atom identity conflict for ${slug}: existing atom is not owned by atom extraction; refusing to overwrite it`);
+  }
   throw new Error(
     `atom identity conflict for ${slug}: existing page is bound to a different source; ` +
     'refusing to overwrite it',

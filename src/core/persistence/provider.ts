@@ -3,7 +3,7 @@ import type { GBrainConfig } from '../config.ts';
 import { operations } from '../operations.ts';
 import { opError, OperationError, type AuthInfo } from '../ops/contract.ts';
 import { hasScope, operationScopesAllowed } from '../scope.ts';
-import { localFederatedSourceIds, resolveSourceId } from '../source-resolver.ts';
+import { detectNonCanonicalDuplicateCheckout, localFederatedSourceIds, nonCanonicalCheckoutError, resolveRegisteredLocalPathSource, resolveSourceId } from '../source-resolver.ts';
 import { dispatchToolCall } from '../../mcp/dispatch.ts';
 import { registerLocalWriter, withVerifiedLocalRegistration } from './identity.ts';
 import { rustOwnerServesPersistence } from '../rust-engine/owner-ipc/client.ts';
@@ -60,10 +60,15 @@ export async function createPersistenceIpcProvider(engine: BrainEngine, config: 
         { fix: localWritersFix });
     }
     const operation = operations.find(op => op.name === request.operation);
+    const unrestricted = verified.grant.sourceIds.includes('*');
     const localSkillAdministration = !verified.remote && verified.principal.kind === 'local_cli'
       && (['get_skill_policy', 'set_skill_policy', 'get_skill_retention', 'prune_skill_revisions', 'retain_skill_revision', 'import_skill_proposal'].includes(request.operation)
         || LOCAL_CLI_OWNER_OPERATIONS.has(request.operation));
-    if (!operation || (!localSkillAdministration && !hasScope(verified.grant.scopes, operation.scope ?? 'read'))
+    // GST-5927: trusted unrestricted local CLI reads of brain-wide stats (gbrain stats) delegate cleanly like everyday reads;
+    // restricted local_cli grants and untrusted stdio/remote callers still require explicit admin scope.
+    const localCliStatsRead = !verified.remote && verified.principal.kind === 'local_cli'
+      && request.operation === 'get_stats' && unrestricted && hasScope(verified.grant.scopes, 'read');
+    if (!operation || (!localSkillAdministration && !localCliStatsRead && !hasScope(verified.grant.scopes, operation.scope ?? 'read'))
       || (verified.remote && !operationScopesAllowed(verified.grant.scopes, operation))
       || (verified.grant.operations !== null && !verified.grant.operations.includes(operation.name))) {
       throw opError('permission_denied', 'The local writer grant excludes this operation.',
@@ -71,7 +76,6 @@ export async function createPersistenceIpcProvider(engine: BrainEngine, config: 
         { fix: localWritersFix });
     }
     const sourceId = await resolveSourceId(engine, request.routing.source, request.routing.cwd, { skipLocalSignals: true });
-    const unrestricted = verified.grant.sourceIds.includes('*');
     const sourceAllowed = (source: unknown) => typeof source === 'string' && (unrestricted || verified.grant.sourceIds.includes(source));
     if (!sourceAllowed(sourceId) || (request.params.source_id !== undefined && !sourceAllowed(request.params.source_id))) {
       throw opError('permission_denied', 'The local writer grant excludes this source.',
@@ -96,6 +100,17 @@ export async function createPersistenceIpcProvider(engine: BrainEngine, config: 
     const localCliLocalOnly = !verified.remote && verified.principal.kind === 'local_cli' && LOCAL_CLI_LOCAL_ONLY_OPS.has(request.operation);
     const writeWaitMs = boundedWriteWaitMs(request.write_wait_ms);
     const unsourcedLocal = request.routing.source === null && !verified.remote;
+    const fromCheckout = unsourcedLocal && await sourceNamedByCheckout(engine, request.operation, request.routing.cwd, sourceId);
+    if (unsourcedLocal && verified.principal.kind === 'local_cli' && params.source_id === undefined && !fromCheckout) {
+      const targetOp = operations.find(o => o.name === request.operation);
+      if (targetOp?.mutating === true && await resolveRegisteredLocalPathSource(engine, request.routing.cwd) === null) {
+        const conflict = await detectNonCanonicalDuplicateCheckout(engine, request.routing.cwd, {
+          allowedSourceIds: unrestricted ? null : new Set(verified.grant.sourceIds),
+          async: true,
+        });
+        if (conflict) throw nonCanonicalCheckoutError(targetOp.cliHints?.name ?? targetOp.name, conflict, undefined, { sourceScopeViaEnv: Boolean(targetOp.params && 'source' in targetOp.params) });
+      }
+    }
     // G8: an unpinned read from the trusted local CLI spans the source's federated set, as the same read does with no serve.
     const federated = unrestricted && unsourcedLocal && verified.principal.kind === 'local_cli' ? await localFederatedSourceIds(engine, sourceId, 'local_path') : undefined;
     // G8: the trusted local CLI's read comes back as a cold CLI run prints it: a fresh notice ledger per call, as per process.
@@ -109,7 +124,7 @@ export async function createPersistenceIpcProvider(engine: BrainEngine, config: 
       ...(withMeta ? { noticeLedger: new NoticeLedger() } : {}),
       ...(unrestricted ? (federated ? { localFederatedSourceIds: federated } : {}) : { localFederatedSourceIds: verified.grant.sourceIds }),
       ...(unsourcedLocal ? { localSourceImplicit: true } : {}),
-      ...(unsourcedLocal && await sourceNamedByCheckout(engine, request.operation, request.routing.cwd, sourceId) ? { localSourceFromCheckout: true } : {}),
+      ...(fromCheckout ? { localSourceFromCheckout: true } : {}),
     }));
     const body = JSON.parse(result.content[0].text) as Record<string, unknown>;
     // GBRA-498: the trusted local CLI's --room is marked here, where the brain is; any other lane's answer goes back

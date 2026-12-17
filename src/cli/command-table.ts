@@ -46,6 +46,8 @@ export interface CliDispatchContext {
   connectEngine(opts?: { probeOnly?: boolean }): Promise<BrainEngine>;
   /** A4: finish startup (migrations, marker cleanup, config merge) on an observational command's engine once consent is granted. */
   completeStartup?(engine: BrainEngine): Promise<void>;
+  /** Read-only DB-plane config hydration before consent (no migrations; skipped for mounted brains). */
+  hydrateDbPlaneConfig?(engine: BrainEngine): Promise<void>;
   dbMarkerBrainId(): string | undefined;
   SELECTED_CONFIG_BY_ENGINE: Pick<WeakMap<BrainEngine, GBrainConfig>, 'get'>;
   /** import.meta.url of src/cli.ts, for paths the moved bodies resolved relative to it. */
@@ -61,6 +63,9 @@ export interface CliHelpFlag {
   name: string;
   type: 'boolean' | 'string' | 'number' | 'enum';
   values?: readonly string[];
+  /** `number` only: when either bound is set, the value must be an integer within [min, max]. */
+  min?: number;
+  max?: number;
   desc: string;
   /** Effects the flag authorizes or triggers (e.g. `--yes` on paid work). */
   consent?: readonly Effect[];
@@ -156,7 +161,7 @@ export const CLI_COMMANDS: readonly CliCommandRecord[] = [  // Pre-connect: disp
   // gbrain telemetry: opt-in usage telemetry controls; engine-free, and the detached `telemetry sync` child skips startup hooks.
   { name: 'telemetry', phase: 'pre-connect', thinClient: 'none', selfHelp: true, json: 'document', skipStartupHooks: true, load: () => import('./commands/telemetry.ts') },
   // Standalone, engine-free MCP relay surface (surface: 'relay', POST /relay/mcp); never touches BrainEngine.
-  { name: 'relay', phase: 'pre-connect', thinClient: 'none', selfHelp: true, skipStartupHooks: true, jsonSubcommands: { status: 'document', canary: 'document', 'catalog-refresh': 'document', token: 'document', 'sync-decision': 'document' }, load: () => import('./commands/relay.ts') },
+  { name: 'relay', phase: 'pre-connect', thinClient: 'none', selfHelp: true, skipStartupHooks: true, jsonSubcommands: { status: 'document', canary: 'document', 'catalog-refresh': 'document', token: 'document', grant: 'document', session: 'document', worker: 'document', webhook: 'document', mailbox: 'document', 'sync-decision': 'document', 'homework-push': 'document', 'digest-list': 'document' }, load: () => import('./commands/relay.ts') },
   // GST-5756 (Wave 1B): standalone box-local usage/spend/prompt-cache ledger sidecar (~/.gbrain/usage.sqlite); engine-free.
   { name: 'usage', phase: 'pre-connect', thinClient: 'none', selfHelp: true, json: 'document', skipStartupHooks: true, load: () => import('./commands/usage.ts') },
   { name: 'bundled-skill', phase: 'pre-connect', thinClient: 'none', selfHelp: true, json: 'document', read_only: true, skipStartupHooks: true, load: () => import('./commands/bundled-skill.ts') },

@@ -26,6 +26,7 @@ import {
   type HeldFenceCellKey,
 } from '../../src/core/engine-sql/cli-reads-ops.ts';
 import { readPersistenceBrainIdText } from '../../src/core/engine-sql/doctor-persistence.ts';
+import { readManagedModeRows as readManagedModeRowsSql } from '../../src/core/engine-sql/persistence-state.ts';
 import { throwIfAborted, type ExecResult, type QueryOpts, type Row, type SqlExecutor } from '../../src/core/engine-sql/executor.ts';
 import { readSegmentedVersionBodyBytes as readSegmentedVersionBodyBytesSql } from '../../src/core/engine-sql/export-reads.ts';
 import { renderFragment, type SqlFragment } from '../../src/core/engine-sql/fragment.ts';
@@ -42,6 +43,7 @@ import {
 } from '../../src/core/engine-sql/reflex-reads.ts';
 import {
   countDefaultSourceSplit,
+  countSourcePages,
   getSource,
   listActiveSourceConfigs,
   listLocalPathSources,
@@ -176,6 +178,22 @@ function resolveSlimConnectTimeout(url: string): number {
   return Math.min(seconds, MAX_CONNECT_TIMEOUT_S);
 }
 
+const DEFAULT_SLIM_IDLE_TIMEOUT_S = 20;
+const MAX_SLIM_IDLE_TIMEOUT_S = 2_147_483;
+
+function resolveSlimIdleTimeoutSeconds(
+  env: Record<string, string | undefined> = process.env,
+): number | null {
+  const raw = env.GBRAIN_POOL_IDLE_TIMEOUT_S;
+  if (raw !== undefined && raw !== '') {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && Number.isInteger(parsed) && parsed >= 0) {
+      return parsed === 0 ? null : Math.min(parsed, MAX_SLIM_IDLE_TIMEOUT_S);
+    }
+  }
+  return DEFAULT_SLIM_IDLE_TIMEOUT_S;
+}
+
 function resolveSlimMaxLifetimeSeconds(
   env: Record<string, string | undefined> = process.env,
 ): number | null | (() => number) {
@@ -259,7 +277,7 @@ export function buildSlimPostgresPoolOptions(
   const timeouts = resolveSlimSessionTimeouts(env);
   const opts: Record<string, unknown> = {
     max: resolveSlimPoolSize(env),
-    idle_timeout: 20,
+    idle_timeout: resolveSlimIdleTimeoutSeconds(env),
     connect_timeout: resolveSlimConnectTimeout(url),
     max_lifetime: resolveSlimMaxLifetimeSeconds(env),
     types: { bigint: postgres.BigInt },
@@ -406,6 +424,10 @@ export class SlimPostgresContextEngine {
     return readPersistenceBrainIdText(this.executeRaw.bind(this));
   }
 
+  async readManagedModeRows(): Promise<Array<{ enabled: unknown }>> {
+    return readManagedModeRowsSql(this.legacyExec('slim openclaw readManagedModeRows'));
+  }
+
   async listSourceRecords() {
     return listSourceRecords(this);
   }
@@ -432,6 +454,10 @@ export class SlimPostgresContextEngine {
 
   async countDefaultSourceSplit() {
     return countDefaultSourceSplit(this);
+  }
+
+  async countSourcePages(sourceId: string, opts?: { includeDeleted?: boolean }) {
+    return countSourcePages(this.legacyExec('slim openclaw countSourcePages'), sourceId, opts);
   }
 
   async listAllSources(opts?: { includeArchived?: boolean; localPathOnly?: boolean }): Promise<SourceRow[]> {
