@@ -4,17 +4,25 @@
 
 适用于 Netlive Cowork 地端和云端接入同一套 gbrain。上游基线为 `v0.60.824.0`，服务端代码来自 `feat/gitolite-kb-integration`，宿主来自 NetliveCoworkPy 的 `codex/gbrain-integration`。下文从空库安装到首个工作区完成索引。[gbrain 架构图与权限模型](../../docs/architecture/netlive-cowork.md)
 
-## 1. 部署前确定三个地址
+## 1. 部署前确认地址和凭据
 
 | 配置项 | 谁访问谁 | 示例与用途 |
 | --- | --- | --- |
 | `NLC_SUBSTRATE_BASE_URL` | gbrain → Substrate | 例 `https://netlive.example.com/substrate`。接受部署根地址或以 `/api` 结尾的地址，保留部署路径前缀。 |
+| `NLC_SUBSTRATE_INTERNAL_URL` | gbrain → Substrate 内网入口 | 需要可达 `/api/platform/oauth/token` 和 `/api/internal/auth/introspect`。内部接口仅在私网开放。HTTPS 始终校验证书，可使用 `NLC_SUBSTRATE_CA_FILE`。 |
+| `NLC_SUBSTRATE_CLIENT_ID` | gbrain 服务客户端 | 在 Substrate 注册允许 `auth.introspect` 的服务客户端，使用 client_credentials。 |
 | `GBRAIN_PUBLIC_URL` / `NLC_GBRAIN_URL` | Netlive 后端 → gbrain HTTPS 入口 | `https://brain.example.org`。前者由 gbrain 返回给客户端，后者在每个 Netlive 后端设置。反代将 `/api/provision`、`/api/provision/workspace-status`、`/token`、`/mcp` 原路径转发到 3001，并支持 MCP 流式响应 |
 | `GBRAIN_GITOLITE_PUBLIC_HOST` | Netlive 桌面和云端 → 对外 Git SSH 地址 | `git@brain.example.org`。填可达的主机名或 IPv4，可与 HTTPS、运维 SSH 共用服务器 IP。用户名可以写入，端口单独配置 |
 | `GBRAIN_GITOLITE_PUBLIC_PORT` | 对外 Git SSH 端口 | gbrain 默认公布 `2222`。Compose 用同一个值映射到容器 22，客户端按响应中的 `git_port` 连接 |
 | `GBRAIN_GITOLITE_HOST` | gbrain 容器内 → Gitolite | 同容器部署使用默认 `git@localhost`（22），用于开通写公钥和同步拉仓。服务端未设置对外主机时沿用此地址 |
 
 地端和云端后端均携带当前用户的业务 JWT 直接向 gbrain 开通。gbrain 须能访问 Substrate 的用户授权清单 `/api/me/agents`。地端和云端仍需信任 gbrain 入口的 TLS 证书。下文的开关仅影响 gbrain 访问 Substrate 的 HTTPS 请求。Netlive 的 MCP 客户端直接向已配置的 gbrain 地址换令牌。若另接依赖 OAuth discovery 的客户端，检查元数据中的 `issuer`；当前容器入口脚本没有把 `GBRAIN_PUBLIC_URL` 同时传给 `serve --public-url`，部署这类客户端时应给服务启动命令显式加上该参数。
+
+### 设备身份和服务密钥
+
+将服务密钥单独写入部署目录下的 `bootstrap/substrate-client.secret`，设置权限 0600。容器启动时复制到仅 gbrain 用户可读的 `/run/gbrain-substrate.secret`。非容器启动时将 `NLC_SUBSTRATE_CLIENT_SECRET_FILE` 指向服务密钥文件。不要将服务密钥放入桌面或云端 Agent 配置。
+
+首次开通和 `POST /api/provision` 的 `identity_sync` 请求均先校验 `/api/me/agents`，再用内网接口核对 subject、当前工号和领域。个人仓按永久身份和领域分配，成员为 `<cowork_id>-<username>`，自动加入 `cowork-<cowork_id>`。登录同步核对已登记设备及公钥指纹，不轮换密钥。工号变更仅更新所在领域的有效设备和组关系，停用旧成员，页面中的旧成员授权需人工核对。409 表示设备或成员冲突，503 时检查服务客户端、内网地址、证书和上游响应。
 
 ## 2. 首次安装
 
@@ -58,9 +66,71 @@ GBRAIN_GITOLITE_PUBLIC_PORT=2222
 
 在同一目录的 `.env` 中填写 `GBRAIN_PUBLIC_URL`、`NLC_SUBSTRATE_BASE_URL`、`OLLAMA_BASE_URL` 和 Git 对外主机。按部署环境确认嵌入模型和维度。示例把服务器 2222 映射到容器 22，HTTP 默认在本机 3001 供 HTTPS 反代转发。
 
+### 注册 Substrate 服务客户端
+
+每套 GBrain 部署首次接入时，由 **Substrate 系统管理员** 通过 `POST /api/admin/service-clients` 注册一次。地端和云端共用同一套 GBrain 时只需注册一次。当前管理台没有通用的服务客户端注册页面。
+
+先编辑部署目录中的 `.env`，替换下面的示例地址。第一项使用能访问管理 API 和 `/api/me/agents` 的 HTTPS 入口，第二项使用 GBrain 容器能访问的内网入口。不要把 `/api/internal/` 开放到公网。
+
+```dotenv
+NLC_SUBSTRATE_BASE_URL=https://netlive.example.org/substrate
+NLC_SUBSTRATE_INTERNAL_URL=https://substrate.internal.example.org
+NLC_SUBSTRATE_CLIENT_ID=gbrain
+```
+
+在部署目录的交互式终端运行以下命令，需要 Python 3。确认管理地址正确且系统信任其证书。提示时粘贴系统管理员的令牌原文，省略 `Bearer ` 前缀。脚本先查重，再注册仅含 `auth.introspect` 权限的客户端。Substrate 只在注册响应中返回一次 `clientSecret`，脚本将它写入权限为 `0600` 的文件，终端只显示保存路径。
+
+```bash
+python3 - <<'PY'
+import getpass, http.client, json, os
+from pathlib import Path
+from urllib.parse import urlsplit
+
+env = dict(line.split("=", 1) for line in Path(".env").read_text().splitlines()
+           if line.startswith("NLC_SUBSTRATE_") and "=" in line)
+base = urlsplit(env["NLC_SUBSTRATE_BASE_URL"].rstrip("/"))
+if base.scheme != "https" or not base.hostname or base.username or base.query or base.fragment:
+    raise SystemExit("请检查 Substrate 管理入口 HTTPS 地址")
+path = base.path if base.path.endswith("/api") else base.path + "/api"
+path += "/admin/service-clients"
+client = env["NLC_SUBSTRATE_CLIENT_ID"]
+target = Path("bootstrap/substrate-client.secret")
+if target.exists() or not target.parent.is_dir():
+    raise SystemExit("请先创建 bootstrap 目录并确认密钥文件尚不存在")
+token = getpass.getpass("Substrate 管理员令牌: ").strip()
+headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
+
+def request(method, body=None):
+    conn = http.client.HTTPSConnection(base.hostname, base.port, timeout=15)
+    try:
+        conn.request(method, path, body, headers)
+        response = conn.getresponse()
+        if not 200 <= response.status < 300:
+            raise SystemExit(f"{method} {path} HTTP {response.status}")
+        return json.load(response)
+    finally:
+        conn.close()
+
+if any(row["clientId"] == client for row in request("GET")):
+    raise SystemExit("客户端已存在，请核对权限并复用原密钥")
+result = request("POST", json.dumps({"clientId": client, "displayName": "GBrain",
+                                    "allowedActions": "auth.introspect"}))
+if result.get("clientId") != client or not result.get("clientSecret"):
+    raise SystemExit("注册响应异常，请先核对客户端状态")
+os.umask(0o077)
+with target.open("x") as output:
+    output.write(result["clientSecret"] + "\n")
+print("已保存", target)
+PY
+```
+
+- **已有客户端**可通过 `GET /api/admin/service-clients` 核对 `clientId`、`enabled: true`、`hasPublicKey: false` 和 `allowedActions` 包含 `auth.introspect`。权限不符时使用新的专用 ID 注册，同步更新 `.env`。登记了公钥的客户端无法使用当前 GBrain 的密钥认证方式。
+- **密钥丢失**时先确认影响范围。管理员调用 `POST /api/admin/service-clients/{clientId}/rotate` 会立即作废该客户端的旧密钥和已签发令牌。安全保存新密钥，替换部署目录的密钥文件并重建 GBrain 容器。不要把管理员令牌或服务密钥写入 `.env`。
+- **验收**时用授权账号完成一次设备开通或登录身份同步，确认 `POST /api/provision` 返回 200。`deploy.sh check` 的匿名探测无法验证服务权限。
+
 ### 内网 TLS、DNS 与模型
 
-- 新包复制 `.env.example` 后，`NLC_SUBSTRATE_TLS_VERIFY=false` 已生效。填写 Substrate 的 HTTPS 地址并保留部署路径前缀即可。预检、开通、目录同步、工作区状态和领域仓管理员回查均跳过证书链及主机名校验，忽略 `NLC_SUBSTRATE_CA_FILE`，无需准备证书。启动时会记录 `substrate_tls_verification_disabled`。
+- 新包复制 `.env.example` 后，`NLC_SUBSTRATE_TLS_VERIFY=false` 会跳过业务入口的证书链及主机名校验，启动时记录 `substrate_tls_verification_disabled`。上面的管理员注册脚本和 GBrain 内网 HTTPS 请求始终校验证书。内网入口使用企业 CA 时，按下文配置 `NLC_SUBSTRATE_CA_FILE`。
 - **仅限可信内网。** 此设置保留 HTTPS 加密，但无法确认对方身份。能劫持连接的人可以获取用户或管理员 JWT、伪造授权结果。Ollama 和客户端访问 gbrain 的证书校验不受影响。
 - **已有环境升级**时保留原 `.env`、密钥和数据目录。导入新镜像并更新部署文件后，在原 `.env` 增加 `NLC_SUBSTRATE_TLS_VERIFY=false`，再执行 `bash deploy.sh recreate`。Compose 部署按下文重新预检并执行 `docker compose up -d --pull never`。仅重启旧容器不会加载新配置。
 - **恢复校验**时设为 `true` 并重建容器。未设置开关时也会校验。使用证书覆盖的 HTTPS 域名。公共 CA 留空即可。使用企业 CA 时，执行 `install -d -m 0755 certs` 和 `install -m 0644 "$APPROVED_CA" certs/internal-root-ca.crt`，再设置 `NLC_SUBSTRATE_CA_FILE=/certs/internal-root-ca.crt`。支持多个 PEM CA 证书，目录中不要放私钥。
@@ -95,7 +165,7 @@ bash deploy.sh logs
 export COMPOSE_FILE=compose.yaml
 # 如需双 DNS，改用以下设置，后续命令在同一 shell 执行
 # export COMPOSE_FILE=compose.yaml:compose.dns.yaml
-chmod 600 hostkeys/ssh_host_ed25519_key
+chmod 600 hostkeys/ssh_host_ed25519_key bootstrap/substrate-client.secret
 chmod 644 hostkeys/ssh_host_ed25519_key.pub bootstrap/admin.pub
 docker compose config --quiet
 docker compose run --rm --no-deps --user gbrain --entrypoint gbrain brain netlive-check
