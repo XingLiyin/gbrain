@@ -13,6 +13,14 @@ mkdir hostkeys bootstrap
 ssh-keygen -q -t ed25519 -N '' -f hostkeys/ssh_host_ed25519_key
 cp hostkeys/ssh_host_ed25519_key.pub bootstrap/admin.pub
 echo fixture >bootstrap/substrate-client.secret
+chmod 0700 bootstrap
+chmod 0644 bootstrap/substrate-client.secret
+check_bootstrap() {
+  if [[ "$OSTYPE" == linux* ]]; then
+    [[ $(stat -c %a bootstrap) == 711 ]]
+    [[ $(stat -c %a bootstrap/substrate-client.secret) == 600 ]]
+  fi
+}
 cat >docker <<'DOCKER'
 #!/bin/bash
 set -eu
@@ -38,10 +46,15 @@ printf 'POSTGRES_PASSWORD=testsecret\r\n' >> .env
 echo fixture >images.tar
 sha256sum images.tar >SHA256SUMS
 bash deploy.sh check
+if [[ "$OSTYPE" == linux* ]]; then
+  [[ $(stat -c %a bootstrap) == 700 ]]
+fi
 grep -q -- '--network test-network' calls
 grep -q 'network rm test-network' calls
 [[ ! -e data ]]
 bash deploy.sh install
+check_bootstrap
+[[ ! -e bootstrap/cowork-ssh.enabled ]]
 grep -q 'load -i images.tar' calls
 grep -q 'chown postgres:postgres' calls
 [[ $(grep -c -- '--dns 10.0.0.1 --dns 10.0.0.2' calls) -ge 3 ]]
@@ -65,8 +78,16 @@ echo 'NLC_SUBSTRATE_TLS_VERIFY=false' >> .env
 grep -q -- '-e GBRAIN_CATALOG_TEAM_SOURCE' calls
 if grep -Eq 'testsecret|docker0|--pull=always' calls; then exit 1; fi
 touch data/pgdata/existing
+touch bootstrap/cowork-ssh.enabled
+chmod 0700 bootstrap
 : > calls
 bash deploy.sh start
+check_bootstrap
+[[ -f bootstrap/cowork-ssh.enabled ]]
+chmod 0700 bootstrap
+bash deploy.sh recreate
+check_bootstrap
+[[ -f bootstrap/cowork-ssh.enabled ]]
 grep -q 'postgresql:ro' calls
 if grep -q chown calls; then exit 1; fi
 for flag in foreign offline; do

@@ -100,12 +100,16 @@ if [[ -n "${NLC_SUBSTRATE_CA_FILE:-}" && ( "$NLC_SUBSTRATE_TLS_VERIFY" == true |
   [[ "$NLC_SUBSTRATE_BASE_URL" == https://* ]] || die '配置 CA 时必须使用 HTTPS'
   substrate_args+=(-v "$root/certs:/certs:ro")
 fi
-[[ -s bootstrap/substrate-client.secret ]] || die '缺少 bootstrap/substrate-client.secret'
+[[ -d bootstrap && ! -L bootstrap ]] || die 'bootstrap 必须是部署目录下的真实目录'
+[[ -f bootstrap/substrate-client.secret && ! -L bootstrap/substrate-client.secret && -s bootstrap/substrate-client.secret ]] || die '缺少有效的 bootstrap/substrate-client.secret'
 [[ -f bootstrap/admin.pub ]] && ssh-keygen -lf bootstrap/admin.pub >/dev/null || die '缺少有效的 bootstrap/admin.pub'
 [[ -s hostkeys/ssh_host_ed25519_key && -s hostkeys/ssh_host_ed25519_key.pub ]] || die '请先按 README 生成 SSH 主机密钥'
 if [[ "$action" != check ]]; then
   chmod 600 .env hostkeys/ssh_host_ed25519_key bootstrap/substrate-client.secret
   chmod 644 hostkeys/ssh_host_ed25519_key.pub bootstrap/admin.pub
+  # Let the unprivileged server stat /bootstrap/cowork-ssh.enabled on the read-only mount.
+  # Keep the secret owner-only and never create the opt-in marker here.
+  chmod 0711 bootstrap
 fi
 pub=$(ssh-keygen -y -P '' -f hostkeys/ssh_host_ed25519_key) || die '检查私钥权限（0600）和格式'
 [[ $(awk '{print $1,$2}' <<< "$pub") == "$(awk '{print $1,$2}' hostkeys/ssh_host_ed25519_key.pub)" ]] || die '主机公私钥不匹配'

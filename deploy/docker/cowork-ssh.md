@@ -5,13 +5,26 @@
 ## 启用
 
 1. 使用包含当前服务端代码、入口脚本和种子 ACL 的镜像。按部署 README 配置 `NLC_SUBSTRATE_BASE_URL`、可选的 `NLC_SUBSTRATE_CA_FILE`、`GBRAIN_GITOLITE_PUBLIC_HOST=git@brain.example.org` 和对外 SSH 端口。建议为管理员回查设置 `NLC_SUBSTRATE_TLS_VERIFY=true` 并使用 HTTPS。离线模板中的 `false` 会跳过对 Substrate 的身份验证，连接被劫持时可能泄露管理员令牌或接受伪造的管理员权限。确认 GBrain 进程可以读取 SSH 主机公钥。
-2. 在部署目录执行 `touch bootstrap/cowork-ssh.enabled`，确保服务用户可遍历 bootstrap 目录。Compose 和 deploy.sh 都将它只读挂载为 `/bootstrap`。启动或重启服务。该标志同时启用通用仓和领域仓开通。反向代理须允许下述 POST 路径并传递 Authorization。删除标志文件并重启只会关闭新开通，已有授权仍有效。
+2. 在部署目录执行 `touch bootstrap/cowork-ssh.enabled`，然后启动或重启 GBrain。Compose 和 deploy.sh 都将该目录只读挂载为 `/bootstrap`。该标志同时启用通用仓和领域仓开通。反向代理须允许下述 POST 路径并传递 Authorization。删除标志文件并重启只会关闭新开通，已有授权仍有效。
 3. 在 Netlive 仓库根目录执行下表中对应的命令，按提示输入 Substrate 登录令牌。去掉 `--apply` 可预览。记录申请人、仓库和返回的授权标识，供撤权使用。
 
 | 仓库 | 开通命令 |
 | --- | --- |
 | 通用仓 | `python deploy/cowork_admin.py grant --general --url https://brain.example.org --apply` |
 | network 领域仓 | `python deploy/cowork_admin.py grant --cowork-id network --url https://brain.example.org --substrate-url https://platform.example.org/substrate --apply` |
+
+### 已创建开关但预览返回 404
+
+服务在启动时以 `gbrain` 用户检查开关。`umask 077` 新建的目录通常只有属主能进入。新版 `deploy.sh` 在安装、启动和重建时自动设置目录权限。Compose 或先前的部署可在宿主机部署目录执行以下命令，保留服务密钥的私有权限。
+
+```bash
+chmod 0600 bootstrap/substrate-client.secret
+chmod 0711 bootstrap
+docker restart gbrain-brain
+docker exec -u gbrain gbrain-brain test -f /bootstrap/cowork-ssh.enabled
+```
+
+Compose 部署将最后两行换成 `docker compose restart brain` 和 `docker compose exec -T -u gbrain brain test -f /bootstrap/cowork-ssh.enabled`。检查命令退出码应为 0。若预览仍返回 404，核对反向代理是否转发了下方开通路径。
 
 ## 授权契约
 

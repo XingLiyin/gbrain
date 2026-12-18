@@ -153,6 +153,17 @@ bash deploy.sh diagnose
 bash deploy.sh logs
 ```
 
+`install`、`start` 和 `recreate` 先将 `bootstrap/substrate-client.secret` 设为 `0600`，再将 `bootstrap/` 设为 `0711`。这样容器内的 `gbrain` 用户可以检查指定的开关文件，其他用户没有列出目录的权限。`check` 不修改权限。管理员开通接口默认关闭，需要时按 [管理员仓库开通说明](cowork-ssh.md) 创建开关。
+
+如果先前已经创建了开关，但预览仍返回 404，可在部署目录执行以下命令。只需重启应用容器，无需重建数据库或重新注册客户端。
+
+```bash
+chmod 0600 bootstrap/substrate-client.secret
+chmod 0711 bootstrap
+docker restart gbrain-brain
+# Compose 部署将上一行替换为 docker compose restart brain
+```
+
 预检以容器内 gbrain 身份访问 Substrate 和 Ollama。Substrate 匿名请求预期返回 401，只证明授权端点可达。诊断不发送 JWT、不轮换设备密钥。该流程要求 Ollama 提供原生 `/api/tags`。使用 `bash deploy.sh stop` 停止，`start` 复用已有容器。更新配置、DNS 或已加载镜像后，用 `bash deploy.sh recreate` 在预检通过后重建，保留绑定目录。该操作会短暂停服。
 
 不要让两套编排同时打开同一数据目录。脚本拒绝接管未标记的同名容器和网络。已有现场脚本请保留并另存新脚本。迁移时先做一致性备份，核对旧容器实际挂载点、端口和网络。保留原密码、主机密钥、管理员公钥和四个目录。按旧流程停服并解除旧容器与网络的占用后再启用新编排。非空 PostgreSQL 目录只做版本与权限检查，不递归改属主。不要对存量部署重复执行首次生成密钥或密码的命令。
@@ -167,6 +178,7 @@ export COMPOSE_FILE=compose.yaml
 # export COMPOSE_FILE=compose.yaml:compose.dns.yaml
 chmod 600 hostkeys/ssh_host_ed25519_key bootstrap/substrate-client.secret
 chmod 644 hostkeys/ssh_host_ed25519_key.pub bootstrap/admin.pub
+chmod 0711 bootstrap
 docker compose config --quiet
 docker compose run --rm --no-deps --user gbrain --entrypoint gbrain brain netlive-check
 docker compose up -d --pull never
