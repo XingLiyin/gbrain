@@ -20,7 +20,13 @@ die() { echo "[entrypoint] FATAL: $*" >&2; exit 1; }
 # Both Compose and plain docker run can bind empty, root-owned directories.
 chown git:git /home/git && chown gbrain:gbrain /srv/gbrain-checkouts "$GBRAIN_HOME" &&
   chmod 700 /home/git /srv/gbrain-checkouts "$GBRAIN_HOME" || die "无法初始化应用卷权限"
-if [ "${NLC_SUBSTRATE_TLS_VERIFY:-true}" != false ] && [ -n "${NLC_SUBSTRATE_CA_FILE:-}" ]; then
+if [ -n "${NLC_SUBSTRATE_BASE_URL:-}" ]; then
+  export NLC_SUBSTRATE_CLIENT_SECRET_FILE=/run/gbrain-substrate.secret
+  [ -s /bootstrap/substrate-client.secret ] &&
+    install -m 600 -o gbrain -g gbrain /bootstrap/substrate-client.secret "$NLC_SUBSTRATE_CLIENT_SECRET_FILE" ||
+    die "缺少有效的 bootstrap/substrate-client.secret"
+fi
+if [ -n "${NLC_SUBSTRATE_CA_FILE:-}" ] && { [ "${NLC_SUBSTRATE_TLS_VERIFY:-true}" != false ] || [[ ${NLC_SUBSTRATE_INTERNAL_URL:-} == https://* ]]; }; then
   su --whitelist-environment=NLC_SUBSTRATE_CA_FILE - gbrain -c 'test -r "$NLC_SUBSTRATE_CA_FILE" && test -s "$NLC_SUBSTRATE_CA_FILE"' ||
     die "gbrain 无法读取 NLC_SUBSTRATE_CA_FILE，请检查挂载和父目录权限"
 fi
@@ -180,7 +186,7 @@ case "${NETLIVE_RERANKER_ENABLED:-preserve}" in
   preserve) ;;
   *) die "NETLIVE_RERANKER_ENABLED 只接受 true、false 或 preserve" ;;
 esac
-su --whitelist-environment=GBRAIN_GITOLITE_PUBLIC_HOST,GBRAIN_GITOLITE_PUBLIC_PORT,GBRAIN_CATALOG_TEAM_SOURCE,GBRAIN_CATALOG_GENERAL_SOURCE,GBRAIN_CATALOG_COWORK_SOURCES,NLC_SUBSTRATE_BASE_URL,NLC_SUBSTRATE_TLS_VERIFY,NLC_SUBSTRATE_CA_FILE - gbrain -c "\
+su --whitelist-environment=GBRAIN_GITOLITE_PUBLIC_HOST,GBRAIN_GITOLITE_PUBLIC_PORT,GBRAIN_CATALOG_TEAM_SOURCE,GBRAIN_CATALOG_GENERAL_SOURCE,GBRAIN_CATALOG_COWORK_SOURCES,NLC_SUBSTRATE_BASE_URL,NLC_SUBSTRATE_TLS_VERIFY,NLC_SUBSTRATE_CA_FILE,NLC_SUBSTRATE_INTERNAL_URL,NLC_SUBSTRATE_CLIENT_ID,NLC_SUBSTRATE_CLIENT_SECRET_FILE - gbrain -c "\
   GBRAIN_SERVE=1 \
   GBRAIN_GITOLITE_SSH_KEY='$GBRAIN_GITOLITE_SSH_KEY' \
   GBRAIN_GITOLITE_ADMIN_SSH_KEY='$GBRAIN_GITOLITE_ADMIN_SSH_KEY' \

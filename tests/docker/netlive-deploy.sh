@@ -12,6 +12,7 @@ cd "$work"
 mkdir hostkeys bootstrap
 ssh-keygen -q -t ed25519 -N '' -f hostkeys/ssh_host_ed25519_key
 cp hostkeys/ssh_host_ed25519_key.pub bootstrap/admin.pub
+echo fixture >bootstrap/substrate-client.secret
 cat >docker <<'DOCKER'
 #!/bin/bash
 set -eu
@@ -46,10 +47,12 @@ grep -q 'chown postgres:postgres' calls
 [[ $(grep -c -- '--dns 10.0.0.1 --dns 10.0.0.2' calls) -ge 3 ]]
 grep -q -- '--network-alias db' calls
 grep -q -- '-e NLC_SUBSTRATE_CA_FILE' calls
+grep -q -- '-e NLC_SUBSTRATE_INTERNAL_URL -e NLC_SUBSTRATE_CLIENT_ID' calls
 [[ $(grep -c -- '-e NLC_SUBSTRATE_TLS_VERIFY' calls) -ge 3 ]]
 if grep -q '/certs:ro' calls; then exit 1; fi
 sed -i 's|^NLC_SUBSTRATE_CA_FILE=.*|NLC_SUBSTRATE_CA_FILE=/certs/ca.crt|' .env
-bash deploy.sh check
+# Introspection always verifies internal HTTPS even if legacy grant requests skip verification.
+if bash deploy.sh check; then exit 1; fi
 sed -i 's/^NLC_SUBSTRATE_TLS_VERIFY=.*/NLC_SUBSTRATE_TLS_VERIFY=typo/' .env
 if bash deploy.sh check; then exit 1; fi
 sed -i '/^NLC_SUBSTRATE_TLS_VERIFY=/d' .env

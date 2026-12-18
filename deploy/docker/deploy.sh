@@ -50,6 +50,7 @@ while IFS= read -r line || [[ -n "$line" ]]; do
   key=${BASH_REMATCH[1]}
   value=${BASH_REMATCH[2]}
   case "$key" in
+    NLC_SUBSTRATE_INTERNAL_URL|NLC_SUBSTRATE_CLIENT_ID) ;;
     GBRAIN_COWORK_AUTHORITY_URL) die '旧变量 GBRAIN_COWORK_AUTHORITY_URL 已停用，请配置 NLC_SUBSTRATE_BASE_URL' ;;
     POSTGRES_PASSWORD|GBRAIN_PUBLIC_URL|GBRAIN_HTTP_BIND|GBRAIN_HTTP_PORT|GBRAIN_GITOLITE_PUBLIC_HOST|GBRAIN_GITOLITE_PUBLIC_PORT|NLC_SUBSTRATE_BASE_URL|NLC_SUBSTRATE_TLS_VERIFY|NLC_SUBSTRATE_CA_FILE|OLLAMA_BASE_URL|GBRAIN_EMBEDDING_MODEL|GBRAIN_EMBEDDING_DIMENSIONS|GBRAIN_CATALOG_TEAM_SOURCE|GBRAIN_CATALOG_GENERAL_SOURCE|GBRAIN_CATALOG_COWORK_SOURCES|NETLIVE_RERANKER_ENABLED|GBRAIN_DNS_1|GBRAIN_DNS_2) ;;
     *) die "未支持的 .env 配置项 $key" ;;
@@ -63,7 +64,7 @@ while IFS= read -r line || [[ -n "$line" ]]; do
   seen[$key]=1
   export "$key=$value"
 done < .env
-for key in POSTGRES_PASSWORD GBRAIN_PUBLIC_URL GBRAIN_GITOLITE_PUBLIC_HOST NLC_SUBSTRATE_BASE_URL OLLAMA_BASE_URL; do
+for key in POSTGRES_PASSWORD GBRAIN_PUBLIC_URL GBRAIN_GITOLITE_PUBLIC_HOST NLC_SUBSTRATE_BASE_URL NLC_SUBSTRATE_INTERNAL_URL NLC_SUBSTRATE_CLIENT_ID OLLAMA_BASE_URL; do
   [[ -n "${seen[$key]:-}" && -n "${!key}" ]] || die "缺少 $key"
 done
 [[ "$POSTGRES_PASSWORD" =~ ^[a-zA-Z0-9._-]+$ ]] || die 'POSTGRES_PASSWORD 请使用 URL 安全字符'
@@ -78,7 +79,7 @@ for port in "$GBRAIN_HTTP_PORT" "$GBRAIN_GITOLITE_PUBLIC_PORT"; do
 done
 [[ "$GBRAIN_HTTP_PORT" != "$GBRAIN_GITOLITE_PUBLIC_PORT" ]] || die 'HTTP 和 SSH 端口重复'
 [[ "$GBRAIN_HTTP_BIND" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || die 'GBRAIN_HTTP_BIND 必须为本机 IPv4 地址'
-for key in GBRAIN_PUBLIC_URL NLC_SUBSTRATE_BASE_URL OLLAMA_BASE_URL; do
+for key in GBRAIN_PUBLIC_URL NLC_SUBSTRATE_BASE_URL NLC_SUBSTRATE_INTERNAL_URL OLLAMA_BASE_URL; do
   [[ "${!key}" =~ ^https?://[A-Za-z0-9._-]+(:[0-9]+)?(/[^@]*)?$ ]] || die "$key 地址无效"
 done
 [[ "$GBRAIN_PUBLIC_URL" == https://* ]] || warn '公开 HTTP 地址将明文传输业务凭据，建议配置 HTTPS 反代'
@@ -93,15 +94,17 @@ export NLC_SUBSTRATE_TLS_VERIFY=${NLC_SUBSTRATE_TLS_VERIFY:-true}
 substrate_args=(-e NLC_SUBSTRATE_BASE_URL -e NLC_SUBSTRATE_TLS_VERIFY -e NLC_SUBSTRATE_CA_FILE)
 if [[ "$NLC_SUBSTRATE_TLS_VERIFY" == false && "$NLC_SUBSTRATE_BASE_URL" == https://* ]]; then
   warn '已跳过 Substrate HTTPS 证书及主机名校验，仅限可信内网'
-elif [[ -n "${NLC_SUBSTRATE_CA_FILE:-}" ]]; then
+fi
+if [[ -n "${NLC_SUBSTRATE_CA_FILE:-}" && ( "$NLC_SUBSTRATE_TLS_VERIFY" == true || "$NLC_SUBSTRATE_INTERNAL_URL" == https://* ) ]]; then
   [[ "$NLC_SUBSTRATE_CA_FILE" =~ ^/certs/[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$ && -s ".$NLC_SUBSTRATE_CA_FILE" ]] || die '请将 CA 放入 certs 并填写 /certs/文件名'
   [[ "$NLC_SUBSTRATE_BASE_URL" == https://* ]] || die '配置 CA 时必须使用 HTTPS'
   substrate_args+=(-v "$root/certs:/certs:ro")
 fi
+[[ -s bootstrap/substrate-client.secret ]] || die '缺少 bootstrap/substrate-client.secret'
 [[ -f bootstrap/admin.pub ]] && ssh-keygen -lf bootstrap/admin.pub >/dev/null || die '缺少有效的 bootstrap/admin.pub'
 [[ -s hostkeys/ssh_host_ed25519_key && -s hostkeys/ssh_host_ed25519_key.pub ]] || die '请先按 README 生成 SSH 主机密钥'
 if [[ "$action" != check ]]; then
-  chmod 600 .env hostkeys/ssh_host_ed25519_key
+  chmod 600 .env hostkeys/ssh_host_ed25519_key bootstrap/substrate-client.secret
   chmod 644 hostkeys/ssh_host_ed25519_key.pub bootstrap/admin.pub
 fi
 pub=$(ssh-keygen -y -P '' -f hostkeys/ssh_host_ed25519_key) || die '检查私钥权限（0600）和格式'
@@ -221,6 +224,7 @@ if managed container "$brain"; then
 else
   docker run "${run_args[@]}" --name "$brain" "${probe_args[@]}" \
     -e DATABASE_URL -e GBRAIN_PUBLIC_URL -e GBRAIN_GITOLITE_PUBLIC_HOST -e GBRAIN_GITOLITE_PUBLIC_PORT \
+    -e NLC_SUBSTRATE_INTERNAL_URL -e NLC_SUBSTRATE_CLIENT_ID \
     -e GBRAIN_CATALOG_TEAM_SOURCE -e GBRAIN_CATALOG_GENERAL_SOURCE -e GBRAIN_CATALOG_COWORK_SOURCES \
     -e GBRAIN_EMBEDDING_DIMENSIONS -e NETLIVE_RERANKER_ENABLED \
     -e NETLIVE_GBRAIN_RELATION_LINES=1 -e PULL_SYNC_INTERVAL=120 \
