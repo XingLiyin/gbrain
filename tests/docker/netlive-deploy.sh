@@ -86,7 +86,7 @@ echo fixture >certs/ca.crt
 EXPECTED_VERIFY=true bash deploy.sh check
 grep -q '/certs:ro' calls
 sed -i 's/^NLC_SUBSTRATE_TLS_VERIFY=.*/NLC_SUBSTRATE_TLS_VERIFY=false/' .env
-grep -q -- '-e GBRAIN_CATALOG_TEAM_SOURCE' calls
+grep -q -- '-e GBRAIN_CATALOG_GENERAL_SOURCE' calls
 if grep -Eq 'testsecret|docker0|--pull=always' calls; then exit 1; fi
 touch data/pgdata/existing
 touch bootstrap/cowork-ssh.enabled

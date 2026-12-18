@@ -539,36 +539,41 @@ async function callMcpTool(ctx: ServeHttpContext, state: McpRequestState, reques
   // injection via the metaHook. HTTP-specific concerns (mcp_request_log
   // persistence + SSE broadcast) stay here; the dispatcher returns the
   // ToolResult and we read isError + _meta to pick the right branch.
-  // #2529: takesHoldersAllowList is a typed AuthInfo field populated by
-  // verifyAccessToken from access_tokens.permissions.takes_holders for
-  // legacy bearer tokens ([] preserved as deny-all). A credential with no
-  // stored list gets the fail-closed ['world'] default (pre-v29 brains too:
-  // isUndefinedColumnError fallback in verifyAccessToken), except one bound
-  // to the brain owner, which reads every holder (GST-3058, credentialHolders).
-  const tokenAllowList = await credentialHolders(engine, authInfo.takesHoldersAllowList, authInfo.member?.id);
-  // v0.34.1 (#861, D13): AuthInfo.sourceId is now a real typed field
-  // populated from oauth_clients.source_id (migration v60 backfilled
-  // NULL → 'default'). Pre-fix this site cast through AuthInfo and
-  // fell back to GBRAIN_SOURCE env / 'default' — the silent-fallback
-  // path codex flagged in plan review. Post-v60, every OAuth client
-  // has source_id set; legacy bearer tokens default to 'default' in
-  // verifyAccessToken. The env-fallback is gone.
-  const tokenSourceId = authInfo.sourceId ?? 'default';
+  const resolveDispatchScope = async (authInfo: AuthInfo) => {
+    // #2529: takesHoldersAllowList is a typed AuthInfo field populated by
+    // verifyAccessToken from access_tokens.permissions.takes_holders for
+    // legacy bearer tokens ([] preserved as deny-all). A credential with no
+    // stored list gets the fail-closed ['world'] default (pre-v29 brains too:
+    // isUndefinedColumnError fallback in verifyAccessToken), except one bound
+    // to the brain owner, which reads every holder (GST-3058, credentialHolders).
+    const tokenAllowList = await credentialHolders(engine, authInfo.takesHoldersAllowList, authInfo.member?.id);
+    // v0.34.1 (#861, D13): AuthInfo.sourceId is now a real typed field
+    // populated from oauth_clients.source_id (migration v60 backfilled
+    // NULL → 'default'). Pre-fix this site cast through AuthInfo and
+    // fell back to GBRAIN_SOURCE env / 'default' — the silent-fallback
+    // path codex flagged in plan review. Post-v60, every OAuth client
+    // has source_id set; legacy bearer tokens default to 'default' in
+    // verifyAccessToken. The env-fallback is gone.
+    const tokenSourceId = authInfo.sourceId ?? 'default';
 
-  // #3242 parity: the legacy-transport and stdio dispatch sites widen a
-  // no-grant caller's unqualified reads across the federated source set
-  // (localFederatedSourceIds); this SDK-transport site never did, so the
-  // same token saw federated pages over /mcp on one serve mode and scalar
-  // 'default' on the other. hasSourceGrant === false is set ONLY for
-  // legacy bearer tokens with no operator source grant (oauth-provider);
-  // granted tokens and OAuth clients never widen. Best-effort: a resolver
-  // failure keeps the scalar scope.
-  const { noGrantFederatedScope } = await import('../core/source-resolver.ts');
-  const localFederated = await noGrantFederatedScope(
-    engine,
-    authInfo.hasSourceGrant,
-    tokenSourceId,
-  );
+    // #3242 parity: the legacy-transport and stdio dispatch sites widen a
+    // no-grant caller's unqualified reads across the federated source set
+    // (localFederatedSourceIds); this SDK-transport site never did, so the
+    // same token saw federated pages over /mcp on one serve mode and scalar
+    // 'default' on the other. hasSourceGrant === false is set ONLY for
+    // legacy bearer tokens with no operator source grant (oauth-provider);
+    // granted tokens and OAuth clients never widen. Best-effort: a resolver
+    // failure keeps the scalar scope.
+    const { noGrantFederatedScope } = await import('../core/source-resolver.ts');
+    const localFederated = await noGrantFederatedScope(
+      engine,
+      authInfo.hasSourceGrant,
+      tokenSourceId,
+    );
+    return { takesHoldersAllowList: tokenAllowList, sourceId: tokenSourceId,
+      ...(localFederated ? { localFederatedSourceIds: localFederated } : {}) };
+  };
+  const initialScope = await resolveDispatchScope(authInfo);
 
   // #4817: written before dispatch, so a request that never returns (a spin
   // the stall watchdog later kills) still leaves its op name and an argument
@@ -581,9 +586,9 @@ async function callMcpTool(ctx: ServeHttpContext, state: McpRequestState, reques
   // metaHook and every other session consumer key per remote session. Identity
   // only, never a trust surface.
   const sessionId = requestMetaSessionId(request.params);
-  let toolResult: Awaited<ReturnType<typeof dispatchToolCall>>;
-  try {
-    toolResult = await dispatchToolCall(engine, name, params as Record<string, unknown> | undefined, {
+  const dispatch = (authInfo: AuthInfo, scope: Awaited<ReturnType<typeof resolveDispatchScope>>,
+    effectiveParams = params as Record<string, unknown> | undefined) => {
+    return dispatchToolCall(engine, name, effectiveParams, {
       remote: true,
       admissionOrigin: 'interactive',
       config: ctx.config,
@@ -601,9 +606,7 @@ async function callMcpTool(ctx: ServeHttpContext, state: McpRequestState, reques
       mcpCaller: { client: authInfo.clientName, userAgent: state.userAgent, meta: (request.params as { _meta?: Record<string, unknown> })._meta },
       actor: { header: state.actorHeader, audience: state.audienceHeader },
       ...(state.agentLabel ? { agentLabel: state.agentLabel } : {}),
-      takesHoldersAllowList: tokenAllowList,
-      sourceId: tokenSourceId,
-      ...(localFederated ? { localFederatedSourceIds: localFederated } : {}),
+      ...scope,
       metaHook: getBrainHotMemoryMeta,
       ...(ctx.noticeLedger ? { noticeLedger: ctx.noticeLedger } : {}),
       ...(ctx.advisoryDedup ? { advisoryDedup: ctx.advisoryDedup } : {}),
@@ -630,6 +633,10 @@ async function callMcpTool(ctx: ServeHttpContext, state: McpRequestState, reques
         error: (msg: string) => console.error(`[ERROR] ${msg}`),
       },
     });
+  };
+  let toolResult: Awaited<ReturnType<typeof dispatchToolCall>>;
+  try {
+    toolResult = await dispatch(authInfo, initialScope);
   } catch (e) {
     // dispatchToolCall absorbs OperationError + Error and returns
     // isError:true; only an unexpected throw lands here. Treat as the
@@ -661,6 +668,12 @@ async function callMcpTool(ctx: ServeHttpContext, state: McpRequestState, reques
     return errorResult(e, { remote: true, transport: 'http', auth: authInfo, surface, ...(surfaceAllowedOps ? { allowedOps: surfaceAllowedOps } : {}) }, { op: name });
   }
 
+  if (toolResult.isError && ctx.netliveCatalogResult) {
+    toolResult = await ctx.netliveCatalogResult(authInfo, name,
+      params as Record<string, unknown> | undefined, toolResult,
+      async token => await ctx.resourceVerifier.verifyAccessToken(token) as unknown as AuthInfo,
+      async (refreshed, effectiveParams) => dispatch(refreshed, await resolveDispatchScope(refreshed), effectiveParams));
+  }
   return recordMcpToolResult(ctx, state, name, toolResult, logParamsObj, broadcastParams);
 }
 

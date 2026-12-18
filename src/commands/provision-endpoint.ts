@@ -1,10 +1,9 @@
 import type { Express, Request, Response as ExpressResponse } from 'express';
-import { authorizeSubstrateCowork, authorizeSubstrateUser, type CoworkAuthorization, type SubstrateTLS } from './substrate-authorization.ts';
+import { authorizeSubstrateCowork, authorizeSubstrateUser, SUBSTRATE_ID_RE, type CoworkAuthorization, type SubstrateTLS } from './substrate-authorization.ts';
 import type { GeneralRequest } from './general-catalog.ts';
 import { IdentityConflict, type SyncDevice } from './catalog-access.ts';
 import type { LookupIdentity } from './substrate-identity.ts';
 import express from 'express';
-import { catalogGrants, type CatalogSources } from './catalog-sources.ts';
 import rateLimit from 'express-rate-limit';
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { mountCoworkEnrollment } from './cowork-enrollment.ts';
@@ -79,10 +78,7 @@ export interface ProvisionRouteDeps {
   };
   lookupIdentity: LookupIdentity;
   syncIdentity(user: string, cowork: string, username: string, device?: SyncDevice): Promise<string>;
-  catalogs?: CatalogSources;
   browseGeneral?: (request: GeneralRequest) => Promise<unknown>;
-  catalogAccess?: (userId: string, coworkId: string, deviceId: string, fingerprint: string)
-    => Promise<{ slug: string; clientId: string; team: string | null; general?: string } | null>;
   clientOps: ProvisionClientOps;
   sourceOps: ProvisionSourceOps;
   registryOps: ProvisionRegistryOps;
@@ -121,24 +117,18 @@ function deny(res: ExpressResponse, result: Exclude<CoworkAuthorization, { statu
   res.status(result.status).json({ error: errors[result.status] });
 }
 
-async function handleProvisionRequest(req: Request, res: ExpressResponse, deps: ProvisionRouteDeps, base: string): Promise<void> {
-  const auth = await authorizeSubstrateCowork(base, req.headers.authorization, req.body?.cowork_id,
-    { expectedUser: req.body?.user_id ?? '', tls: deps.substrateTLS, fetchImpl: deps.fetchImpl, timeoutMs: deps.authorizationTimeoutMs });
-  if (auth.status !== 200) { deny(res, auth); return; }
-  const { userId, coworkId } = auth;
-
-  if (req.body?.mode === 'catalog_sync') {
-    const input = validateProvisionBody({ device_id: req.body.device_id, pubkey: req.body.device_pubkey });
-    if (!input.ok || req.body.pubkey !== undefined) { res.sendStatus(400); return; }
-    const fingerprint = createHash('sha256').update(input.value.pubkey).digest('hex');
-    const route = await deps.catalogAccess?.(userId, coworkId, input.value.deviceId, fingerprint);
-    if (!route) { res.status(403).json({ error: 'catalog_grant_unavailable' }); return; }
-    res.json({ user_id: userId, cowork_id: coworkId, client_id: route.clientId,
-      capability_catalog: { personal_source_id: 'cap-' + route.slug,
-        ...(route.team ? { team_source_id: route.team } : {}),
-        ...(route.general ? { version: 2, cowork_source_id: route.team, general_source_id: route.general } : {}) } });
-    return;
+async function handleProvisionRequest(req: Request, res: ExpressResponse, deps: ProvisionRouteDeps): Promise<void> {
+  const token = /^Bearer ([^\s,]+)$/i.exec(req.headers.authorization ?? '')?.[1];
+  if (!token) { deny(res, { status: 401 }); return; }
+  const coworkId = req.body?.cowork_id;
+  const userId = req.body?.user_id;
+  if (typeof coworkId !== 'string' || !SUBSTRATE_ID_RE.test(coworkId)) {
+    deny(res, { status: 400 }); return;
   }
+  if (typeof userId !== 'string' || !SUBSTRATE_ID_RE.test(userId)) {
+    deny(res, { status: 403 }); return;
+  }
+
   const sync = req.body?.mode === 'identity_sync';
   if ((!sync && req.body?.mode !== undefined) || (sync && req.body.pubkey !== undefined)) {
     res.sendStatus(400); return;
@@ -150,7 +140,8 @@ async function handleProvisionRequest(req: Request, res: ExpressResponse, deps: 
     return;
   }
   const { pubkey, deviceId, deviceName } = validation.value;
-  const identity = await deps.lookupIdentity(req.headers.authorization!.slice(7), userId, coworkId);
+  // Introspection authenticates the token and checks its subject, Cowork membership and work number.
+  const identity = await deps.lookupIdentity(token, userId, coworkId);
   if (identity.status !== 200) { deny(res, identity); return; }
   let slug: string;
   try {
@@ -178,7 +169,6 @@ async function handleProvisionRequest(req: Request, res: ExpressResponse, deps: 
     const report = await runProvisionCore(
       {
         userSlug: slug,
-        teamSources: deps.catalogs ? catalogGrants(deps.catalogs, coworkId) : undefined,
         pubkeyPath,
         deviceId,
         deviceName,
@@ -288,7 +278,7 @@ export function registerProvisionRoute(app: Express, deps: ProvisionRouteDeps): 
   // HTTP requests share the gitolite-admin checkout. Serialize its mutations in this serving process.
   let pending: Promise<void> = Promise.resolve();
   app.post('/api/provision', logRequest, limiter, express.json(), (req, res) => {
-    pending = pending.then(() => handleProvisionRequest(req, res, deps, base)).catch(() => {
+    pending = pending.then(() => handleProvisionRequest(req, res, deps)).catch(() => {
       if (!res.headersSent) res.sendStatus(500);
     });
   });

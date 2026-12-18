@@ -28,7 +28,7 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, rmdirSync, statSync } fr
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { ProvisionRegistry } from '../core/provision-registry.ts';
-import { catalogRepos, catalogSources } from './catalog-sources.ts';
+import { catalogRepoSource, configuredGeneralSource, registerCatalogSource } from './catalog-sources.ts';
 import { sqlQueryForEngine } from '../core/sql-query.ts';
 import type { BrainEngine } from '../core/engine.ts';
 import { cliOptsToProgressOptions, getCliOptions } from '../core/cli-options.ts';
@@ -40,16 +40,16 @@ import type { DeviceSweepReport, SkippedDevice, SweptDevice } from './device-swe
 // ── 纯解析(测试直接钉)─────────────────────────────────────────────────
 
 /**
- * 从 `ssh <host> info` 输出提取工作区及显式配置的可读能力仓。
+ * 从 `ssh <host> info` 输出提取工作区及按固定命名发现的可读能力仓。
  * 去重排序;wild repos 的模式行(`ws/CREATOR/[a-z0-9-]+`)因 CREATOR
  * 大写且含 `[`,天然不匹配小写字符集,直接被跳过。
  */
-export function parseGitoliteInfo(raw: string, catalogs?: ReadonlyMap<string, string>): string[] {
+export function parseGitoliteInfo(raw: string, general?: string, netliveCatalogs = false): string[] {
   const found = new Set<string>();
   for (const line of raw.split('\n')) {
     if (line.includes('[')) continue; // wild repos 模式行
     const grant = /^\s*R(?:\s+[WC])*\s+(\S+)\s*$/.exec(line);
-    if (grant && catalogs?.has(grant[1])) found.add(grant[1]);
+    if (grant && (grant[1] === "general" || netliveCatalogs) && catalogRepoSource(grant[1], general)) found.add(grant[1]);
     const re = /\bws\/([a-z0-9]+)\/([a-z0-9][a-z0-9-]*)\b/g;
     let m: RegExpExecArray | null;
     while ((m = re.exec(line)) !== null) found.add(`ws/${m[1]}/${m[2]}`);
@@ -79,7 +79,7 @@ export interface GitoliteSyncDeps {
   /** git 子进程附加环境(生产设 GIT_SSH_COMMAND;测试留空)。 */
   gitEnv?: Record<string, string>;
   /** source 注册(幂等):已存在返回 'exists'。 */
-  registerSource(id: string, dir: string): Promise<'added' | 'exists'>;
+  registerSource(id: string, dir: string, catalogRepo?: string): Promise<'added' | 'exists'>;
   /** 对已注册 source 触发一次增量 sync。 */
   syncSource(id: string): Promise<void>;
   indexedCommit?(id: string): Promise<string | null>;
@@ -164,13 +164,13 @@ function ensureCheckedOut(dir: string, gitEnv?: Record<string, string>): void {
 }
 
 export async function runGitoliteSyncCore(
-  opts: { checkoutsDir: string; dryRun?: boolean; catalogs?: ReadonlyMap<string, string> },
+  opts: { checkoutsDir: string; dryRun?: boolean; general?: string; netliveCatalogs?: boolean },
   deps: GitoliteSyncDeps,
 ): Promise<GitoliteSyncReport> {
   const progress = createProgress(cliOptsToProgressOptions(getCliOptions()));
 
   progress.start('gitolite_sync.discover');
-  const repos = parseGitoliteInfo(await deps.discover(), opts.catalogs);
+  const repos = parseGitoliteInfo(await deps.discover(), opts.general, opts.netliveCatalogs);
   progress.finish();
 
   mkdirSync(opts.checkoutsDir, { recursive: true });
@@ -179,7 +179,7 @@ export async function runGitoliteSyncCore(
 
   progress.start('gitolite_sync.converge', repos.length);
   for (const repo of repos) {
-    const catalog = opts.catalogs?.get(repo);
+    const catalog = catalogRepoSource(repo, opts.general);
     const id = catalog ?? repoToSourceId(repo);
     if (!id || !/^[a-z0-9][a-z0-9-]{0,31}$/.test(id)) {
       outcomes.push({ repo, sourceId: null, action: 'invalid_name', synced: false });
@@ -212,7 +212,7 @@ export async function runGitoliteSyncCore(
         action = before.out !== after.out ? 'updated' : 'unchanged';
       }
       // 注册幂等;checkout 在但 source 缺(如手工删过)也在这里收敛回来。
-      const reg = await deps.registerSource(id, dir);
+      const reg = await deps.registerSource(id, dir, catalog ? repo : undefined);
       let synced = false;
       const behind = deps.indexedCommit && !opts.dryRun && action === 'unchanged'
         && (await deps.indexedCommit(id)) !== git(dir, ['rev-parse', 'HEAD'], deps.gitEnv).out.trim();
@@ -254,7 +254,7 @@ export async function runGitoliteSyncCore(
   let vanished: string[] = [];
   try {
     vanished = readdirSync(opts.checkoutsDir)
-      .filter(n => (n.startsWith('ws-') || [...(opts.catalogs?.values() ?? [])].includes(n)) && !liveIds.has(n)
+      .filter(n => (n.startsWith('ws-') || (n === opts.general || (opts.netliveCatalogs && /^team-[a-z0-9-]+$/.test(n)))) && !liveIds.has(n)
         && existsSync(join(opts.checkoutsDir, n, '.git')))
       .sort();
   } catch { /* checkouts 目录读取失败不致命 */ }
@@ -337,8 +337,8 @@ export async function runGitoliteSync(engine: BrainEngine, args: string[]): Prom
   try {
     const sql = sqlQueryForEngine(engine);
     const registry = new ProvisionRegistry({ sql });
-    const catalogs = catalogRepos(catalogSources());
-    const catalogIds = new Set(catalogs.values());
+    const general = configuredGeneralSource();
+    const netliveCatalogs = !!process.env.NLC_SUBSTRATE_BASE_URL?.trim();
     const deps: GitoliteSyncDeps = {
       discover: async () => {
         const r = spawnSync('ssh', ['-i', sshKey, '-o', 'BatchMode=yes', host, 'info'],
@@ -350,18 +350,14 @@ export async function runGitoliteSync(engine: BrainEngine, args: string[]): Prom
       },
       cloneUrl: repo => `${host}:${repo}`,
       gitEnv: { GIT_SSH_COMMAND: sshCmd },
-      registerSource: async (id, dir) => {
+      registerSource: async (id, dir, catalogRepo) => {
+        if (catalogRepo) return registerCatalogSource(engine, id, dir, catalogRepo, dryRun);
         let status: 'added' | 'exists' = 'added';
         try {
-          await addSource(engine, { id, localPath: dir, ...(catalogIds.has(id) ? { federated: false } : {}) });
+          await addSource(engine, { id, localPath: dir });
         } catch (e) {
           if (!(e instanceof SourceOpError && e.code === 'source_id_taken')) throw e;
           status = 'exists';
-        }
-        if (catalogIds.has(id)) {
-          const [row] = await sql`SELECT local_path FROM sources WHERE id = ${id} AND NOT COALESCE(archived, false)`;
-          if (row?.local_path !== dir) throw new Error('Catalog source path mismatch or archived');
-          return status;
         }
         if (!dryRun) {
           // The DB extractor and remote graph readers resolve a pack without a checkout path.
@@ -419,7 +415,15 @@ export async function runGitoliteSync(engine: BrainEngine, args: string[]): Prom
       },
     };
 
-    const report = await runGitoliteSyncCore({ checkoutsDir, dryRun, catalogs }, deps);
+    const report = await runGitoliteSyncCore({ checkoutsDir, dryRun, general, netliveCatalogs }, deps);
+    if (!dryRun && netliveCatalogs) {
+      // Disappeared repositories retain their data, but are no longer candidates for new Netlive grants.
+      const discovered = report.repos.filter(row => catalogRepoSource(row.repo, general)).map(row => row.repo);
+      await sql`UPDATE sources SET config = config || jsonb_build_object('netlive_catalog_available', false)
+        WHERE config->>'netlive_catalog_repo' LIKE 'cowork/%' AND config->>'netlive_catalog_available' = 'true'
+          AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements_text(${JSON.stringify(discovered)}::jsonb) AS repo
+            WHERE repo = sources.config->>'netlive_catalog_repo')`;
+    }
 
     if (json) {
       console.log(JSON.stringify(report, null, 2));

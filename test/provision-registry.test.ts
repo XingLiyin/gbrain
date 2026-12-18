@@ -285,8 +285,7 @@ test('cowork identity is stable across devices and distinct across coworkers and
   expect(new Set([first, otherSuite, otherUser, legacy]).size).toBe(4);
 });
 
-test('catalog route requires a live device, stable member and both exact grants', async () => {
-  const { catalogAccess } = await import('../src/commands/serve-http-provision.ts');
+test('catalog operator reconciliation changes only the selected Cowork grants', async () => {
   // The bootstrap fixture predates the access_members migration.
   const { getPGLiteFreshSchema } = await import('../src/core/pglite-fresh-schema.ts');
   const migrated = new PGlite({ extensions: { vector, pg_trgm } });
@@ -297,51 +296,45 @@ test('catalog route requires a live device, stable member and both exact grants'
       return (await migrated.query(query, values)).rows as any[];
     };
     const registry = new ProvisionRegistry({ sql });
-    const access = catalogAccess(sql, 'team-a');
+    const { catalogSources } = await import('../src/commands/catalog-sources.ts');
+    const { reconcileCatalog } = await import('../src/commands/catalog-access.ts');
+    const resolve = () => catalogSources(sql, 'team-general');
     const slug = await registry.resolveCoworkSlug('a1', 'suite-a', 'alice');
     const member = 'suite-a-alice';
     const personal = 'cap-' + slug;
-    await sql`INSERT INTO sources (id, name) VALUES (${personal}, 'personal'), ('team-a', 'Team')`;
+    await sql`INSERT INTO sources (id, name) VALUES (${personal}, 'personal'), ('team-general', 'General')`;
     await sql`INSERT INTO access_members (id) VALUES (${member})`;
+    await sql`INSERT INTO access_groups (id) VALUES ('cowork-suite-a')`;
+    await sql`INSERT INTO access_group_members (group_id, member_id) VALUES ('cowork-suite-a', ${member})`;
     await sql`INSERT INTO oauth_clients (client_id, client_name, source_id, member_id, federated_read)
-         VALUES ('catalog-client', 'catalog', ${personal}, ${member}, ARRAY[${personal}, 'team-a'])`;
+         VALUES ('catalog-client', 'catalog', ${personal}, ${member}, ARRAY[${personal}, 'team-general'])`;
     await registry.upsertDeviceBySlug(slug, 'pc', { clientId: 'catalog-client', pubkeyFp: 'fp' });
-    const read = () => access('a1', 'suite-a', 'pc', 'fp');
-    expect(await read()).toEqual({ slug, clientId: 'catalog-client', team: 'team-a' });
-    expect(await access('a2', 'suite-a', 'pc', 'fp')).toBeNull();
-    expect(await access('a1', 'suite-b', 'pc', 'fp')).toBeNull();
-    expect(await access('a1', 'suite-a', 'pc', 'other')).toBeNull();
+    const read = async (client: string) => (await sql`SELECT federated_read FROM oauth_clients WHERE client_id = ${client}`)[0].federated_read;
+    expect(await read('catalog-client')).toEqual([personal, 'team-general']);
+    await sql`INSERT INTO sources (id, name, config, last_commit) VALUES
+      ('team-suite-a', 'Team', '{"federated":false,"netlive_catalog_repo":"cowork/suite-a","netlive_catalog_available":true}'::jsonb, 'abc'),
+      ('team-suite-b', 'Unrelated', '{"federated":false}'::jsonb, 'abc')`;
+    expect(await reconcileCatalog(sql, await resolve(), slug, false)).toBe(1);
+    expect(await read('catalog-client')).toEqual([personal, 'team-suite-a', 'team-general']);
     const second = await registry.resolveCoworkSlug('a1', 'suite-b', 'alice');
     const personalB = 'cap-' + second;
     const memberB = 'suite-b-alice';
     await sql`INSERT INTO sources (id, name) VALUES (${personalB}, 'personal B')`;
     await sql`INSERT INTO access_members (id) VALUES (${memberB})`;
     await sql`INSERT INTO oauth_clients (client_id, client_name, source_id, member_id, federated_read)
-         VALUES ('client-b', 'catalog B', ${personalB}, ${memberB}, ARRAY[${personalB}, 'team-a'])`;
+         VALUES ('client-b', 'catalog B', ${personalB}, ${memberB}, ARRAY[${personalB}, 'team-general'])`;
     await registry.upsertDeviceBySlug(second, 'pc', { clientId: 'client-b', pubkeyFp: 'fp' });
-    expect(await access('a1', 'suite-b', 'pc', 'fp')).toEqual({ slug: second, clientId: 'client-b', team: 'team-a' });
-    expect(await catalogAccess(sql)('a1', 'suite-b', 'pc', 'fp')).toBeNull();
-    const { reconcileCatalog } = await import('../src/commands/catalog-access.ts');
-    const config = { general: 'team-general', coworkers: new Map([['suite-a', 'team-a']]) };
-    const v2 = catalogAccess(sql, config);
-    const lookup = () => v2('a1', 'suite-b', 'pc', 'fp');
-    expect(await lookup()).toBeNull();
-    await sql`INSERT INTO sources (id, name) VALUES ('team-general', 'General')`;
-    await sql`UPDATE oauth_clients SET member_id = NULL WHERE client_id = 'client-b'`;
-    expect(await reconcileCatalog(sql, config, second, false)).toBe(1);
-    expect(await reconcileCatalog(sql, config, second, false)).toBe(1);
-    expect(await lookup()).toEqual({ slug: second, clientId: 'client-b', general: 'team-general', team: null });
-    expect(await access('a1', 'suite-b', 'pc', 'fp')).toBeNull();
-    await reconcileCatalog(sql, config, second, true);
-    expect(await lookup()).toBeNull();
-    await reconcileCatalog(sql, config, slug, false);
-    expect(await v2('a1', 'suite-a', 'pc', 'fp')).toEqual({ slug, clientId: 'catalog-client',
-      general: 'team-general', team: 'team-a' });
-    await sql`UPDATE access_members SET disabled_at = now() WHERE id = ${member}`;
-    expect(await read()).toBeNull();
-    await sql`UPDATE access_members SET disabled_at = NULL WHERE id = ${member}`;
-    await sql`UPDATE oauth_clients SET federated_read = ARRAY[${personal}] WHERE client_id = 'catalog-client'`;
-    expect(await read()).toBeNull();
+    expect(await read('client-b')).toEqual([personalB, 'team-general']);
+    await reconcileCatalog(sql, await resolve(), second, true);
+    expect(await read('client-b')).toEqual([personalB]);
+    expect(await read('catalog-client')).toEqual([personal, 'team-suite-a', 'team-general']);
+    expect(await reconcileCatalog(sql, await resolve(), second, false)).toBe(1);
+    expect(await read('client-b')).toEqual([personalB, 'team-general']);
+    await reconcileCatalog(sql, await resolve(), slug, true);
+    expect((await sql`SELECT federated_read FROM oauth_clients WHERE client_id = 'catalog-client'`)[0].federated_read).toEqual([personal]);
+    await reconcileCatalog(sql, await resolve(), slug, false);
+    expect(await read('catalog-client')).toEqual([personal, 'team-suite-a', 'team-general']);
+    expect(await read('client-b')).toEqual([personalB, 'team-general']);
   } finally {
     await migrated.close();
   }

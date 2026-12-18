@@ -475,6 +475,7 @@ export interface ServeHttpContext {
   engine: BrainEngine;
   noticeLedger?: NoticeLedger; // A6: notice dedupe/coaching budget keyed by principal + session (HTTP is stateless)
   advisoryDedup?: SessionAdvisoryDedup;
+  netliveCatalogResult?: ReturnType<typeof mountCoworkProvision>;
   readinessCache?: ReadinessCache; // A7/F1/F2: probed readiness (60 s, single-flight) for initialize tails and gbrain://capabilities
   config: GBrainConfig | (Partial<GBrainConfig> & { engine: 'pglite' });
   sql: SqlQuery;
@@ -836,7 +837,7 @@ export async function buildServeHttpApp(app: express.Express, engine: BrainEngin
   };
 
   mountOAuth(app, ctx);
-  mountCoworkProvision(app, engine, oauthProvider, publicUrl, oauthTokenRateLimit);
+  ctx.netliveCatalogResult = mountCoworkProvision(app, engine, oauthProvider, publicUrl, oauthTokenRateLimit);
   mountHealth(app, ctx);
   mountAdminLogin(app, ctx);
   mountOwnerLoginLinks(app, ctx);

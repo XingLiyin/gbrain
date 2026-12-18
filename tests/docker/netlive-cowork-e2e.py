@@ -28,17 +28,43 @@ PG = os.getenv("GBRAIN_TEST_POSTGRES_IMAGE", "gbrain-pg:18-pgvector")
 SUBSTRATE = r"""
 use strict;
 use IO::Socket::INET;
+use JSON::PP;
 my $server = IO::Socket::INET->new(LocalPort=>8080, Listen=>16, ReuseAddr=>1) or die;
 while (my $c = $server->accept()) {
   my $line = <$c> // '';
-  my ($path) = $line =~ m{^GET (\S+) HTTP/};
+  my ($method, $path) = $line =~ m{^(GET|POST) (\S+) HTTP/};
   my $auth = '';
+  my $length = 0;
   while (my $h = <$c>) {
     last if $h eq "\r\n";
     $auth = $1 if $h =~ /^Authorization: Bearer (\S+)\s*$/i;
+    $length = $1 if $h =~ /^Content-Length: (\d+)\s*$/i;
   }
+  my $payload = '';
+  read($c, $payload, $length) if $length;
   my ($status, $body) = ('404 Not Found', '');
-  if ($path eq '/substrate/api/me/agents') {
+  if ($method eq 'POST' && $path eq '/substrate/api/platform/oauth/token') {
+    if ($payload eq 'grant_type=client_credentials&client_id=gbrain-fixture&client_secret=fixture-secret') {
+      $status = '200 OK';
+      $body = '{"access_token":"fixture-service-token","expires_in":600}';
+    } else {
+      $status = '401 Unauthorized';
+    }
+  } elsif ($method eq 'POST' && $path eq '/substrate/api/internal/auth/introspect') {
+    if ($auth ne 'fixture-service-token') {
+      $status = '401 Unauthorized';
+    } else {
+      $status = '200 OK';
+      my $token = eval { decode_json($payload)->{userToken} } // '';
+      if ($token eq $ENV{ALICE_TOKEN}) {
+        $body = '{"active":true,"user":{"subject":"alice","username":"00123"},"domains":[{"coworkId":"alpha","member":true},{"coworkId":"beta","member":true}]}';
+      } elsif ($token eq $ENV{BOB_TOKEN}) {
+        $body = '{"active":true,"user":{"subject":"bob","username":"00124"},"domains":[{"coworkId":"alpha","member":true}]}';
+      } else {
+        $body = '{"active":false}';
+      }
+    }
+  } elsif ($method eq 'GET' && $path eq '/substrate/api/me/agents') {
     if ($auth eq $ENV{ALICE_TOKEN} || $auth eq $ENV{BOB_TOKEN}) {
       $status = '200 OK';
       $body = $auth eq $ENV{ALICE_TOKEN}
@@ -186,6 +212,7 @@ def verify(root, prefix):
     bootstrap = root / "bootstrap"
     bootstrap.mkdir()
     (bootstrap / "admin.pub").write_bytes(admin.with_suffix(".pub").read_bytes())
+    (bootstrap / "substrate-client.secret").write_text("fixture-secret\n", encoding="ascii")
 
     def launch(name, alias, args):
         return docker(
@@ -241,6 +268,10 @@ def verify(root, prefix):
                 f"DATABASE_URL=postgres://gbrain:{password}@db:5432/gbrain?sslmode=disable",
                 "-e",
                 "NLC_SUBSTRATE_BASE_URL=http://substrate:8080/substrate/api/",
+                "-e",
+                "NLC_SUBSTRATE_INTERNAL_URL=http://substrate:8080/substrate",
+                "-e",
+                "NLC_SUBSTRATE_CLIENT_ID=gbrain-fixture",
                 "-e",
                 "NETLIVE_RERANKER_ENABLED=false",
                 "-e",

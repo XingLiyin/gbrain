@@ -6,7 +6,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { catalogSources, catalogRepos } from '../src/commands/catalog-sources.ts';
+import { catalogRepoSource, configuredGeneralSource } from '../src/commands/catalog-sources.ts';
 import {
   parseGitoliteInfo,
   repoToSourceId,
@@ -121,20 +121,33 @@ function fixture(): Fixture {
 }
 
 describe('runGitoliteSyncCore', () => {
-  test('catalog mapping is explicit, isolated and idempotent', async () => {
+  test('catalog discovery derives only valid readable Cowork repositories', () => {
+    const general = configuredGeneralSource({ GBRAIN_CATALOG_GENERAL_SOURCE: 'team-general' });
+    expect(catalogRepoSource('general', general)).toBe('team-general');
+    expect(catalogRepoSource('cowork/dev', general)).toBe('team-dev');
+    expect(catalogRepoSource('cowork/ops')).toBe('team-ops');
+    for (const repo of ['cowork/general', 'cowork/DEV', 'cowork/../dev', 'cowork/a-', 'cowork/' + 'a'.repeat(28)]) {
+      expect(catalogRepoSource(repo, general)).toBeUndefined();
+    }
+    expect(catalogRepoSource('cowork/dev', 'team-dev')).toBeUndefined();
+    expect(parseGitoliteInfo(' R cowork/dev')).toEqual([]);
+    expect(parseGitoliteInfo(' R general\n R cowork/dev\n R W cowork/ops\n W cowork/private\n R cowork/[a-z]+', general, true))
+      .toEqual(['cowork/dev', 'cowork/ops', 'general']);
+  });
+
+  test('catalog mapping discovers newly added repositories on the next run', async () => {
     const f = fixture();
     const root = tempDir('gbrain-catalog-');
-    const config = { GBRAIN_CATALOG_GENERAL_SOURCE: 'team-general', GBRAIN_CATALOG_COWORK_SOURCES: 'dev:team-dev' };
-    const catalogs = catalogRepos(catalogSources(config));
-    expect(() => catalogSources({ ...config, GBRAIN_CATALOG_TEAM_SOURCE: 'old' })).toThrow();
-    for (const value of ['a:team-general', 'a:team-a,b:team-a', 'a:ws-me', 'a:cap-abc', '../a:team-a']) {
-      expect(() => catalogSources({ ...config, GBRAIN_CATALOG_COWORK_SOURCES: value })).toThrow();
-    }
-    f.setRepos({ general: seedBareRepo(root, 'general').bare, 'cowork/dev': seedBareRepo(root, 'dev').bare,
-      'cowork/other': 'not-authorized' });
-    const run = () => runGitoliteSyncCore({ checkoutsDir: f.checkouts, catalogs }, f.deps);
+    const general = 'team-general';
+    const initial = { general: seedBareRepo(root, 'general').bare, 'cowork/dev': seedBareRepo(root, 'dev').bare };
+    f.setRepos(initial);
+    const run = () => runGitoliteSyncCore({ checkoutsDir: f.checkouts, general, netliveCatalogs: true }, f.deps);
     expect((await run()).ok).toBe(true);
     expect(f.syncCalls.sort()).toEqual(['team-dev', 'team-general']);
+    f.syncCalls.length = 0;
+    f.setRepos({ ...initial, 'cowork/ops': seedBareRepo(root, 'ops').bare });
+    expect((await run()).ok).toBe(true);
+    expect(f.syncCalls).toEqual(['team-ops']);
     f.syncCalls.length = 0;
     expect((await run()).ok).toBe(true);
     expect(f.syncCalls).toEqual([]);

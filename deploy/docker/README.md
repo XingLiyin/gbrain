@@ -16,13 +16,13 @@
 | `GBRAIN_GITOLITE_PUBLIC_PORT` | 对外 Git SSH 端口 | gbrain 默认公布 `2222`。Compose 用同一个值映射到容器 22，客户端按响应中的 `git_port` 连接 |
 | `GBRAIN_GITOLITE_HOST` | gbrain 容器内 → Gitolite | 同容器部署使用默认 `git@localhost`（22），用于开通写公钥和同步拉仓。服务端未设置对外主机时沿用此地址 |
 
-地端和云端后端均携带当前用户的业务 JWT 直接向 gbrain 开通。gbrain 须能访问 Substrate 的用户授权清单 `/api/me/agents`。Netlive 后端通过 `NLC_HTTP_SSL_VERIFY`（默认 `false`）控制访问 gbrain 入口的 TLS 校验。Netlive 的 MCP 客户端直接向已配置的 gbrain 地址换令牌。若另接依赖 OAuth discovery 的客户端，检查元数据中的 `issuer`；当前容器入口脚本没有把 `GBRAIN_PUBLIC_URL` 同时传给 `serve --public-url`，部署这类客户端时应给服务启动命令显式加上该参数。
+地端和云端后端均携带当前用户的业务 JWT 直接向 gbrain 开通，GBrain 通过 Substrate 内网 introspect 接口鉴权。工作区索引状态查询及通用目录浏览仍使用用户授权清单 `/api/me/agents`。Netlive 后端通过 `NLC_HTTP_SSL_VERIFY`（默认 `false`）控制访问 gbrain 入口的 TLS 校验。Netlive 的 MCP 客户端直接向已配置的 gbrain 地址换令牌。若另接依赖 OAuth discovery 的客户端，检查元数据中的 `issuer`；当前容器入口脚本没有把 `GBRAIN_PUBLIC_URL` 同时传给 `serve --public-url`，部署这类客户端时应给服务启动命令显式加上该参数。
 
 ### 设备身份和服务密钥
 
 将服务密钥单独写入部署目录下的 `bootstrap/substrate-client.secret`，设置权限 0600。容器启动时复制到仅 gbrain 用户可读的 `/run/gbrain-substrate.secret`。非容器启动时将 `NLC_SUBSTRATE_CLIENT_SECRET_FILE` 指向服务密钥文件。不要将服务密钥放入桌面或云端 Agent 配置。
 
-首次开通和 `POST /api/provision` 的 `identity_sync` 请求均先校验 `/api/me/agents`，再用内网接口核对 subject、当前工号和领域。个人仓按永久身份和领域分配，成员为 `<cowork_id>-<username>`，自动加入 `cowork-<cowork_id>`。登录同步核对已登记设备及公钥指纹，不轮换密钥。工号变更仅更新所在领域的有效设备和组关系，停用旧成员，页面中的旧成员授权需人工核对。409 表示设备或成员冲突，503 时检查服务客户端、内网地址、证书和上游响应。
+首次开通和 `POST /api/provision` 的 `identity_sync` 请求统一通过 `/api/internal/auth/introspect` 验证用户令牌、subject、当前工号和 Cowork 成员资格。个人仓按永久身份和领域分配，成员为 `<cowork_id>-<username>`，自动加入 `cowork-<cowork_id>`。登录同步核对已登记设备及公钥指纹，不轮换密钥。设备重新开通在最终设备登记时一次性计算个人、工作区和目录源的读权限，实际权限变化时才写入。工号变更仅更新所在领域的有效设备和组关系，停用旧成员，页面中的旧成员授权需人工核对。409 表示设备或成员冲突，503 时检查服务客户端、内网地址、证书和上游响应。
 
 ## 2. 首次安装
 
@@ -231,24 +231,22 @@ curl -fsS http://127.0.0.1:3001/health
 
 ### 能力目录配置
 
-旧部署可继续使用 `GBRAIN_CATALOG_TEAM_SOURCE`。启用 v2 时将该变量清空，在部署环境配置独立来源并重新创建容器。
+在部署环境配置通用源。Cowork 能力仓由 Netlive 的 Gitolite 索引进程自动发现。
 
 ```dotenv
-GBRAIN_CATALOG_TEAM_SOURCE=
 GBRAIN_CATALOG_GENERAL_SOURCE=team-general
-GBRAIN_CATALOG_COWORK_SOURCES=dev:team-dev,ops:team-ops
 ```
 
-系统管理员通过 Netlive 的 `deploy/cowork_admin.py grant --general --apply` 在应用外开通 `general`，再手工维护内容。Substrate 确认系统管理员身份后才可登记专用写密钥。Gitolite 引导身份 `admin` 仅保留管理仓权限，升级前使用该身份维护通用仓的管理员需重新开通。索引账号只读 `general` 与领域仓，已配置的仓按映射注册并同步。仓根使用 `capabilities/`。每个 source ID 只绑定一个仓，禁止复用其他业务源。未配置专属源的 Cowork 仍可使用通用与个人源。
+系统管理员通过 Netlive 的 `deploy/cowork_admin.py grant --general --apply` 在应用外开通 `general`，再手工维护内容。Substrate 确认系统管理员身份后才可登记专用写密钥。Gitolite 引导身份 `admin` 仅保留管理仓权限，升级前使用该身份维护通用仓的管理员需重新开通。索引账号只读 `general` 与领域仓，每轮同步自动将可读的 `cowork/<id>` 注册为 `team-<id>`，例如 `cowork/dev` 对应 `team-dev`。仓根使用 `capabilities/`。新增仓无需修改配置或重启，注册来源时即授予读权限，索引成功后即可召回页面。未发现专属源的 Cowork 仍可使用通用与个人源。
 
-检查索引版本后，使用与服务相同的环境和数据库，以本地运维身份执行 `gbrain provision catalog-reconcile <slug>`。该命令针对已确认拥有相应 Cowork 权限的用户逐个运行，按该绑定重算所有有效设备的读取范围，仅保留个人源、已授权的本人工作区和配置中的目录源。它不会轮换密钥。撤销 Cowork 权限时同步执行 `gbrain provision catalog-reconcile <slug> --revoke` 清除设备的团队目录读权。Git 写密钥须另行收回。
+已开通设备使用设备 OAuth Bearer 凭据通过 MCP 访问 Capability 目录。成员与 Cowork 组关系由首次开通和原有身份同步建立及维护。Netlive 的 Source 注册事务根据已登记的成员与 Cowork 组关系，为该领域所有有效设备追加相应领域源的读权限。新设备开通时也读取已登记的来源。召回阶段使用既有设备 OAuth 权限，无需 Substrate 回查或追加授权。尚无团队源或授权暂不可用时，GBrain 仅检索原请求中实际获准的来源；个人 Skill 发布所需完整清单仍拒绝缺失来源。管理员仍可通过 `gbrain provision catalog-reconcile <slug> --revoke` 撤销设备目录权限，显式撤权后，设备重新开通和 Source 注册均不会恢复领域与通用目录读权限；管理员可显式执行 `catalog-reconcile` 恢复。Git 写密钥须另行收回。
 
-有效用户可携带业务令牌访问 `GET /api/catalog/general`，使用 `q` 查询或 `slug` 读取详情。此入口只读、固定来源，无需加入 Cowork。任务的 `catalog_sync` 仍要求业务身份、Cowork、设备和各源授权全部有效。
+有效用户可携带业务令牌访问 `GET /api/catalog/general`，使用 `q` 查询或 `slug` 读取详情。此入口只读、固定来源，无需加入 Cowork。
 
 ## 3. 初始化 Netlive 并启用知识发布
 
 1. **云端运行时库。** 在 NetliveCoworkPy 的 `deploy/server/database` 部署目录中执行 `bash manage.sh init`。空库基线 `schema.sql` 一次创建运行时表、`knowledge_credentials` 和 `knowledge_workspaces` 并授予业务账号权限。桌面端首次启动时由应用创建本地 SQLite 表。
-2. **Substrate。** 配置真实的 Substrate 并确认 `/api/me/agents` 验证收到的 JWT 签名和有效期。用测试账号验收时，无效或过期令牌应返回 401。成员账号的清单应包含已获授权且可用的目标 Cowork。仅有云端标记、缺少该 Cowork 成员资格的账号，清单中没有该 Cowork，gbrain 返回 403。开发 mock 只检查 Bearer 是否存在，不能用作鉴权服务。
+2. **Substrate。** 配置真实的 Substrate 并确认 `/api/internal/auth/introspect` 验证收到的用户 JWT。用测试账号验收开通时，无效或过期令牌应返回 401。有效令牌返回的 subject 须与请求用户一致，目标 Cowork 的 `member` 须为 `true`；身份或成员资格不符时 GBrain 返回 403。
 3. **发布端。** 桌面和各云端 Agent 设置 `NLC_GBRAIN_URL`，并确保 Git 与 OpenSSH 可用。云端另设 `NLC_FILE_SERVICE_URL`。所有云端节点使用同一个 32 字节密钥文件（64 个十六进制字符），可用 `NLC_GBRAIN_KEY_FILE` 指定，正式部署默认使用 `NLC_CLOUD_RECOVERY_KEY_FILE`。启用后，各节点用同一发布身份和共享租约同步独立文件服务中的工作区。
 
 在 gbrain 的 Compose 目录检查数据库。两项查询应分别返回 pgvector 版本和业务身份复合唯一索引。
@@ -272,7 +270,7 @@ docker exec -u gbrain gbrain-brain gbrain netlive-check
 curl -fsS "$GBRAIN_URL/health"
 ```
 
-1. Substrate 对有效令牌返回授权清单。桌面和云端都要求清单中存在与请求 `cowork_id` 完全相同的 `agentId`。在桌面或云端用该账号打开这个 Cowork **带工作区的会话**，在工作区放入包含唯一验收词的 `.md` 文件。宿主会自动调用 `POST /api/provision`，发送用户 JWT、`user_id`、`cowork_id`、`device_id` 和 SSH 公钥。用真实会话验收可避免手工重放开通请求轮换线上设备的 OAuth secret。
+1. Substrate introspect 对有效用户令牌返回身份及领域成员资格，桌面和云端均按请求 `cowork_id` 精确校验。在桌面或云端用该账号打开这个 Cowork **带工作区的会话**，在工作区放入包含唯一验收词的 `.md` 文件。宿主会自动调用 `POST /api/provision`，发送用户 JWT、`user_id`、`cowork_id`、`device_id` 和 SSH 公钥。用真实会话验收可避免手工重放开通请求轮换线上设备的 OAuth secret。
 2. 先查 Netlive 会话的 `/knowledge`。确认本次验收文件已推送，`pushed_commit` 非空且等于 `indexed_commit`，并且 `indexed=true`。`local_commit` 是响应节点能看到的镜像 HEAD，接管节点上可能暂为空。gbrain 的 `workspace-status` 只返回 `user_id`、`cowork_id`、`indexed_commit`、`git_host`、`git_port`。单看索引值非空不能证明本次推送已索引。再在同一会话搜索并读取唯一验收词所在页。切换到同一用户的另一已授权 Cowork，确认该私有内容不可见。
 3. 若同时上线桌面和云端，两侧各做一次。相同 `user_id + cowork_id` 对应同一 `slug`，有独立的 `pc-…`、`cloud-…` 发布设备和 `local-…`、`cloud-…` 工作区。云端节点共享一个云端发布身份。Keeper 通过 MCP `get_skill` 取两项技能，再由 Netlive 调用当前 Cowork 模型生成 `_state.md`；首次背景生成和索引均可能晚于 Git 推送。
 
@@ -297,7 +295,7 @@ curl -fsSG "$GBRAIN_URL/api/provision/workspace-status" \
 
 | 现象 | 首查与判据 |
 | --- | --- |
-| 开通或索引状态 400 / 401 / 403 / 503 | 400 检查 Cowork 与工作区标识。401 检查业务 JWT 及有效期，403 核对请求的 `user_id` 与令牌的 `surrogate_id`，并确认授权清单包含目标 `agentId`。503 检查 Substrate 地址、TLS、超时、上游状态和清单格式。配置缺失时 Netlive Compose 会提示填写 `NLC_SUBSTRATE_BASE_URL`。 |
+| 开通或索引状态 400 / 401 / 403 / 503 | 400 检查请求和标识。401 检查业务 JWT 及有效期。403 在开通时核对 introspect 返回的 subject、目标 Cowork 成员资格和工号，查询工作区索引状态时核对 `/api/me/agents` 授权清单。503 检查 Substrate 地址、服务凭据、TLS、超时及上游响应。 |
 | 能开通，推送失败 | 对照 `workspace-status` 返回的 `git_host`、`git_port` 和 `docker compose port brain 22`。检查 DNS、防火墙与设备登记。非 22 端口的指纹按 `[主机名]:端口` 匹配。核对挂载的主机公钥及开通时的 `server_host_key` |
 | 已推送但检索不到 | 先对比 `pushed_commit` 与 `indexed_commit`，再看 `docker compose logs brain` 的 `gitolite_sync`、拉取、数据库或嵌入错误。周期默认 120 秒，索引耗时另计。提交落后会在后续轮次重试 |
 | `indexed=true`，语义召回或项目背景仍异常 | 单独测试 `kb_get` 和 `kb_search`。前者检验页面及 source，后者还涉及检索配置。检查嵌入端点、模型、维度；背景另查 Keeper 技能发布、当前 Cowork 模型和宿主日志 |

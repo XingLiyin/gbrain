@@ -74,13 +74,27 @@ const GOOD = testToken();
 const BEARER = 'Bearer ' + GOOD;
 const scope = { user_id: 'alice', cowork_id: 'mobile' };
 
-function fakeSubstrate(grants = [{ agentId: scope.cowork_id, version: 1 }]): string {
+function fakeSubstrate(grants = [{ agentId: scope.cowork_id, version: 1 }], calls: string[] = []): string {
   const server = Bun.serve({
     port: 0,
-    fetch(req) {
-      if (new URL(req.url).pathname !== '/api/me/agents') return new Response(null, { status: 404 });
-      if (req.headers.get('Authorization') !== BEARER) return new Response(null, { status: 401 });
-      return Response.json(grants);
+    async fetch(req) {
+      const path = new URL(req.url).pathname;
+      calls.push(path);
+      if (path === '/api/platform/oauth/token') {
+        return Response.json({ access_token: 'fixture-service-token', expires_in: 600 });
+      }
+      if (path === '/api/internal/auth/introspect') {
+        if (req.headers.get('Authorization') !== 'Bearer fixture-service-token') return new Response(null, { status: 401 });
+        const body = await req.json() as { userToken?: string };
+        if (body.userToken !== GOOD) return Response.json({ active: false });
+        return Response.json({ active: true, user: { subject: 'alice', username: '001234' },
+          domains: [{ coworkId: scope.cowork_id, member: true }] });
+      }
+      if (path === '/api/me/agents') {
+        if (req.headers.get('Authorization') !== BEARER) return new Response(null, { status: 401 });
+        return Response.json(grants);
+      }
+      return new Response(null, { status: 404 });
     },
   });
   servers.push(server);
@@ -145,10 +159,8 @@ function buildApp(root: string, deps: Partial<ProvisionRouteDeps> & { bare: stri
     fetchImpl: deps.fetchImpl,
     authorizationTimeoutMs: deps.authorizationTimeoutMs ?? 500,
     registry: deps.registry ?? st.registry,
-    lookupIdentity: deps.lookupIdentity ?? (async () => ({ status: 200, username: '001234' })),
+    lookupIdentity: deps.lookupIdentity ?? substrateIdentity(deps.substrateBaseUrl ?? 'http://127.0.0.1:1', 'brain', 'fixture'),
     syncIdentity: deps.syncIdentity ?? (async () => 'scope1'),
-    catalogAccess: deps.catalogAccess,
-    catalogs: deps.catalogs,
     browseGeneral: deps.browseGeneral,
     clientOps: deps.clientOps ?? st.clientOps,
     sourceOps: deps.sourceOps ?? st.sourceOps,
@@ -179,12 +191,9 @@ async function listen(app: express.Express): Promise<string> {
 
 test('identity sync verifies the subject and device without rotating secrets or enrolling', async () => {
   const calls: unknown[] = [];
+  const requests: string[] = [];
   const root = tempDir('gbrain-sync-');
-  const { app, st } = buildApp(root, { bare: '', substrateBaseUrl: fakeSubstrate(),
-    lookupIdentity: async (token, user, cowork) => {
-      calls.push([token, user, cowork]);
-      return { status: 200, username: '00123' };
-    },
+  const { app, st } = buildApp(root, { bare: '', substrateBaseUrl: fakeSubstrate([], requests),
     syncIdentity: async (user, cowork, username, device) => {
       if (device?.id !== 'pc') throw new IdentityConflict();
       calls.push([user, cowork, username, device.fingerprint]);
@@ -200,9 +209,9 @@ test('identity sync verifies the subject and device without rotating secrets or 
   expect((await sync('pc', 'someone')).status).toBe(403);
   expect(calls).toHaveLength(0);
   expect(await (await sync('pc')).json()).toEqual(scope);
-  expect(calls).toEqual([[GOOD, 'alice', 'mobile'],
-    ['alice', 'mobile', '00123', createHash('sha256').update(PUBKEY).digest('hex')]]);
+  expect(calls).toEqual([['alice', 'mobile', '001234', createHash('sha256').update(PUBKEY).digest('hex')]]);
   expect((await sync('retired')).status).toBe(409);
+  expect(requests).toEqual(['/api/platform/oauth/token', ...Array(3).fill('/api/internal/auth/introspect')]);
   expect([...st.rotated, ...st.rescoped, ...st.registered, ...st.devices]).toEqual([]);
 });
 
@@ -229,6 +238,8 @@ test('introspection caches service tokens only and rejects untrusted or incomple
   body.domains[0].member = false;
   expect((await lookup(GOOD, 's1', 'dev')).status).toBe(403);
   body.domains[0].cloud = true;
+  expect((await lookup(GOOD, 's1', 'dev')).status).toBe(403);
+  body.domains[0].member = true;
   expect((await lookup(GOOD, 's1', 'dev')).status).toBe(200);
   for (const value of ['s1', '', 'user#', 'a'.repeat(61)]) {
     body.user.username = value;
@@ -239,44 +250,39 @@ test('introspection caches service tokens only and rejects untrusted or incomple
   expect(issued).toBe(2);
 });
 
-test('catalog v2 routes and fixed general browsing without Cowork membership', async () => {
+test('introspection shares service-token issuance and respects upstream Retry-After', async () => {
+  let issued = 0;
+  let introspections = 0;
+  const lookup = substrateIdentity('https://internal', 'brain', 'secret', undefined,
+    (async (url: string) => {
+      if (url.endsWith('/oauth/token')) {
+        issued++;
+        return Response.json({ access_token: 'service', expires_in: 600 });
+      }
+      introspections++;
+      return introspections <= 2 ? Response.json({ active: true, user: { subject: 's1', username: '00123' },
+        domains: [{ coworkId: 'dev', member: true }] }) : new Response(null, { status: 429, headers: { 'Retry-After': '120' } });
+    }) as typeof fetch);
+  expect(await Promise.all([lookup(GOOD, 's1', 'dev'), lookup(GOOD, 's1', 'dev'), lookup(GOOD, 's2', 'dev')])).toEqual([
+    { status: 200, username: '00123' }, { status: 200, username: '00123' }, { status: 403 }]);
+  expect(issued).toBe(1);
+  expect(introspections).toBe(2);
+  expect(await lookup(GOOD, 's1', 'dev')).toEqual({ status: 503, retryAfterMs: 120_000 });
+  expect((await lookup(GOOD, 's1', 'dev')).status).toBe(503);
+  expect(introspections).toBe(3);
+});
+
+test('fixed general browsing works without Cowork membership', async () => {
   const root = tempDir('general-test-');
-  const { app, st } = buildApp(root, { bare: '', substrateBaseUrl: fakeSubstrate(),
-    catalogAccess: async () => ({ slug: 'abc', clientId: 'existing', team: null, general: 'team-general' }),
+  const { app, st } = buildApp(root, { bare: '', substrateBaseUrl: fakeSubstrate([]),
     browseGeneral: async input => input });
-  const url = await listen(app);
+  const browse = await listen(app) + '/api/catalog/general';
   const headers = { authorization: BEARER, 'content-type': 'application/json' };
-  const sync = await fetch(url + '/api/provision', { method: 'POST', headers,
-    body: JSON.stringify({ ...scope, mode: 'catalog_sync', device_pubkey: PUBKEY, device_id: 'pc', general_source_id: 'other' }) });
-  expect((await sync.json()).capability_catalog).toEqual({ version: 2, personal_source_id: 'cap-abc',
-    general_source_id: 'team-general', cowork_source_id: null });
-  const withoutCowork = buildApp(root, { bare: '', substrateBaseUrl: fakeSubstrate([]),
-    browseGeneral: async input => input });
-  const browse = await listen(withoutCowork.app) + '/api/catalog/general';
   expect((await fetch(browse)).status).toBe(401);
   expect((await fetch(browse + '?source_id=team-other', { headers })).status).toBe(400);
   expect((await fetch(browse + '?slug=workspaces/x', { headers })).status).toBe(400);
   expect(await (await fetch(browse + '?q=browser', { headers })).json()).toEqual({ q: 'browser', offset: 0 });
   expect(st.registered).toHaveLength(0);
-});
-
-test('catalog sync verifies the active device, ignores claimed sources and never runs provisioning', async () => {
-  const root = tempDir('catalog-test-');
-  const { app, st } = buildApp(root, { bare: '', substrateBaseUrl: fakeSubstrate(),
-    catalogAccess: async (user, cowork, id, fingerprint) =>
-      user === 'alice' && cowork === 'mobile' && id === 'pc' && fingerprint === createHash('sha256').update(PUBKEY).digest('hex')
-        ? { clientId: 'existing', slug: 'abc', team: 'team-mobile' } : null });
-  const url = await listen(app);
-  const sync = (device: string, user = 'alice') => fetch(url + '/api/provision', {
-    method: 'POST', headers: { authorization: BEARER, 'content-type': 'application/json' },
-    body: JSON.stringify({ ...scope, user_id: user, mode: 'catalog_sync', device_pubkey: PUBKEY,
-      device_id: device, team_source_id: 'cap-bob' }),
-  });
-  expect(await (await sync('pc')).json()).toEqual({ ...scope, client_id: 'existing',
-    capability_catalog: { personal_source_id: 'cap-abc', team_source_id: 'team-mobile' } });
-  expect((await sync('retired')).status).toBe(403);
-  expect((await sync('pc', 'bob')).ok).toBe(false);
-  expect(st.registered.length + st.rescoped.length + st.rotated.length).toBe(0);
 });
 
 // ── unit tests for pure helpers ─────────────────────────────────────────────
@@ -388,19 +394,18 @@ describe('Substrate authorization', () => {
 });
 
 describe('POST /api/provision', () => {
-  test('catalog enrollment binds the verified member and only mapped sources', async () => {
+  test('HTTP enrollment stages owner sources and binds the verified member before recording the device', async () => {
     const root = tempDir('gbrain-catalog-enroll-');
-    const { app, st } = buildApp(root, { bare: bareAdminRepo(root), substrateBaseUrl: fakeSubstrate(),
-      catalogs: { general: 'team-general', coworkers: new Map([['mobile', 'team-mobile'], ['dev', 'team-dev']]) } });
+    const { app, st } = buildApp(root, { bare: bareAdminRepo(root), substrateBaseUrl: fakeSubstrate() });
     const bound: string[] = [];
     st.clientOps.bindMember = async (slug, client) => { bound.push(slug + ':' + client); };
     const url = await listen(app);
     const res = await fetch(url + '/api/provision', {
       method: 'POST', headers: { authorization: BEARER, 'content-type': 'application/json' },
-      body: JSON.stringify({ ...scope, pubkey: PUBKEY, device_id: 'laptop', team_source_id: 'team-dev' }),
+      body: JSON.stringify({ ...scope, pubkey: PUBKEY, device_id: 'laptop', cowork_source_id: 'team-dev' }),
     });
     expect(res.status).toBe(200);
-    expect(st.registered[0].federatedRead).toEqual(['cap-scope1', 'team-mobile', 'team-general']);
+    expect(st.registered[0].federatedRead).toEqual(['cap-scope1']);
     expect(bound).toEqual(['scope1:client-1']);
   });
 
@@ -435,11 +440,19 @@ describe('POST /api/provision', () => {
     expect(adminLsTree(bare).some(p => p.startsWith(`keydir/${body.slug}@laptop.pub`))).toBe(true);
   });
 
-  test('re-provisioning the same (user, device) rotates the client secret, client_id stable', async () => {
+  test('opening and re-opening use only introspection, with one final grant update and stable client ID', async () => {
     const root = tempDir('gbrain-provep-');
     const bare = bareAdminRepo(root);
-    const nc = fakeSubstrate();
-    const { app } = buildApp(root, { bare, substrateBaseUrl: nc });
+    const requests: string[] = [];
+    const nc = fakeSubstrate([], requests);
+    const st = stubOps();
+    delete st.clientOps.rescope;
+    const finalized: string[] = [];
+    const { app } = buildApp(root, { bare, substrateBaseUrl: nc, clientOps: st.clientOps,
+      registryOps: { ...st.registryOps, recordDevice: async (slug, device, info) => {
+        finalized.push(info.clientId);
+        await st.registryOps.recordDevice(slug, device, info);
+      } } });
     const base = await listen(app);
 
     const call = () => fetch(`${base}/api/provision`, {
@@ -447,10 +460,17 @@ describe('POST /api/provision', () => {
       headers: { Authorization: BEARER, 'Content-Type': 'application/json' },
       body: JSON.stringify({ ...scope, pubkey: PUBKEY, device_id: 'laptop' }),
     });
-    const r1 = await (await call()).json() as any;
-    const r2 = await (await call()).json() as any;
+    const first = await call();
+    expect(first.status).toBe(200);
+    const r1 = await first.json() as any;
+    const second = await call();
+    expect(second.status).toBe(200);
+    const r2 = await second.json() as any;
     expect(r2.client_id).toBe(r1.client_id);
     expect(r2.client_secret).not.toBe(r1.client_secret);
+    expect(requests).toEqual(['/api/platform/oauth/token', '/api/internal/auth/introspect', '/api/internal/auth/introspect']);
+    expect(st.rescoped).toEqual([]);
+    expect(finalized).toEqual([r1.client_id, r2.client_id]);
   });
 
   test('invalid/expired JWT → 401 {error: "unauthorized"}, no provisioning side effects', async () => {

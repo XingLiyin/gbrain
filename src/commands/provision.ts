@@ -142,8 +142,8 @@ export interface ProvisionClientOps {
   bindMember?(slug: string, clientId: string): Promise<void>;
   register(name: string, sourceId: string, federatedRead: string[]):
     Promise<{ clientId: string; clientSecret: string | null }>;
-  /** 幂等重跑时刷新读面(不滚动 secret)。 */
-  rescope(clientId: string, federatedRead: string[]): Promise<void>;
+  /** Refresh reads before recording a device, when registry finalization does not own the grant update. */
+  rescope?(clientId: string, federatedRead: string[]): Promise<void>;
   /** 同设备重跑:滚动该 client 的 secret(旧 secret 立即失效),client_id 不变。 */
   rotate(clientId: string): Promise<{ clientSecret: string }>;
 }
@@ -320,7 +320,7 @@ export async function runProvisionCore(
     // 设备重跑(注册表命中):刷新读面 + rotate secret。client_id 不变,
     // 旧 secret 对新的 client_credentials 交换立即失效。
     await clientOps.bindMember?.(slug, existingDevice.clientId);
-    await clientOps.rescope(existingDevice.clientId, federatedRead);
+    await clientOps.rescope?.(existingDevice.clientId, federatedRead);
     const { clientSecret } = await clientOps.rotate(existingDevice.clientId);
     client = { clientId: existingDevice.clientId, clientSecret, created: false };
   } else {
@@ -427,8 +427,10 @@ export async function runProvision(engine: BrainEngine, args: string[]): Promise
     if (!/^[a-z0-9]{1,6}$/.test(args[1] ?? '') || args.length > 3 || (args[2] && args[2] !== '--revoke')) {
       throw new Error('Usage: gbrain provision catalog-reconcile <user-slug> [--revoke]');
     }
-    const count = await engine.transaction(tx =>
-      reconcileCatalog(sqlQueryForEngine(tx), catalogSources(), args[1], args[2] === '--revoke'));
+    const count = await engine.transaction(async tx => {
+      const sql = sqlQueryForEngine(tx);
+      return reconcileCatalog(sql, await catalogSources(sql), args[1], args[2] === '--revoke');
+    });
     console.log('Catalog devices reconciled: ' + count);
     return;
   }

@@ -1,7 +1,11 @@
-import type { SqlQuery } from '../core/sql-query.ts';
+import { sqlQueryForEngine, type SqlQuery } from '../core/sql-query.ts';
+import type { BrainEngine } from '../core/engine.ts';
+import type { AuthInfo } from '../core/ops/contract.ts';
+import type { ToolResult } from '../mcp/dispatch.ts';
+import { hasScope } from '../core/scope.ts';
 import { rescopeOAuthClient } from '../core/grants/rescope.ts';
-import { catalogGrants, type CatalogSources } from './catalog-sources.ts';
-import { ProvisionRegistry } from '../core/provision-registry.ts';
+import { catalogGrants, catalogRepoSource, catalogSources, type CatalogSources } from './catalog-sources.ts';
+import { ProvisionRegistry, type UpsertDeviceInfo } from '../core/provision-registry.ts';
 
 export class IdentityConflict extends Error {}
 export type SyncDevice = { id: string; fingerprint: string };
@@ -68,8 +72,120 @@ export async function bindCatalogMember(sql: SqlQuery, slug: string, client: str
   if (rows.length !== 1) throw new Error('Cannot bind catalog member');
 }
 
-/** Operator-approved upgrade of one verified user/Cowork. No secret rotation or retired devices. */
+async function lockPersonalCatalog(sql: SqlQuery, slug: string) {
+  const [source] = await sql`SELECT archived, config->>'netlive_catalog_revoked' AS revoked
+    FROM sources WHERE id = ${'cap-' + slug} FOR UPDATE`;
+  if (!source) throw new IdentityConflict();
+  return { revoked: source.revoked === 'true', archived: source.archived === true };
+}
+
+/** Finalize HTTP enrollment and its catalog grants in one transaction. */
+export async function recordCatalogDevice(sql: SqlQuery, general: string | undefined, slug: string,
+  deviceId: string, info: UpsertDeviceInfo) {
+  const { revoked, archived } = await lockPersonalCatalog(sql, slug);
+  if (archived) throw new IdentityConflict();
+  const [row] = await sql`
+    SELECT u.cowork_id, c.federated_read FROM provision_users u
+    JOIN oauth_clients c ON c.source_id = 'cap-' || u.slug
+    JOIN access_members m ON m.id = c.member_id AND m.id = u.cowork_id || '-' || u.username
+    JOIN access_group_members gm ON gm.member_id = m.id AND gm.group_id = 'cowork-' || u.cowork_id
+    WHERE u.slug = ${slug} AND u.business_user_id IS NOT NULL AND c.client_id = ${info.clientId}
+      AND c.deleted_at IS NULL AND c.source_id = ANY(c.federated_read)
+      AND COALESCE(c.source_grant, '') <> 'none'
+      AND m.disabled_at IS NULL AND m.tombstoned_at IS NULL
+    FOR UPDATE OF c FOR SHARE OF u, m, gm`;
+  if (!row) throw new IdentityConflict();
+  const current = Array.isArray(row.federated_read) ? row.federated_read as string[] : [];
+  const personal = 'cap-' + slug;
+  const workspaces = await sql`SELECT id FROM sources WHERE id LIKE ${'ws-' + slug + '-%'} ORDER BY id`;
+  const catalogs = revoked ? [] : catalogGrants(await catalogSources(sql, general), String(row.cowork_id));
+  const target = [...new Set([personal, ...workspaces.map(source => String(source.id)), ...catalogs])];
+  if (target.length !== current.length || target.some(id => !current.includes(id))) {
+    await rescopeOAuthClient(sql, info.clientId, { federatedRead: target });
+  }
+  await new ProvisionRegistry({ sql }).upsertDeviceBySlug(slug, deviceId, info);
+}
+
+function sameCatalogDevice(auth: AuthInfo, refreshed: AuthInfo, cowork: string, op: string): boolean {
+  return refreshed.principal?.kind === 'oauth_client' && refreshed.principal.id === auth.clientId
+    && refreshed.clientId === auth.clientId && refreshed.sourceId === auth.sourceId
+    && refreshed.member?.id === auth.member?.id && !!refreshed.member?.groups.includes('cowork-' + cowork)
+    && hasScope(refreshed.scopes, 'read') && refreshed.surface === auth.surface
+    && (refreshed.allowedOperations == null || refreshed.allowedOperations.includes(op));
+}
+
+/** Resolve a Netlive catalog source denial within the original MCP request. */
+export function netliveCatalogMcpResult(engine: BrainEngine, general: string | undefined) {
+  const sql = sqlQueryForEngine(engine);
+
+  async function binding(auth: AuthInfo, requested: string[]) {
+    const [row] = await sql`
+      SELECT u.cowork_id, c.source_id, c.federated_read
+      FROM provision_devices d JOIN provision_users u ON u.netcowork_user_id = d.user_id
+      JOIN oauth_clients c ON c.client_id = d.client_id
+      JOIN sources p ON p.id = c.source_id
+      JOIN access_members m ON m.id = c.member_id
+      JOIN access_group_members gm ON gm.member_id = m.id AND gm.group_id = 'cowork-' || u.cowork_id
+      WHERE c.client_id = ${auth.clientId} AND d.retired_at IS NULL AND c.deleted_at IS NULL
+        AND u.business_user_id IS NOT NULL AND c.source_id = 'cap-' || u.slug
+        AND c.source_id = ${auth.sourceId ?? null} AND c.source_id = ANY(c.federated_read)
+        AND COALESCE(c.source_grant, '') <> 'none' AND NOT COALESCE(p.archived, false)
+        AND m.id = ${auth.member?.id ?? null} AND m.id = u.cowork_id || '-' || u.username
+        AND m.disabled_at IS NULL AND m.tombstoned_at IS NULL`;
+    if (!row) return;
+    const cowork = String(row.cowork_id);
+    const team = catalogRepoSource('cowork/' + cowork, general);
+    if (!team || !auth.member?.groups.includes('cowork-' + cowork)
+        || !requested.every(id => id === row.source_id || id === team || id === general || id === 'team-general')) return;
+    return { cowork, current: Array.isArray(row.federated_read) ? row.federated_read as string[] : [] };
+  }
+
+  return async (auth: AuthInfo, op: string, params: Record<string, unknown> | undefined,
+    result: ToolResult, verify: (token: string) => Promise<AuthInfo>,
+    retry: (auth: AuthInfo, effectiveParams?: Record<string, unknown>) => Promise<ToolResult>): Promise<ToolResult> => {
+    if (!result.isError || !auth.member?.id || auth.principal?.kind !== 'oauth_client'
+        || auth.principal.id !== auth.clientId || !params) return result;
+    const capabilityRead =
+      (op === 'query' && Array.isArray(params.types) && params.types.length === 1 && params.types[0] === 'agent-capability')
+      || (op === 'list_pages' && params.type === 'agent-capability' && params.slug_prefix === 'capabilities/cloud-skill/')
+      || (op === 'get_page' && typeof params.slug === 'string' && params.slug.startsWith('capabilities/'));
+    if (!capabilityRead) return result;
+    const requested = [...(Array.isArray(params.source_ids) ? params.source_ids : []),
+      ...(typeof params.source_id === 'string' ? [params.source_id] : [])];
+    if (!requested.length || !requested.every(id => typeof id === 'string')) return result;
+    try {
+      const envelope = JSON.parse(result.content[0]?.text ?? '');
+      const missingGrant = envelope?.code === 'permission_denied'
+        && envelope.message === 'Requested source is outside your granted sources';
+      if (!missingGrant && envelope?.code !== 'unknown_source') return result;
+      const row = await binding(auth, requested);
+      if (!row) return result;
+      const changed = envelope?.code === 'unknown_source'
+        || requested.some(id => row.current.includes(id) !== (auth.allowedSources?.includes(id) ?? false));
+      // The ordinary verified device identity is sufficient for a narrowed read.
+      // Reproject OAuth only when the source grant or liveness changed.
+      const refreshed = changed ? await verify(auth.token) : auth;
+      if (!sameCatalogDevice(auth, refreshed, row.cowork, op)) return result;
+      const readable = requested.filter(id => refreshed.allowedSources?.includes(id));
+      if (!readable.length) return result;
+      refreshed.effectiveSurface = auth.effectiveSurface;
+      if (readable.length === requested.length) return await retry(refreshed);
+      // A publishing inventory must remain complete. Single-source reads and requests with a scalar
+      // source_id must keep their exact source instead of changing the request's intersection.
+      if (!Array.isArray(params.source_ids) || params.source_id !== undefined
+          || (op !== 'query' && !(op === 'list_pages' && params.include_deleted !== true))) return result;
+      return await retry(refreshed, { ...params, source_ids: readable });
+    } catch {
+      // Preserve the ordinary denial if authorization, verification or retry fails.
+      return result;
+    }
+  };
+}
+
+/** Explicit operator reconciliation of one verified user/Cowork. */
 export async function reconcileCatalog(sql: SqlQuery, config: CatalogSources, slug: string, revoke: boolean) {
+  const { archived } = await lockPersonalCatalog(sql, slug);
+  if (archived && !revoke) throw new IdentityConflict();
   const devices = await sql`
     SELECT u.cowork_id, c.client_id, c.federated_read FROM provision_users u
     JOIN provision_devices d ON d.user_id = u.netcowork_user_id
@@ -96,5 +212,7 @@ export async function reconcileCatalog(sql: SqlQuery, config: CatalogSources, sl
       await rescopeOAuthClient(sql, client, { federatedRead: target });
     }
   }
+  await sql`UPDATE sources SET config = COALESCE(config, '{}'::jsonb)
+    || jsonb_build_object('netlive_catalog_revoked', ${revoke}::boolean) WHERE id = ${'cap-' + slug}`;
   return devices.length;
 }

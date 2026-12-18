@@ -1,8 +1,8 @@
 import { X509Certificate } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 
-/** Shared by device provisioning and workspace index status. */
-const SEGMENT = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
+/** Identity segment constraints for Netlive HTTP routes. */
+export const SUBSTRATE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
 
 export function resolveSubstrateBaseUrl(env: NodeJS.ProcessEnv = process.env): string | undefined {
   const value = env.NLC_SUBSTRATE_BASE_URL?.trim();
@@ -89,7 +89,7 @@ export function acceptedTokenSubject(token: string): string | undefined {
     const header = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8'));
     if (!['HS256', 'HS384', 'HS512'].includes(header?.alg)) return;
     const claims = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
-    if (typeof claims?.surrogate_id === 'string' && SEGMENT.test(claims.surrogate_id)
+    if (typeof claims?.surrogate_id === 'string' && SUBSTRATE_ID_RE.test(claims.surrogate_id)
         && Number.isSafeInteger(claims.exp) && claims.exp > Date.now() / 1000) return claims.surrogate_id;
   } catch { /* Malformed or unsupported credential. */ }
 }
@@ -134,7 +134,7 @@ export async function authorizeSubstrateCowork(
   options: Parameters<typeof authorizeSubstrateUser>[2] = {},
 ): Promise<CoworkAuthorization> {
   if (!/^Bearer ([^\s,]+)$/i.test(authorization ?? '')) return { status: 401 };
-  if (typeof coworkId !== 'string' || !SEGMENT.test(coworkId)) return { status: 400 };
+  if (typeof coworkId !== 'string' || !SUBSTRATE_ID_RE.test(coworkId)) return { status: 400 };
   const user = await authorizeSubstrateUser(base, authorization, options);
   if (user.status !== 200) return user;
   if (!user.grants.includes(coworkId)) return { status: 403 };

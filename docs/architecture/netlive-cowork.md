@@ -5,7 +5,7 @@
 ```mermaid
 flowchart TB
   H["Netlive Cowork 后端"]
-  A["Substrate<br/>用户 JWT 与套件授权"]
+  A["Substrate<br/>用户 JWT、成员资格与套件授权"]
   subgraph S["gbrain 服务容器"]
     C["运维 CLI"]
     P["开通与状态 API"]
@@ -18,7 +18,7 @@ flowchart TB
   M["嵌入模型服务"]
   C --> T
   H -->|"用户 JWT 与 Cowork"| P
-  P -->|"用户 JWT → GET /api/me/agents"| A
+  P -->|"开通：introspect；索引状态：GET /api/me/agents"| A
   P -->|"登记身份与设备"| D
   P -->|"维护设备公钥"| G
   H -->|"SSH 推送 main"| G
@@ -36,10 +36,10 @@ flowchart TB
 
 | 外部入口 | 身份与权限 | 持久结果 |
 | --- | --- | --- |
-| `POST /api/provision` | Netlive 用户 JWT。gbrain 向 Substrate 请求 `/api/me/agents`，核对令牌中的 `surrogate_id` 与请求 `user_id`。桌面和云端都要求清单中的 `agentId` 精确匹配请求的 `cowork_id` | `provision_users` 按 `(business_user_id, cowork_id)` 唯一登记并分配稳定的 `slug`。每个 `device_id` 独立拥有 OAuth client 和 Gitolite 公钥 |
+| `POST /api/provision` | Netlive 用户 JWT。GBrain 通过 `/api/internal/auth/introspect` 同时验证令牌、用户 subject、工号与目标 Cowork 成员资格，身份同步使用同一鉴权流程 | `provision_users` 按 `(business_user_id, cowork_id)` 唯一登记并分配稳定的 `slug`。每个 `device_id` 独立拥有 OAuth client 和 Gitolite 公钥，重新开通在最终登记时收敛完整读权限 |
 | Git over SSH | Gitolite 根据设备公钥识别所属 `slug`，按仓路径授权 | `ws/<slug>/<wsid>` 的 `main` 保存工作区文件、会话发布页和项目背景 |
 | `POST /token`、`POST /mcp` | 设备凭据换取 gbrain 令牌。MCP 校验 source 写范围和 `federated_read` 读范围 | 工作区索引为 `ws-<slug>-<wsid>`。能力描述通过 MCP 写入 `cap-<slug>` |
-| `GET /api/provision/workspace-status` | 使用请求中的用户 JWT 再查同一授权清单，按令牌身份和目标 Cowork 查询索引 | 返回当前组合下指定工作区的 `sources.last_commit`，首次索引前可为 `null` |
+| `GET /api/provision/workspace-status` | 使用请求中的用户 JWT 查询 `/api/me/agents`，按令牌身份和目标 Cowork 查询索引 | 返回当前组合下指定工作区的 `sources.last_commit`，首次索引前可为 `null` |
 
 ## 从 Git 到可检索页面
 
