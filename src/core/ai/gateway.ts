@@ -29,6 +29,7 @@ import { installAiSdkWarningWriter } from './sdk-warnings.ts';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
 import { getRecipe, listRecipes } from './recipes/index.ts';
+import { createOllamaFetch } from './ollama-http.ts';
 import { createOpenAI } from '@ai-sdk/openai';
 import { createGoogleGenerativeAI } from '@ai-sdk/google';
 import { createAnthropic } from '@ai-sdk/anthropic';
@@ -420,7 +421,7 @@ export function applyOpenAICompatConfig(
       recipe.setup_hint,
     );
   }
-  return { baseURL, fetch: recipe.compat?.fetch };
+  return { baseURL, fetch: recipe.id === 'ollama' ? createOllamaFetch(cfg.env) : recipe.compat?.fetch };
 }
 
 /**
@@ -1309,16 +1310,17 @@ const nvidiaCompatFetch = (async (input: RequestInfo | URL, init?: RequestInit) 
   return fetch(input as any, baseInit);
 }) as unknown as typeof fetch;
 
-const openAICompatAsymmetricFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+const openAICompatAsymmetricFetch = (transport?: typeof fetch): typeof fetch => (async (input: RequestInfo | URL, init?: RequestInit) => {
+  const send = transport ?? fetch;
   const threadedInputType = __embedInputTypeStore.getStore();
-  if (threadedInputType === undefined) return fetch(input as any, init);
+  if (threadedInputType === undefined) return send(input as any, init);
   // Inject only on the string-URL + string-body shape the AI SDK actually
   // sends. A Request-shaped input may carry its body on the Request object
   // itself, where a rebuild would silently drop it — pass it through
   // untouched instead (unreachable via the SDK today; preserves the
   // byte-identical contract if it ever becomes reachable).
   if (typeof input !== 'string' && !(input instanceof URL)) {
-    return fetch(input as any, init);
+    return send(input as any, init);
   }
   let baseInit: RequestInit = init ?? {};
   if (baseInit.body && typeof baseInit.body === 'string') {
@@ -1335,7 +1337,7 @@ const openAICompatAsymmetricFetch = (async (input: RequestInfo | URL, init?: Req
       // Body wasn't JSON — pass through untouched.
     }
   }
-  return fetch(typeof input === 'string' ? input : input.toString(), baseInit);
+  return send(typeof input === 'string' ? input : input.toString(), baseInit);
 }) as unknown as typeof fetch;
 
 /**
@@ -1534,7 +1536,7 @@ function instantiateEmbedding(recipe: Recipe, modelId: string, cfg: AIGatewayCon
       // input_type was threaded, so symmetric deployments see zero wire
       // change.
       const fetchWrapper =
-        compat.fetch ??
+        recipe.id === 'ollama' ? openAICompatAsymmetricFetch(compat.fetch) : compat.fetch ??
         (recipe.id === 'voyage'
           ? voyageCompatFetch
 
@@ -1542,7 +1544,7 @@ function instantiateEmbedding(recipe: Recipe, modelId: string, cfg: AIGatewayCon
           ? nvidiaCompatFetch
           : recipe.id === 'perplexity'
           ? perplexityCompatFetch
-          : openAICompatAsymmetricFetch);
+          : openAICompatAsymmetricFetch());
       const client = createOpenAICompatible({
         name: recipe.id,
         baseURL: compat.baseURL,

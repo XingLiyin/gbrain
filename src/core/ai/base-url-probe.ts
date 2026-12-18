@@ -1,4 +1,5 @@
 import { resolveRecipe } from './model-resolver.ts';
+import { createOllamaFetch } from './ollama-http.ts';
 import type { AIGatewayConfig } from './types.ts';
 
 /** Which doctor failure triggered the sweep. Shapes wording and control-probe use. */
@@ -271,7 +272,7 @@ export async function maybeAttachVersionSuffixHint(
       baseURL,
       headers,
       V1_SUFFIX_CANDIDATES,
-      deps.fetchImpl ?? globalThis.fetch,
+      recipe.id === 'ollama' ? createOllamaFetch(cfg.env, deps.fetchImpl) : deps.fetchImpl ?? globalThis.fetch,
       2000,
       trigger,
     );

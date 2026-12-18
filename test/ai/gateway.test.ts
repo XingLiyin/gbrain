@@ -1,4 +1,7 @@
 import { describe, test, expect, beforeEach, afterAll } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import { createOllamaFetch } from '../../src/core/ai/ollama-http.ts';
+import { probeOpenAICompat } from '../../src/core/ai/probes.ts';
 import {
   configureGateway,
   resetGateway,
@@ -33,6 +36,35 @@ import { AIConfigError } from '../../src/core/ai/errors.ts';
 
 describe('gateway configuration', () => {
   beforeEach(() => resetGateway());
+
+  test('Ollama embedding and model probe accept internal HTTPS certificates by default', async () => {
+    const requests: string[] = [];
+    const server = Bun.serve({
+      hostname: '127.0.0.1', port: 0,
+      tls: {
+        cert: readFileSync(new URL('../fixtures/guarded-http-localhost.crt', import.meta.url)),
+        key: readFileSync(new URL('../fixtures/guarded-http-localhost.key', import.meta.url)),
+      },
+      fetch(req) {
+        requests.push(new URL(req.url).pathname);
+        if (req.method === 'GET') return Response.json({ object: 'list', data: [{ id: 'nomic-embed-text' }] });
+        return Response.json({ object: 'list', data: [{ object: 'embedding', index: 0,
+          embedding: new Array(768).fill(0.01) }], model: 'nomic-embed-text', usage: { prompt_tokens: 1, total_tokens: 1 } });
+      },
+    });
+    const base = `https://127.0.0.1:${server.port}/v1`;
+    try {
+      configureGateway({ embedding_model: 'ollama:nomic-embed-text', embedding_dimensions: 768,
+        base_urls: { ollama: base }, env: {} });
+      expect((await embed(['local fixture']))[0].length).toBe(768);
+      expect((await probeOpenAICompat(base, 1000, createOllamaFetch({}))).models).toEqual(['nomic-embed-text']);
+      expect((await probeOpenAICompat(base, 1000, createOllamaFetch({ OLLAMA_TLS_VERIFY: 'true' }))).reachable).toBe(false);
+      expect(requests).toEqual(['/v1/embeddings', '/v1/models']);
+    } finally {
+      server.stop(true);
+      resetGateway();
+    }
+  });
 
   test('configureGateway sets current models and dims', () => {
     configureGateway({

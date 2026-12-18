@@ -69,7 +69,7 @@ export function configuredIdentity(env: NodeJS.ProcessEnv = process.env): Lookup
   if (!base || !id || !file) throw new Error('Missing Substrate internal URL or service credentials');
   const secret = readFileSync(file, 'utf8').trim();
   if (!secret) throw new Error('Empty Substrate service secret');
-  const tls = resolveSubstrateTLS(base, { ...env, NLC_SUBSTRATE_TLS_VERIFY: 'true',
+  const tls = resolveSubstrateTLS(base, { ...env,
     NLC_SUBSTRATE_CA_FILE: base.startsWith('https:') ? env.NLC_SUBSTRATE_CA_FILE : '' });
   return substrateIdentity(base, id, secret, tls);
 }

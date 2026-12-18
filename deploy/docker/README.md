@@ -9,14 +9,14 @@
 | 配置项 | 谁访问谁 | 示例与用途 |
 | --- | --- | --- |
 | `NLC_SUBSTRATE_BASE_URL` | gbrain → Substrate | 例 `https://netlive.example.com/substrate`。接受部署根地址或以 `/api` 结尾的地址，保留部署路径前缀。 |
-| `NLC_SUBSTRATE_INTERNAL_URL` | gbrain → Substrate 内网入口 | 需要可达 `/api/platform/oauth/token` 和 `/api/internal/auth/introspect`。内部接口仅在私网开放。HTTPS 始终校验证书，可使用 `NLC_SUBSTRATE_CA_FILE`。 |
+| `NLC_SUBSTRATE_INTERNAL_URL` | gbrain → Substrate 内网入口 | 需要可达 `/api/platform/oauth/token` 和 `/api/internal/auth/introspect`。内部接口仅在私网开放。HTTPS 与业务入口共用 `NLC_SUBSTRATE_TLS_VERIFY`，默认 `false`。 |
 | `NLC_SUBSTRATE_CLIENT_ID` | gbrain 服务客户端 | 在 Substrate 注册允许 `auth.introspect` 的服务客户端，使用 client_credentials。 |
 | `GBRAIN_PUBLIC_URL` / `NLC_GBRAIN_URL` | Netlive 后端 → gbrain HTTPS 入口 | `https://brain.example.org`。前者由 gbrain 返回给客户端，后者在每个 Netlive 后端设置。反代将 `/api/provision`、`/api/provision/workspace-status`、`/token`、`/mcp` 原路径转发到 3001，并支持 MCP 流式响应 |
 | `GBRAIN_GITOLITE_PUBLIC_HOST` | Netlive 桌面和云端 → 对外 Git SSH 地址 | `git@brain.example.org`。填可达的主机名或 IPv4，可与 HTTPS、运维 SSH 共用服务器 IP。用户名可以写入，端口单独配置 |
 | `GBRAIN_GITOLITE_PUBLIC_PORT` | 对外 Git SSH 端口 | gbrain 默认公布 `2222`。Compose 用同一个值映射到容器 22，客户端按响应中的 `git_port` 连接 |
 | `GBRAIN_GITOLITE_HOST` | gbrain 容器内 → Gitolite | 同容器部署使用默认 `git@localhost`（22），用于开通写公钥和同步拉仓。服务端未设置对外主机时沿用此地址 |
 
-地端和云端后端均携带当前用户的业务 JWT 直接向 gbrain 开通。gbrain 须能访问 Substrate 的用户授权清单 `/api/me/agents`。地端和云端仍需信任 gbrain 入口的 TLS 证书。下文的开关仅影响 gbrain 访问 Substrate 的 HTTPS 请求。Netlive 的 MCP 客户端直接向已配置的 gbrain 地址换令牌。若另接依赖 OAuth discovery 的客户端，检查元数据中的 `issuer`；当前容器入口脚本没有把 `GBRAIN_PUBLIC_URL` 同时传给 `serve --public-url`，部署这类客户端时应给服务启动命令显式加上该参数。
+地端和云端后端均携带当前用户的业务 JWT 直接向 gbrain 开通。gbrain 须能访问 Substrate 的用户授权清单 `/api/me/agents`。Netlive 后端通过 `NLC_HTTP_SSL_VERIFY`（默认 `false`）控制访问 gbrain 入口的 TLS 校验。Netlive 的 MCP 客户端直接向已配置的 gbrain 地址换令牌。若另接依赖 OAuth discovery 的客户端，检查元数据中的 `issuer`；当前容器入口脚本没有把 `GBRAIN_PUBLIC_URL` 同时传给 `serve --public-url`，部署这类客户端时应给服务启动命令显式加上该参数。
 
 ### 设备身份和服务密钥
 
@@ -78,11 +78,11 @@ NLC_SUBSTRATE_INTERNAL_URL=https://substrate.internal.example.org
 NLC_SUBSTRATE_CLIENT_ID=gbrain
 ```
 
-在部署目录的交互式终端运行以下命令，需要 Python 3。确认管理地址正确且系统信任其证书。提示时粘贴系统管理员的令牌原文，省略 `Bearer ` 前缀。脚本先查重，再注册仅含 `auth.introspect` 权限的客户端。Substrate 只在注册响应中返回一次 `clientSecret`，脚本将它写入权限为 `0600` 的文件，终端只显示保存路径。
+在部署目录的交互式终端运行以下命令，需要 Python 3。确认管理地址正确，脚本按 `.env` 中的 `NLC_SUBSTRATE_TLS_VERIFY` 设置证书校验。提示时粘贴系统管理员的令牌原文，省略 `Bearer ` 前缀。脚本先查重，再注册仅含 `auth.introspect` 权限的客户端。Substrate 只在注册响应中返回一次 `clientSecret`，脚本将它写入权限为 `0600` 的文件，终端只显示保存路径。
 
 ```bash
 python3 - <<'PY'
-import getpass, http.client, json, os
+import getpass, http.client, json, os, ssl
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -91,6 +91,14 @@ env = dict(line.split("=", 1) for line in Path(".env").read_text().splitlines()
 base = urlsplit(env["NLC_SUBSTRATE_BASE_URL"].rstrip("/"))
 if base.scheme != "https" or not base.hostname or base.username or base.query or base.fragment:
     raise SystemExit("请检查 Substrate 管理入口 HTTPS 地址")
+verify = env.get("NLC_SUBSTRATE_TLS_VERIFY", "").strip() or "false"
+if verify not in ("true", "false"):
+    raise SystemExit("NLC_SUBSTRATE_TLS_VERIFY 只能是 true 或 false")
+if verify == "true":
+    ca = env.get("NLC_SUBSTRATE_CA_FILE", "").strip()
+    context = ssl.create_default_context(cafile="." + ca if ca else None)
+else:
+    context = ssl._create_unverified_context()
 path = base.path if base.path.endswith("/api") else base.path + "/api"
 path += "/admin/service-clients"
 client = env["NLC_SUBSTRATE_CLIENT_ID"]
@@ -101,7 +109,7 @@ token = getpass.getpass("Substrate 管理员令牌: ").strip()
 headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
 
 def request(method, body=None):
-    conn = http.client.HTTPSConnection(base.hostname, base.port, timeout=15)
+    conn = http.client.HTTPSConnection(base.hostname, base.port, timeout=15, context=context)
     try:
         conn.request(method, path, body, headers)
         response = conn.getresponse()
@@ -130,10 +138,11 @@ PY
 
 ### 内网 TLS、DNS 与模型
 
-- 新包复制 `.env.example` 后，`NLC_SUBSTRATE_TLS_VERIFY=false` 会跳过业务入口的证书链及主机名校验，启动时记录 `substrate_tls_verification_disabled`。上面的管理员注册脚本和 GBrain 内网 HTTPS 请求始终校验证书。内网入口使用企业 CA 时，按下文配置 `NLC_SUBSTRATE_CA_FILE`。
-- **仅限可信内网。** 此设置保留 HTTPS 加密，但无法确认对方身份。能劫持连接的人可以获取用户或管理员 JWT、伪造授权结果。Ollama 和客户端访问 gbrain 的证书校验不受影响。
-- **已有环境升级**时保留原 `.env`、密钥和数据目录。导入新镜像并更新部署文件后，在原 `.env` 增加 `NLC_SUBSTRATE_TLS_VERIFY=false`，再执行 `bash deploy.sh recreate`。Compose 部署按下文重新预检并执行 `docker compose up -d --pull never`。仅重启旧容器不会加载新配置。
-- **恢复校验**时设为 `true` 并重建容器。未设置开关时也会校验。使用证书覆盖的 HTTPS 域名。公共 CA 留空即可。使用企业 CA 时，执行 `install -d -m 0755 certs` 和 `install -m 0644 "$APPROVED_CA" certs/internal-root-ca.crt`，再设置 `NLC_SUBSTRATE_CA_FILE=/certs/internal-root-ca.crt`。支持多个 PEM CA 证书，目录中不要放私钥。
+- `NLC_SUBSTRATE_TLS_VERIFY=false` 是默认值，业务入口、内网服务令牌和身份回查、管理员注册与回查均跳过证书链及主机名校验。GBrain 启动时记录 `substrate_tls_verification_disabled`。该设置下无需配置 CA。
+- **仅限可信内网。** 此设置保留 HTTPS 加密，但无法确认对方身份。能劫持连接的人可以获取用户或管理员 JWT、伪造授权结果。
+- `OLLAMA_TLS_VERIFY=false` 是默认值，Ollama 模型探测、Embedding 和对话请求使用该设置。设为 `true` 可恢复证书链和主机名校验。Netlive 地端及云端的 GBrain 访问和云端 GBrain 工作区镜像请求使用宿主的 `NLC_HTTP_SSL_VERIFY`，默认 `false`。
+- **已有环境升级**时保留原 `.env`、密钥和数据目录。导入新镜像并更新部署文件后，确认原 `.env` 中的 `NLC_SUBSTRATE_TLS_VERIFY` 为 `false` 或未设置，再执行 `bash deploy.sh recreate`。Compose 部署按下文重新预检并执行 `docker compose up -d --pull never`。仅重启旧容器不会加载新配置。
+- **恢复校验**时设为 `true` 并重建容器。使用证书覆盖的 HTTPS 域名。公共 CA 留空即可。使用企业 CA 时，执行 `install -d -m 0755 certs` 和 `install -m 0644 "$APPROVED_CA" certs/internal-root-ca.crt`，再设置 `NLC_SUBSTRATE_CA_FILE=/certs/internal-root-ca.crt`。支持多个 PEM CA 证书，目录中不要放私钥。
 - 用 `getent hosts` 分别验证 Substrate 和 Ollama 域名。若需固定内网 DNS，填写 `GBRAIN_DNS_1` 和 `GBRAIN_DNS_2`。下方脚本支持单个 DNS。Compose 使用双 DNS 覆盖文件。更改后须重建容器。
 - Ollama 地址示例为 `http://ollama.example.org:11434/v1`，模型名应与 `/api/tags` 返回值匹配。新包示例用 `NETLIVE_RERANKER_ENABLED=false` 关闭外部重排序。设为 `true` 需另配可用的重排序服务。旧部署未配置时默认 `preserve`，保留数据库原设置。显式 true/false 在每次启动时写入 gbrain 配置。
 - 默认 `GBRAIN_HTTP_BIND=127.0.0.1`。需要 IP 直连时可指定服务器内网 IPv4，并同步设置外部 URL 和网络访问范围。HTTP 会明文传递 JWT 和 OAuth 凭据。建议在前端部署 HTTPS 反代，地端和云端分别配置信任。Substrate 的出站 CA 设置不负责此段连接。

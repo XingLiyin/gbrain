@@ -3,6 +3,8 @@
  * to auto-detect ready endpoints before prompting the user.
  */
 
+import { createOllamaFetch } from './ollama-http.ts';
+
 export interface ProbeResult {
   reachable: boolean;
   models_endpoint_valid?: boolean;
@@ -18,11 +20,11 @@ export interface ProbeResult {
  * port-open is insufficient — a broken daemon can accept connections but
  * serve garbage. We validate the response is JSON with the expected shape.
  */
-export async function probeOpenAICompat(baseUrl: string, timeoutMs: number = 1000): Promise<ProbeResult> {
+export async function probeOpenAICompat(baseUrl: string, timeoutMs: number = 1000, request = fetch): Promise<ProbeResult> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await fetch(new URL('/v1/models', baseUrl).toString(), {
+    const res = await request(new URL('/v1/models', baseUrl).toString(), {
       signal: controller.signal,
       headers: { accept: 'application/json' },
     });
@@ -53,7 +55,7 @@ export async function probeOpenAICompat(baseUrl: string, timeoutMs: number = 100
 
 export async function probeOllama(): Promise<ProbeResult> {
   const url = process.env.OLLAMA_BASE_URL ?? 'http://localhost:11434/v1';
-  return probeOpenAICompat(url);
+  return probeOpenAICompat(url, 1000, createOllamaFetch());
 }
 
 export async function probeLMStudio(): Promise<ProbeResult> {

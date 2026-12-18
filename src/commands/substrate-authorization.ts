@@ -43,11 +43,12 @@ export type SubstrateTLS = { rejectUnauthorized: false } | { rejectUnauthorized:
 
 /** Only pass these options to Substrate requests. Never change the process-wide TLS policy. */
 export function resolveSubstrateTLS(base: string, env: NodeJS.ProcessEnv = process.env): SubstrateTLS | undefined {
-  const verify = env.NLC_SUBSTRATE_TLS_VERIFY?.trim() || 'true';
+  const verify = env.NLC_SUBSTRATE_TLS_VERIFY?.trim() || 'false';
   if (verify !== 'true' && verify !== 'false') {
     throw new RangeError('NLC_SUBSTRATE_TLS_VERIFY must be true or false');
   }
-  if (verify === 'false' && base.startsWith('https://')) {
+  if (verify === 'false') {
+    if (!base.startsWith('https://')) return;
     console.warn(JSON.stringify({ event: 'substrate_tls_verification_disabled' }));
     return { rejectUnauthorized: false };
   }

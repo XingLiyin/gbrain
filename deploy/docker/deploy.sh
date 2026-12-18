@@ -41,7 +41,7 @@ esac
 [[ -f .env ]] || die '请先按 README 配置 .env'
 unset GBRAIN_HTTP_BIND GBRAIN_HTTP_PORT GBRAIN_GITOLITE_PUBLIC_PORT GBRAIN_EMBEDDING_MODEL \
   GBRAIN_EMBEDDING_DIMENSIONS GBRAIN_CATALOG_TEAM_SOURCE GBRAIN_CATALOG_GENERAL_SOURCE GBRAIN_CATALOG_COWORK_SOURCES NETLIVE_RERANKER_ENABLED \
-  GBRAIN_DNS_1 GBRAIN_DNS_2 NLC_SUBSTRATE_TLS_VERIFY NLC_SUBSTRATE_CA_FILE
+  GBRAIN_DNS_1 GBRAIN_DNS_2 NLC_SUBSTRATE_TLS_VERIFY NLC_SUBSTRATE_CA_FILE OLLAMA_TLS_VERIFY
 declare -A seen=()
 while IFS= read -r line || [[ -n "$line" ]]; do
   line=${line%$'\r'}
@@ -50,7 +50,7 @@ while IFS= read -r line || [[ -n "$line" ]]; do
   key=${BASH_REMATCH[1]}
   value=${BASH_REMATCH[2]}
   case "$key" in
-    NLC_SUBSTRATE_INTERNAL_URL|NLC_SUBSTRATE_CLIENT_ID) ;;
+    NLC_SUBSTRATE_INTERNAL_URL|NLC_SUBSTRATE_CLIENT_ID|OLLAMA_TLS_VERIFY) ;;
     GBRAIN_COWORK_AUTHORITY_URL) die '旧变量 GBRAIN_COWORK_AUTHORITY_URL 已停用，请配置 NLC_SUBSTRATE_BASE_URL' ;;
     POSTGRES_PASSWORD|GBRAIN_PUBLIC_URL|GBRAIN_HTTP_BIND|GBRAIN_HTTP_PORT|GBRAIN_GITOLITE_PUBLIC_HOST|GBRAIN_GITOLITE_PUBLIC_PORT|NLC_SUBSTRATE_BASE_URL|NLC_SUBSTRATE_TLS_VERIFY|NLC_SUBSTRATE_CA_FILE|OLLAMA_BASE_URL|GBRAIN_EMBEDDING_MODEL|GBRAIN_EMBEDDING_DIMENSIONS|GBRAIN_CATALOG_TEAM_SOURCE|GBRAIN_CATALOG_GENERAL_SOURCE|GBRAIN_CATALOG_COWORK_SOURCES|NETLIVE_RERANKER_ENABLED|GBRAIN_DNS_1|GBRAIN_DNS_2) ;;
     *) die "未支持的 .env 配置项 $key" ;;
@@ -89,13 +89,15 @@ for ip in "${GBRAIN_DNS_1:-}" "${GBRAIN_DNS_2:-}"; do
   [[ -z "$ip" ]] || dns+=(--dns "$ip")
 done
 if ! grep -Eq '^[[:space:]]*nameserver[[:space:]]+' /etc/resolv.conf; then warn '宿主机没有 nameserver，请确认容器 DNS'; fi
-export NLC_SUBSTRATE_TLS_VERIFY=${NLC_SUBSTRATE_TLS_VERIFY:-true}
+export NLC_SUBSTRATE_TLS_VERIFY=${NLC_SUBSTRATE_TLS_VERIFY:-false}
 [[ "$NLC_SUBSTRATE_TLS_VERIFY" =~ ^(true|false)$ ]] || die 'NLC_SUBSTRATE_TLS_VERIFY 只能是 true 或 false'
+export OLLAMA_TLS_VERIFY=${OLLAMA_TLS_VERIFY:-false}
+[[ "$OLLAMA_TLS_VERIFY" =~ ^(true|false)$ ]] || die 'OLLAMA_TLS_VERIFY 只能是 true 或 false'
 substrate_args=(-e NLC_SUBSTRATE_BASE_URL -e NLC_SUBSTRATE_TLS_VERIFY -e NLC_SUBSTRATE_CA_FILE)
-if [[ "$NLC_SUBSTRATE_TLS_VERIFY" == false && "$NLC_SUBSTRATE_BASE_URL" == https://* ]]; then
+if [[ "$NLC_SUBSTRATE_TLS_VERIFY" == false && ( "$NLC_SUBSTRATE_BASE_URL" == https://* || "$NLC_SUBSTRATE_INTERNAL_URL" == https://* ) ]]; then
   warn '已跳过 Substrate HTTPS 证书及主机名校验，仅限可信内网'
 fi
-if [[ -n "${NLC_SUBSTRATE_CA_FILE:-}" && ( "$NLC_SUBSTRATE_TLS_VERIFY" == true || "$NLC_SUBSTRATE_INTERNAL_URL" == https://* ) ]]; then
+if [[ -n "${NLC_SUBSTRATE_CA_FILE:-}" && "$NLC_SUBSTRATE_TLS_VERIFY" == true ]]; then
   [[ "$NLC_SUBSTRATE_CA_FILE" =~ ^/certs/[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$ && -s ".$NLC_SUBSTRATE_CA_FILE" ]] || die '请将 CA 放入 certs 并填写 /certs/文件名'
   [[ "$NLC_SUBSTRATE_BASE_URL" == https://* ]] || die '配置 CA 时必须使用 HTTPS'
   substrate_args+=(-v "$root/certs:/certs:ro")
@@ -171,7 +173,7 @@ else
 fi
 
 # Test DNS, TLS and Ollama on a user-defined network before stopping anything.
-probe_args=("${substrate_args[@]}" -e OLLAMA_BASE_URL -e GBRAIN_EMBEDDING_MODEL)
+probe_args=("${substrate_args[@]}" -e OLLAMA_BASE_URL -e OLLAMA_TLS_VERIFY -e GBRAIN_EMBEDDING_MODEL)
 docker run --rm --pull=never --network "$network" "${dns[@]}" --user gbrain --entrypoint gbrain \
   "${probe_args[@]}" "$app_image" netlive-check
 

@@ -1,5 +1,6 @@
 import { networkFailure, requestGrants, resolveSubstrateBaseUrl, resolveSubstrateTLS } from '../../commands/substrate-authorization.ts';
 import { setCliExitVerdict } from '../../core/cli-force-exit.ts';
+import { createOllamaFetch } from '../../core/ai/ollama-http.ts';
 
 /** Runs in the same binary and as the same user as serve. No DB, JWT or device enrollment. */
 export async function run(args: string[]): Promise<void> {
@@ -37,7 +38,7 @@ export async function run(args: string[]): Promise<void> {
   if (!model.startsWith('ollama:')) return;
   if (!ollama) return report('ollama', false, 'missing_url');
   try {
-    const response = await fetch(ollama + '/api/tags', { redirect: 'error', signal: AbortSignal.timeout(5000) });
+    const response = await createOllamaFetch()(ollama + '/api/tags', { redirect: 'error', signal: AbortSignal.timeout(5000) });
     if (!response.ok) {
       await response.body?.cancel();
       return report('ollama', false, 'upstream_http', response.status);

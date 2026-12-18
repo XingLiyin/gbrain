@@ -4,7 +4,7 @@
 
 ## 启用
 
-1. 使用包含当前服务端代码、入口脚本和种子 ACL 的镜像。按部署 README 配置 `NLC_SUBSTRATE_BASE_URL`、可选的 `NLC_SUBSTRATE_CA_FILE`、`GBRAIN_GITOLITE_PUBLIC_HOST=git@brain.example.org` 和对外 SSH 端口。建议为管理员回查设置 `NLC_SUBSTRATE_TLS_VERIFY=true` 并使用 HTTPS。离线模板中的 `false` 会跳过对 Substrate 的身份验证，连接被劫持时可能泄露管理员令牌或接受伪造的管理员权限。确认 GBrain 进程可以读取 SSH 主机公钥。
+1. 使用包含当前服务端代码、入口脚本和种子 ACL 的镜像。按部署 README 配置 `NLC_SUBSTRATE_BASE_URL`、可选的 `NLC_SUBSTRATE_CA_FILE`、`GBRAIN_GITOLITE_PUBLIC_HOST=git@brain.example.org` 和对外 SSH 端口。管理员回查与其他 Substrate 请求共用 `NLC_SUBSTRATE_TLS_VERIFY`，默认 `false` 会跳过对 Substrate 的 TLS 身份验证，连接被劫持时可能泄露管理员令牌或接受伪造的管理员权限。设为 `true` 可恢复所有 Substrate HTTPS 请求的证书校验。确认 GBrain 进程可以读取 SSH 主机公钥。
 2. 在部署目录执行 `touch bootstrap/cowork-ssh.enabled`，然后启动或重启 GBrain。Compose 和 deploy.sh 都将该目录只读挂载为 `/bootstrap`。该标志同时启用通用仓和领域仓开通。反向代理须允许下述 POST 路径并传递 Authorization。删除标志文件并重启只会关闭新开通，已有授权仍有效。
 3. 在 Netlive 仓库根目录执行下表中对应的命令，按提示输入 Substrate 登录令牌。去掉 `--apply` 可预览。记录申请人、仓库和返回的授权标识，供撤权使用。
 

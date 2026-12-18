@@ -1,13 +1,53 @@
 import { expect, spyOn, test } from 'bun:test';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { authorizeSubstrateCowork, networkFailure, resolveSubstrateTLS, substrateCA } from '../src/commands/substrate-authorization.ts';
+import { configuredIdentity } from '../src/commands/substrate-identity.ts';
 
-test('Substrate TLS defaults to strict and rejects invalid settings', () => {
+test('Substrate TLS defaults to bypass and rejects invalid settings', () => {
   const base = 'https://example.invalid';
-  expect(resolveSubstrateTLS(base, {})).toEqual({ rejectUnauthorized: true });
+  expect(resolveSubstrateTLS(base, {})).toEqual({ rejectUnauthorized: false });
+  expect(resolveSubstrateTLS(base, { NLC_SUBSTRATE_TLS_VERIFY: 'true' })).toEqual({ rejectUnauthorized: true });
   expect(resolveSubstrateTLS('http://example.invalid', {})).toBeUndefined();
+  expect(resolveSubstrateTLS('http://example.invalid', { NLC_SUBSTRATE_TLS_VERIFY: 'false',
+    NLC_SUBSTRATE_CA_FILE: '/unused' })).toBeUndefined();
   expect(() => resolveSubstrateTLS(base, { NLC_SUBSTRATE_TLS_VERIFY: 'flase' })).toThrow('must be true or false');
   expect(() => resolveSubstrateTLS(base, { NLC_SUBSTRATE_TLS_VERIFY: 'true',
     NLC_SUBSTRATE_CA_FILE: 'missing-netlive-file.pem' })).toThrow('readable PEM');
+});
+
+test('configured identity uses the same TLS setting for service tokens and introspection', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'netlive-substrate-'));
+  const secretFile = join(dir, 'secret');
+  const env = {
+    NLC_SUBSTRATE_INTERNAL_URL: 'https://internal.example.invalid',
+    NLC_SUBSTRATE_CLIENT_ID: 'gbrain',
+    NLC_SUBSTRATE_CLIENT_SECRET_FILE: secretFile,
+  };
+  const sent: { url: string; init?: RequestInit }[] = [];
+  const request = spyOn(globalThis, 'fetch').mockImplementation((async (url: string, init?: RequestInit) => {
+    sent.push({ url, init });
+    if (url.endsWith('/oauth/token')) return Response.json({ access_token: 'service', expires_in: 600 });
+    return Response.json({ active: true, user: { subject: 'subject', username: '00123' },
+      domains: [{ coworkId: 'cowork', member: true }] });
+  }) as typeof fetch);
+  try {
+    writeFileSync(secretFile, 'fixture');
+    for (const verify of [undefined, 'false', 'true']) {
+      sent.length = 0;
+      const lookup = configuredIdentity({ ...env, NLC_SUBSTRATE_TLS_VERIFY: verify,
+        NLC_SUBSTRATE_CA_FILE: verify === 'true' ? '' : join(dir, 'missing-ca.pem') });
+      expect(await lookup('user-token', 'subject', 'cowork')).toEqual({ status: 200, username: '00123' });
+      expect(sent.map(call => new URL(call.url).pathname)).toEqual(['/api/platform/oauth/token', '/api/internal/auth/introspect']);
+      for (const call of sent) {
+        expect(call.init).toMatchObject({ tls: { rejectUnauthorized: verify === 'true' }, redirect: 'error' });
+      }
+    }
+  } finally {
+    request.mockRestore();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('explicit bypass skips CA loading but preserves redirect and authorization checks', async () => {

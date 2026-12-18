@@ -343,6 +343,7 @@ export const CWD_DOTENV_PROTECTED_TOOLCHAIN_KEYS: readonly string[] = [
   'OPENROUTER_BASE_URL',
   'LITELLM_BASE_URL',
   'OLLAMA_BASE_URL',
+  'OLLAMA_TLS_VERIFY',             // controls certificate validation for the Ollama provider
   'LMSTUDIO_BASE_URL',
   'LLAMA_SERVER_BASE_URL',
   'LLAMA_SERVER_RERANKER_BASE_URL',

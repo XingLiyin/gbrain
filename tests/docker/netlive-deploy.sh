@@ -34,6 +34,7 @@ case "$1 ${2:-}" in
   'run --rm')
     if [[ "$*" == *netlive-check* ]]; then
       [[ "$NLC_SUBSTRATE_TLS_VERIFY" == "${EXPECTED_VERIFY:-false}" ]] || exit 1
+      [[ "$OLLAMA_TLS_VERIFY" == "${EXPECTED_OLLAMA_VERIFY:-false}" ]] || exit 1
       [[ "$NLC_SUBSTRATE_BASE_URL" == https://netlive.example.org/substrate && ! -e offline ]] || exit 1
     fi ;;
 esac
@@ -62,19 +63,29 @@ grep -q -- '--network-alias db' calls
 grep -q -- '-e NLC_SUBSTRATE_CA_FILE' calls
 grep -q -- '-e NLC_SUBSTRATE_INTERNAL_URL -e NLC_SUBSTRATE_CLIENT_ID' calls
 [[ $(grep -c -- '-e NLC_SUBSTRATE_TLS_VERIFY' calls) -ge 3 ]]
+[[ $(grep -c -- '-e OLLAMA_TLS_VERIFY' calls) -ge 3 ]]
+sed -i 's/^OLLAMA_TLS_VERIFY=.*/OLLAMA_TLS_VERIFY=true/' .env
+EXPECTED_OLLAMA_VERIFY=true bash deploy.sh check
+sed -i 's/^OLLAMA_TLS_VERIFY=.*/OLLAMA_TLS_VERIFY=typo/' .env
+if bash deploy.sh check; then exit 1; fi
+sed -i '/^OLLAMA_TLS_VERIFY=/d' .env
 if grep -q '/certs:ro' calls; then exit 1; fi
 sed -i 's|^NLC_SUBSTRATE_CA_FILE=.*|NLC_SUBSTRATE_CA_FILE=/certs/ca.crt|' .env
-# Introspection always verifies internal HTTPS even if legacy grant requests skip verification.
-if bash deploy.sh check; then exit 1; fi
+# Both the business and internal endpoints ignore a missing CA when verification is disabled.
+bash deploy.sh check
+if grep -q '/certs:ro' calls; then exit 1; fi
 sed -i 's/^NLC_SUBSTRATE_TLS_VERIFY=.*/NLC_SUBSTRATE_TLS_VERIFY=typo/' .env
 if bash deploy.sh check; then exit 1; fi
 sed -i '/^NLC_SUBSTRATE_TLS_VERIFY=/d' .env
+bash deploy.sh check
+if grep -q '/certs:ro' calls; then exit 1; fi
+echo 'NLC_SUBSTRATE_TLS_VERIFY=true' >> .env
 if EXPECTED_VERIFY=true bash deploy.sh check; then exit 1; fi
 mkdir certs
 echo fixture >certs/ca.crt
 EXPECTED_VERIFY=true bash deploy.sh check
 grep -q '/certs:ro' calls
-echo 'NLC_SUBSTRATE_TLS_VERIFY=false' >> .env
+sed -i 's/^NLC_SUBSTRATE_TLS_VERIFY=.*/NLC_SUBSTRATE_TLS_VERIFY=false/' .env
 grep -q -- '-e GBRAIN_CATALOG_TEAM_SOURCE' calls
 if grep -Eq 'testsecret|docker0|--pull=always' calls; then exit 1; fi
 touch data/pgdata/existing

@@ -26,7 +26,7 @@ if [ -n "${NLC_SUBSTRATE_BASE_URL:-}" ]; then
     install -m 600 -o gbrain -g gbrain /bootstrap/substrate-client.secret "$NLC_SUBSTRATE_CLIENT_SECRET_FILE" ||
     die "缺少有效的 bootstrap/substrate-client.secret"
 fi
-if [ -n "${NLC_SUBSTRATE_CA_FILE:-}" ] && { [ "${NLC_SUBSTRATE_TLS_VERIFY:-true}" != false ] || [[ ${NLC_SUBSTRATE_INTERNAL_URL:-} == https://* ]]; }; then
+if [ -n "${NLC_SUBSTRATE_CA_FILE:-}" ] && [ "${NLC_SUBSTRATE_TLS_VERIFY:-false}" = true ]; then
   su --whitelist-environment=NLC_SUBSTRATE_CA_FILE - gbrain -c 'test -r "$NLC_SUBSTRATE_CA_FILE" && test -s "$NLC_SUBSTRATE_CA_FILE"' ||
     die "gbrain 无法读取 NLC_SUBSTRATE_CA_FILE，请检查挂载和父目录权限"
 fi
@@ -196,6 +196,7 @@ su --whitelist-environment=GBRAIN_GITOLITE_PUBLIC_HOST,GBRAIN_GITOLITE_PUBLIC_PO
   GBRAIN_SERVER_HOST_KEY='${GBRAIN_SERVER_HOST_KEY:-/etc/ssh/ssh_host_ed25519_key.pub}' \
   GBRAIN_DEVICE_STALE_DAYS='${GBRAIN_DEVICE_STALE_DAYS:-}' \
   OLLAMA_BASE_URL='${OLLAMA_BASE_URL:-}' \
+  OLLAMA_TLS_VERIFY='${OLLAMA_TLS_VERIFY:-false}' \
   OLLAMA_API_KEY='${OLLAMA_API_KEY:-ollama}' \
   gbrain serve --http --port 3001 --bind 0.0.0.0" &
 SERVE_PID=$!
@@ -209,6 +210,7 @@ su --whitelist-environment=GBRAIN_CATALOG_TEAM_SOURCE,GBRAIN_CATALOG_GENERAL_SOU
   GBRAIN_GITOLITE_ADMIN_DIR='${GBRAIN_GITOLITE_ADMIN_DIR:-$GBRAIN_HOME/gitolite-admin}' \
   GBRAIN_DEVICE_STALE_DAYS='${GBRAIN_DEVICE_STALE_DAYS:-}' \
   OLLAMA_BASE_URL='${OLLAMA_BASE_URL:-}' \
+  OLLAMA_TLS_VERIFY='${OLLAMA_TLS_VERIFY:-false}' \
   OLLAMA_API_KEY='${OLLAMA_API_KEY:-ollama}' \
   /usr/local/bin/pull-sync.sh" &
 
