@@ -1,6 +1,8 @@
 import type { Express, Request, Response as ExpressResponse } from 'express';
 import { authorizeSubstrateCowork, authorizeSubstrateUser, type CoworkAuthorization, type SubstrateTLS } from './substrate-authorization.ts';
 import type { GeneralRequest } from './general-catalog.ts';
+import { IdentityConflict, type SyncDevice } from './catalog-access.ts';
+import type { LookupIdentity } from './substrate-identity.ts';
 import express from 'express';
 import { catalogGrants, type CatalogSources } from './catalog-sources.ts';
 import rateLimit from 'express-rate-limit';
@@ -74,8 +76,9 @@ export interface ProvisionRouteDeps {
   authorizationTimeoutMs?: number;
   registry: {
     indexedWorkspace(userId: string, coworkId: string, wsid: string): Promise<string | null>;
-    resolveCoworkSlug(userId: string, coworkId: string, username: string): Promise<string>;
   };
+  lookupIdentity: LookupIdentity;
+  syncIdentity(user: string, cowork: string, username: string, device?: SyncDevice): Promise<string>;
   catalogs?: CatalogSources;
   browseGeneral?: (request: GeneralRequest) => Promise<unknown>;
   catalogAccess?: (userId: string, coworkId: string, deviceId: string, fingerprint: string)
@@ -136,13 +139,32 @@ async function handleProvisionRequest(req: Request, res: ExpressResponse, deps: 
         ...(route.general ? { version: 2, cowork_source_id: route.team, general_source_id: route.general } : {}) } });
     return;
   }
-  if (req.body?.mode !== undefined) { res.sendStatus(400); return; }
-  const validation = validateProvisionBody(req.body);
+  const sync = req.body?.mode === 'identity_sync';
+  if ((!sync && req.body?.mode !== undefined) || (sync && req.body.pubkey !== undefined)) {
+    res.sendStatus(400); return;
+  }
+  const validation = validateProvisionBody(sync
+    ? { device_id: req.body.device_id, pubkey: req.body.device_pubkey } : req.body);
   if (!validation.ok) {
     res.status(400).json({ error: 'invalid_request', error_description: validation.error });
     return;
   }
   const { pubkey, deviceId, deviceName } = validation.value;
+  const identity = await deps.lookupIdentity(req.headers.authorization!.slice(7), userId, coworkId);
+  if (identity.status !== 200) { deny(res, identity); return; }
+  let slug: string;
+  try {
+    slug = await deps.syncIdentity(userId, coworkId, identity.username, sync
+      ? { id: deviceId, fingerprint: createHash('sha256').update(pubkey).digest('hex') } : undefined);
+  } catch (error) {
+    if (!(error instanceof IdentityConflict)) throw error;
+    res.status(409).json({ error: 'identity_conflict' });
+    return;
+  }
+  if (sync) {
+    res.json({ user_id: userId, cowork_id: coworkId });
+    return;
+  }
 
   // runProvisionCore reads the pubkey from a file path (shared shape with the
   // `gbrain provision` CLI, which takes --pubkey <file>). The HTTP body carries
@@ -152,8 +174,6 @@ async function handleProvisionRequest(req: Request, res: ExpressResponse, deps: 
   const pubkeyPath = join(tmpDir, 'key.pub');
   try {
     writeFileSync(pubkeyPath, pubkey + '\n');
-
-    const slug = await deps.registry.resolveCoworkSlug(userId, coworkId, userId);
 
     const report = await runProvisionCore(
       {

@@ -11,6 +11,8 @@ import {
 } from '../src/commands/provision-endpoint.ts';
 import { authorizeSubstrateCowork, resolveSubstrateBaseUrl } from '../src/commands/substrate-authorization.ts';
 import { createHash, createHmac } from 'node:crypto';
+import { substrateIdentity } from '../src/commands/substrate-identity.ts';
+import { IdentityConflict } from '../src/commands/catalog-access.ts';
 import type {
   ProvisionClientOps,
   ProvisionSourceOps,
@@ -130,7 +132,6 @@ function stubOps() {
     },
   };
   const registry = {
-    resolveCoworkSlug: async () => 'scope1',
     indexedWorkspace: async () => null,
   };
   return { clientOps, sourceOps, registryOps, registry, registered, rescoped, rotated, devices };
@@ -144,6 +145,8 @@ function buildApp(root: string, deps: Partial<ProvisionRouteDeps> & { bare: stri
     fetchImpl: deps.fetchImpl,
     authorizationTimeoutMs: deps.authorizationTimeoutMs ?? 500,
     registry: deps.registry ?? st.registry,
+    lookupIdentity: deps.lookupIdentity ?? (async () => ({ status: 200, username: '001234' })),
+    syncIdentity: deps.syncIdentity ?? (async () => 'scope1'),
     catalogAccess: deps.catalogAccess,
     catalogs: deps.catalogs,
     browseGeneral: deps.browseGeneral,
@@ -173,6 +176,68 @@ async function listen(app: express.Express): Promise<string> {
     httpServers.push(server);
   });
 }
+
+test('identity sync verifies the subject and device without rotating secrets or enrolling', async () => {
+  const calls: unknown[] = [];
+  const root = tempDir('gbrain-sync-');
+  const { app, st } = buildApp(root, { bare: '', substrateBaseUrl: fakeSubstrate(),
+    lookupIdentity: async (token, user, cowork) => {
+      calls.push([token, user, cowork]);
+      return { status: 200, username: '00123' };
+    },
+    syncIdentity: async (user, cowork, username, device) => {
+      if (device?.id !== 'pc') throw new IdentityConflict();
+      calls.push([user, cowork, username, device.fingerprint]);
+      return 'scope1';
+    },
+  });
+  const url = await listen(app);
+  const sync = (device_id: string, user_id = 'alice') => fetch(url + '/api/provision', {
+    method: 'POST', headers: { authorization: BEARER, 'content-type': 'application/json' },
+    body: JSON.stringify({ ...scope, mode: 'identity_sync', device_id, device_pubkey: PUBKEY, user_id,
+      username: 'spoofed', member_id: 'admin' }),
+  });
+  expect((await sync('pc', 'someone')).status).toBe(403);
+  expect(calls).toHaveLength(0);
+  expect(await (await sync('pc')).json()).toEqual(scope);
+  expect(calls).toEqual([[GOOD, 'alice', 'mobile'],
+    ['alice', 'mobile', '00123', createHash('sha256').update(PUBKEY).digest('hex')]]);
+  expect((await sync('retired')).status).toBe(409);
+  expect([...st.rotated, ...st.rescoped, ...st.registered, ...st.devices]).toEqual([]);
+});
+
+test('introspection caches service tokens only and rejects untrusted or incomplete identities', async () => {
+  let issued = 0;
+  const body = { active: true, user: { subject: 's1', username: '00123' },
+    domains: [{ coworkId: 'dev', member: true, cloud: false }] };
+  const lookup = substrateIdentity('https://internal', 'brain', 'secret', undefined,
+    (async (url: string, init: RequestInit) => {
+      if (url.endsWith('/oauth/token')) {
+        expect(String(init.body)).toBe('grant_type=client_credentials&client_id=brain&client_secret=secret');
+        return Response.json({ access_token: 'service-' + ++issued, expires_in: 600 });
+      }
+      expect(url).toBe('https://internal/api/internal/auth/introspect');
+      expect(new Headers(init.headers).get('Authorization')).toBe('Bearer service-' + issued);
+      expect(JSON.parse(String(init.body))).toEqual({ userToken: GOOD });
+      return issued === 1 ? new Response(null, { status: 401 }) : Response.json(body);
+    }) as typeof fetch);
+  expect(await lookup(GOOD, 's1', 'dev')).toEqual({ status: 200, username: '00123' });
+  body.user.username = 'New123';
+  expect(await lookup(GOOD, 's1', 'dev')).toEqual({ status: 200, username: 'new123' });
+  expect((await lookup(GOOD, 's2', 'dev')).status).toBe(403);
+  expect((await lookup(GOOD, 's1', 'ops')).status).toBe(403);
+  body.domains[0].member = false;
+  expect((await lookup(GOOD, 's1', 'dev')).status).toBe(403);
+  body.domains[0].cloud = true;
+  expect((await lookup(GOOD, 's1', 'dev')).status).toBe(200);
+  for (const value of ['s1', '', 'user#', 'a'.repeat(61)]) {
+    body.user.username = value;
+    expect((await lookup(GOOD, 's1', 'dev')).status).toBe(403);
+  }
+  body.active = false;
+  expect((await lookup(GOOD, 's1', 'dev')).status).toBe(401);
+  expect(issued).toBe(2);
+});
 
 test('catalog v2 routes and fixed general browsing without Cowork membership', async () => {
   const root = tempDir('general-test-');
@@ -489,8 +554,8 @@ test('provision and index status enforce the same scope before registry access',
   const root = tempDir('gbrain-provep-');
   const lookups: string[][] = [];
   const { app } = buildApp(root, { bare: bareAdminRepo(root), substrateBaseUrl: fakeSubstrate(),
+    syncIdentity: async (u, c) => { lookups.push([u, c]); return 'scope1'; },
     registry: {
-      resolveCoworkSlug: async (u, c) => { lookups.push([u, c]); return 'scope1'; },
       indexedWorkspace: async (u, c, ws) => { lookups.push([u, c, ws]); return 'commit'; },
     },
   });

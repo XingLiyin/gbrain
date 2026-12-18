@@ -1,6 +1,8 @@
 import { homedir } from 'node:os';
 import { join as pathJoin } from 'node:path';
 import { registerProvisionRoute } from './provision-endpoint.ts';
+import { bindCatalogMember, syncCatalogIdentity } from './catalog-access.ts';
+import { configuredIdentity } from './substrate-identity.ts';
 import { catalogSources, type CatalogSources } from './catalog-sources.ts';
 import { generalCatalog } from './general-catalog.ts';
 import { resolveSubstrateBaseUrl, resolveSubstrateTLS } from './substrate-authorization.ts';
@@ -33,7 +35,7 @@ export function catalogAccess(sql: SqlQuery, config?: string | CatalogSources) {
         AND t.id = ANY(c.federated_read) AND (to_jsonb(c)->>'deleted_at') IS NULL
         AND g.id = ANY(c.federated_read) AND NOT COALESCE(g.archived, false)
         AND NOT COALESCE(t.archived, false) AND NOT COALESCE(p.archived, false)
-        AND m.id = 'cowork-' || u.slug AND m.disabled_at IS NULL AND m.tombstoned_at IS NULL
+        AND m.id = u.cowork_id || '-' || u.username AND m.disabled_at IS NULL AND m.tombstoned_at IS NULL
     `;
     if (rows.length !== 1) return null;
     return { slug: String(rows[0].slug), clientId: String(rows[0].client_id),
@@ -58,14 +60,19 @@ export function mountCoworkProvision(app: Express, engine: BrainEngine, oauthPro
   const provisionAdminKey = process.env.GBRAIN_GITOLITE_ADMIN_SSH_KEY
     || pathJoin(homedir(), '.ssh', 'gbrain-admin');
 
+  const operations = provisionOperations(engine, oauthProvider, provisionRegistry);
+  operations.clientOps.bindMember = (slug, client) => bindCatalogMember(sql, slug, client);
   registerProvisionRoute(app, {
     substrateBaseUrl,
     substrateTLS: resolveSubstrateTLS(substrateBaseUrl),
     registry: provisionRegistry,
+    lookupIdentity: configuredIdentity(),
+    syncIdentity: (user, cowork, username, device) => engine.transaction(tx =>
+      syncCatalogIdentity(sqlQueryForEngine(tx), user, cowork, username, device)),
     catalogs,
     browseGeneral: catalogs.general ? generalCatalog(engine, catalogs.general) : undefined,
     catalogAccess: catalogAccess(sql, catalogs),
-    ...provisionOperations(engine, oauthProvider, provisionRegistry),
+    ...operations,
     ...publicGitEndpoint(provisionHost),
     adminUrl: process.env.GBRAIN_GITOLITE_ADMIN_URL || `${provisionHost}:gitolite-admin`,
     workDir: process.env.GBRAIN_GITOLITE_ADMIN_DIR || pathJoin(homedir(), '.gbrain', 'gitolite-admin'),

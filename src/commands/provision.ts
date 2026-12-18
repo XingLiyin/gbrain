@@ -47,7 +47,7 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { sqlQueryForEngine } from '../core/sql-query.ts';
 import { ProvisionRegistry } from '../core/provision-registry.ts';
-import { bindCatalogMember, reconcileCatalog } from './catalog-access.ts';
+import { reconcileCatalog } from './catalog-access.ts';
 import { catalogSources } from './catalog-sources.ts';
 import { GBrainOAuthProvider } from '../core/oauth-provider.ts';
 import type { BrainEngine } from '../core/engine.ts';
@@ -319,13 +319,13 @@ export async function runProvisionCore(
   if (existingDevice) {
     // 设备重跑(注册表命中):刷新读面 + rotate secret。client_id 不变,
     // 旧 secret 对新的 client_credentials 交换立即失效。
-    if (opts.teamSources?.length) await clientOps.bindMember?.(slug, existingDevice.clientId);
+    await clientOps.bindMember?.(slug, existingDevice.clientId);
     await clientOps.rescope(existingDevice.clientId, federatedRead);
     const { clientSecret } = await clientOps.rotate(existingDevice.clientId);
     client = { clientId: existingDevice.clientId, clientSecret, created: false };
   } else {
     const { clientId, clientSecret } = await clientOps.register(clientName, capId, federatedRead);
-    if (opts.teamSources?.length) await clientOps.bindMember?.(slug, clientId);
+    await clientOps.bindMember?.(slug, clientId);
     client = { clientId, clientSecret, created: true };
   }
 
@@ -379,7 +379,6 @@ const PROVISION_USAGE = [
 
 export function provisionOperations(engine: BrainEngine, oauthProvider: GBrainOAuthProvider, provisionRegistry: ProvisionRegistry) {
   const clientOps: ProvisionClientOps = {
-    bindMember: (slug, client) => bindCatalogMember(sqlQueryForEngine(engine), slug, client),
     register: async (name, sourceId, federatedRead) => {
       const { clientId, clientSecret } = await oauthProvider.registerClientManual(
         name, ['client_credentials'], PROVISION_CLIENT_SCOPES, [], sourceId, federatedRead,

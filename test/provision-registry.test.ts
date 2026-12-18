@@ -298,8 +298,8 @@ test('catalog route requires a live device, stable member and both exact grants'
     };
     const registry = new ProvisionRegistry({ sql });
     const access = catalogAccess(sql, 'team-a');
-    const slug = await registry.resolveCoworkSlug('a1', 'suite-a', 'Alice');
-    const member = 'cowork-' + slug;
+    const slug = await registry.resolveCoworkSlug('a1', 'suite-a', 'alice');
+    const member = 'suite-a-alice';
     const personal = 'cap-' + slug;
     await sql`INSERT INTO sources (id, name) VALUES (${personal}, 'personal'), ('team-a', 'Team')`;
     await sql`INSERT INTO access_members (id) VALUES (${member})`;
@@ -311,9 +311,9 @@ test('catalog route requires a live device, stable member and both exact grants'
     expect(await access('a2', 'suite-a', 'pc', 'fp')).toBeNull();
     expect(await access('a1', 'suite-b', 'pc', 'fp')).toBeNull();
     expect(await access('a1', 'suite-a', 'pc', 'other')).toBeNull();
-    const second = await registry.resolveCoworkSlug('a1', 'suite-b', 'Alice');
+    const second = await registry.resolveCoworkSlug('a1', 'suite-b', 'alice');
     const personalB = 'cap-' + second;
-    const memberB = 'cowork-' + second;
+    const memberB = 'suite-b-alice';
     await sql`INSERT INTO sources (id, name) VALUES (${personalB}, 'personal B')`;
     await sql`INSERT INTO access_members (id) VALUES (${memberB})`;
     await sql`INSERT INTO oauth_clients (client_id, client_name, source_id, member_id, federated_read)
@@ -346,6 +346,80 @@ test('catalog route requires a live device, stable member and both exact grants'
     await migrated.close();
   }
 }, 30_000);
+
+test('domain members follow work number changes across active devices only', async () => {
+  const { getPGLiteFreshSchema } = await import('../src/core/pglite-fresh-schema.ts');
+  const { syncCatalogIdentity, bindCatalogMember, IdentityConflict } = await import('../src/commands/catalog-access.ts');
+  const database = new PGlite({ extensions: { vector, pg_trgm } });
+  try {
+    await database.exec(getPGLiteFreshSchema(1536, 'test'));
+    const sync = (name: string, device?: { id: string; fingerprint: string }, user = 's1', cowork = 'dev') =>
+      database.transaction(tx => syncCatalogIdentity(async (strings, ...values) => {
+        const query = strings.reduce((s, part, i) => s + part + (i < values.length ? '$' + (i + 1) : ''), '');
+        return (await tx.query(query, values)).rows as any[];
+      }, user, cowork, name, device));
+    const query = async (strings: TemplateStringsArray, ...values: unknown[]) => {
+      const stmt = strings.reduce((s, part, i) => s + part + (i < values.length ? '$' + (i + 1) : ''), '');
+      return (await database.query(stmt, values)).rows as any[];
+    };
+    const r = new ProvisionRegistry({ sql: query });
+    const { readLiveMember } = await import('../src/core/engine-sql/access-control.ts');
+    const { identityFor, readersAllow } = await import('../src/core/access/principals.ts');
+    const identity = async (client: string) => {
+      const member = await readLiveMember({
+        executeRaw: async <T>(stmt: string, params?: unknown[]) => (await database.query<T>(stmt, params)).rows,
+      }, 'oauth_client', client);
+      return member ? identityFor(member.id, member.groups) : [];
+    };
+    const slug = await sync('001');
+    const personal = 'cap-' + slug;
+    await query`INSERT INTO sources (id, name) VALUES (${personal}, 'personal')`;
+    for (const id of ['pc', 'cloud', 'retired']) {
+      await query`INSERT INTO oauth_clients (client_id, client_name, source_id)
+        VALUES (${id}, ${id}, ${personal})`;
+      await bindCatalogMember(query, slug, id);
+      await r.upsertDeviceBySlug(slug, id, { clientId: id, pubkeyFp: 'fp' });
+    }
+    await query`UPDATE provision_devices SET retired_at = now() WHERE device_id = 'retired'`;
+    const opsSlug = await sync('001', undefined, 's1', 'ops');
+    await query`INSERT INTO sources (id, name) VALUES (${'cap-' + opsSlug}, 'ops')`;
+    await query`INSERT INTO oauth_clients (client_id, client_name, source_id)
+      VALUES ('ops', 'ops', ${'cap-' + opsSlug})`;
+    await bindCatalogMember(query, opsSlug, 'ops');
+    const devOnly = { readable_by: ['group:cowork-dev'] };
+    const shared = { readable_by: ['group:cowork-dev', 'group:cowork-ops'] };
+    expect(readersAllow(devOnly, await identity('pc'))).toBe(true);
+    expect(readersAllow(devOnly, await identity('ops'))).toBe(false);
+    expect(readersAllow(shared, await identity('ops'))).toBe(true);
+    expect(readersAllow(shared, await identity('cloud'))).toBe(true);
+    expect(await query`SELECT * FROM access_group_members ORDER BY group_id`).toEqual([
+      { group_id: 'cowork-dev', member_id: 'dev-001' }, { group_id: 'cowork-ops', member_id: 'ops-001' }]);
+    const device = { id: 'cloud', fingerprint: 'fp' };
+    await expect(sync('002', { ...device, id: 'retired' })).rejects.toThrow(IdentityConflict);
+    await expect(sync('002', { ...device, fingerprint: 'bad' })).rejects.toThrow(IdentityConflict);
+    await expect(sync('001', undefined, 's2')).rejects.toThrow(IdentityConflict);
+    expect(await query`SELECT slug FROM provision_users WHERE business_user_id = 's2'`).toEqual([]);
+    await query`INSERT INTO access_groups (id) VALUES ('extra')`;
+    await query`INSERT INTO access_group_members VALUES ('extra', 'dev-001')`;
+    expect(await sync('002', device)).toBe(slug);
+    expect(await sync('002', device)).toBe(slug);
+    await expect(sync('001', device)).rejects.toThrow(IdentityConflict);
+    expect(await identity('retired')).toEqual([]);
+    expect(readersAllow(devOnly, await identity('cloud'))).toBe(true);
+    expect(readersAllow({ readable_by: 'member:dev-001' }, await identity('pc'))).toBe(false);
+    expect(readersAllow({ readable_by: 'member:dev-002' }, await identity('pc'))).toBe(true);
+    expect(await query`SELECT client_id, member_id FROM oauth_clients ORDER BY client_id`).toEqual([
+      { client_id: 'cloud', member_id: 'dev-002' }, { client_id: 'ops', member_id: 'ops-001' },
+      { client_id: 'pc', member_id: 'dev-002' },
+      { client_id: 'retired', member_id: 'dev-001' }]);
+    expect(await query`SELECT * FROM access_group_members ORDER BY group_id`).toEqual([
+      { group_id: 'cowork-dev', member_id: 'dev-002' }, { group_id: 'cowork-ops', member_id: 'ops-001' },
+      { group_id: 'extra', member_id: 'dev-002' }]);
+    expect(await query`SELECT id FROM access_members WHERE disabled_at IS NOT NULL`).toEqual([{ id: 'dev-001' }]);
+  } finally {
+    await database.close();
+  }
+}, 45_000);
 
 test('new workspace reads follow the active user and Cowork device binding', async () => {
   const mine = await registry.resolveCoworkSlug('u1', 'suite-a', 'Alice');
