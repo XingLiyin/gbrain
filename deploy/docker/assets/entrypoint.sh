@@ -1,5 +1,5 @@
 #!/bin/bash
-# gbrain-server 入口:密钥/gitolite 收敛(幂等)→ 起 sshd + pull-sync 循环 + gbrain serve
+# gbrain-server 入口:密钥/gitolite 收敛(幂等)→ 起 sshd + pull-sync + purge-loop + gbrain serve
 set -u
 
 MARKER=/home/git/.gitolite-initialized
@@ -245,8 +245,12 @@ su --whitelist-environment=GBRAIN_CATALOG_GENERAL_SOURCE,NLC_SUBSTRATE_BASE_URL,
   OLLAMA_API_KEY='${OLLAMA_API_KEY:-ollama}' \
   /usr/local/bin/pull-sync.sh" &
 
-log "gbrain-server 就绪:sshd(22) + serve(3001) + pull-sync"
-critical_pids=("$SSHD_PID" "$SERVE_PID")
+# 独立的每日保留期清理循环，执行 dream 的 purge 阶段。
+su --whitelist-environment=EMBEDDING_PROXY_BASE_URL,EMBEDDING_PROXY_API_KEY,EMBEDDING_PROXY_DOCUMENT_BATCH_SIZE,OLLAMA_BASE_URL,OLLAMA_TLS_VERIFY,OLLAMA_API_KEY - gbrain -c 'exec /usr/local/bin/purge-loop.sh' &
+PURGE_PID=$!
+
+log "gbrain-server 就绪:sshd(22) + serve(3001) + pull-sync + purge-loop"
+critical_pids=("$SSHD_PID" "$SERVE_PID" "$PURGE_PID")
 if [[ "$START_EMBEDDING_PROXY" == 1 ]]; then critical_pids+=("$EMBEDDING_PROXY_PID"); fi
 wait -n "${critical_pids[@]}"
 log "关键进程退出,容器终止(交给 restart 策略)"

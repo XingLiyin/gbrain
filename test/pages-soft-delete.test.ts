@@ -23,6 +23,9 @@
 
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
+import { runCycle } from '../src/core/cycle.ts';
+import { softDeleteSyncPages } from '../src/core/company-brain/profile.ts';
+import { readPurgeRetentionHours } from '../src/core/sync-reconcile.ts';
 import { resetPgliteState } from './helpers/reset-pglite.ts';
 import { installFixtureChunks } from './helpers/page-projection.ts';
 
@@ -177,6 +180,59 @@ describe('purgeDeletedPages (TTL boundary)', () => {
     // tombstone; it is now refused before any statement runs (#9823 post-land finding 1, every engine alike).
     await expect(engine.purgeDeletedPages(-72)).rejects.toMatchObject({ name: 'PurgeAgeError', code: 'invalid_argument' });
     expect((await engine.getPage('people/ivan', { includeDeleted: true }))?.slug).toBe('people/ivan');
+  });
+});
+
+describe('Netlive daily retention phase', () => {
+  beforeAll(async () => {
+    await resetPgliteState(engine);
+  });
+
+  test('purges expired workspace session and task pages with their old-model vectors', async () => {
+    const sourceId = 'ws-example-workspace';
+    const expired = ['sessions/2026-12-01-s1', 'tasks/s1/t1'];
+    const recent = 'tasks/s2/t2';
+    const active = ['sessions/2026-12-02-s2', 'files/readme'];
+    const model = 'ollama:example.com/bge-m3';
+    const dims = Number(await engine.getConfig('embedding_dimensions')) || 1536;
+    const ids = new Map<string, number>();
+
+    expect(await engine.readManagedModeRows()).toEqual([{ enabled: false }]);
+    expect(await readPurgeRetentionHours(engine)).toBe(72);
+    await engine.executeRaw('INSERT INTO sources (id, name) VALUES ($1, $1)', [sourceId]);
+    for (const slug of [...expired, recent, ...active]) {
+      const page = await engine.putPage(slug, {
+        type: slug.startsWith('sessions/') ? 'session' : slug.startsWith('tasks/') ? 'task' : 'note',
+        title: slug,
+        compiled_truth: `Content of ${slug}`,
+        timeline: '',
+        frontmatter: {},
+      }, { sourceId });
+      ids.set(slug, page.id);
+      await installFixtureChunks(engine, slug, [{
+        chunk_index: 0, chunk_text: `Content of ${slug}`, chunk_source: 'compiled_truth',
+        embedding: new Float32Array(dims).fill(0.01), model,
+      }], { sourceId });
+    }
+    await softDeleteSyncPages(engine, [...expired, recent], { sourceId });
+    await engine.executeRaw(`UPDATE pages SET deleted_at = now() - interval '73 hours'
+      WHERE source_id = $1 AND slug = ANY($2::text[])`, [sourceId, expired]);
+
+    const report = await runCycle(engine, { brainDir: null, phases: ['purge'], directPhases: true });
+    const phase = report.phases.find(p => p.phase === 'purge');
+    expect(phase?.status).toBe('ok');
+    expect(phase?.details.purged_pages_count).toBe(2);
+    expect(phase?.details.purged_page_slugs).toEqual(expect.arrayContaining(expired));
+    for (const slug of expired) {
+      expect(await engine.getPage(slug, { sourceId, includeDeleted: true })).toBeNull();
+      expect(await engine.executeRaw('SELECT 1 FROM content_chunks WHERE page_id = $1', [ids.get(slug)])).toEqual([]);
+    }
+    for (const slug of [recent, ...active]) {
+      expect(await engine.getPage(slug, { sourceId, includeDeleted: true })).not.toBeNull();
+      expect(await engine.executeRaw('SELECT model, embedding IS NOT NULL AS embedded FROM content_chunks WHERE page_id = $1', [ids.get(slug)]))
+        .toEqual([{ model, embedded: true }]);
+    }
+    expect((await engine.getPage(recent, { sourceId, includeDeleted: true }))?.deleted_at).not.toBeNull();
   });
 });
 

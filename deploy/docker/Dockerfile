@@ -38,9 +38,10 @@ COPY deploy/docker/assets/gitolite-seed.conf /usr/local/share/gbrain/gitolite-se
 # 烤进镜像而非部署时手工拷贝——手工拷贝落在容器层,镜像升级即丢。
 COPY deploy/keeper-skills/ /usr/local/share/gbrain/keeper-skills/
 COPY deploy/docker/assets/pull-sync.sh /usr/local/bin/pull-sync.sh
+COPY deploy/docker/assets/purge-loop.sh /usr/local/bin/purge-loop.sh
 COPY deploy/docker/assets/start-embedding-proxy.sh /usr/local/bin/start-embedding-proxy.sh
 COPY deploy/docker/assets/embedding-proxy.cfg /usr/local/share/gbrain/embedding-proxy.cfg
-RUN chmod +x /entrypoint.sh /usr/local/bin/pull-sync.sh /usr/local/bin/gbrain /usr/local/bin/start-embedding-proxy.sh
+RUN chmod +x /entrypoint.sh /usr/local/bin/pull-sync.sh /usr/local/bin/purge-loop.sh /usr/local/bin/gbrain /usr/local/bin/start-embedding-proxy.sh
 
 # sshd 收紧:只收公钥、只放行 git 账号(回环拉取同样走 git 账号)
 RUN sed -i 's/^#\?PasswordAuthentication.*/PasswordAuthentication no/' /etc/ssh/sshd_config \

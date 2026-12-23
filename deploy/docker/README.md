@@ -316,3 +316,5 @@ gbrain provision list "$SLUG" --json
 ```
 
 `pull-sync.sh` 周期运行 `gbrain gitolite-sync`，包含每轮末尾的设备清扫，默认 `GBRAIN_DEVICE_STALE_DAYS=90`。为暂停发布，可清空 Netlive 各节点的 `NLC_GBRAIN_URL` 并重启；恢复时使用原 URL、密钥和部署数据目录。[同步循环](assets/pull-sync.sh) · [开通及返回码](../../src/commands/provision-endpoint.ts)
+
+`purge-loop.sh` 在容器启动时执行一次 `gbrain dream --phase purge --json`，每轮结束后等待 24 小时再执行。该阶段使用 `purge.retention_hours`（默认 72 小时），永久清理符合条件的软删除页面及其关联 chunk。受内置保护策略保留的页面会记录在清理报告中，可通过容器日志（`[purge-loop]` 和 JSON 报告）查看结果。[清理循环](assets/purge-loop.sh)
