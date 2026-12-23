@@ -10,10 +10,10 @@ COPY . .
 RUN bun build --compile --bytecode --format=esm --no-compile-autoload-bunfig \
       --outfile /out/gbrain src/cli.ts src/core/skills/resolver/hook-worker.ts
 
-# stage 2:运行时(debian + openssh + git + gitolite3)
+# stage 2:运行时(debian + openssh + git + gitolite3 + haproxy)
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      openssh-server git gitolite3 ca-certificates openssh-client procps \
+      openssh-server git gitolite3 ca-certificates openssh-client procps haproxy \
  && rm -f /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_key.pub \
  && rm -rf /var/lib/apt/lists/* \
  && mkdir -p /run/sshd
@@ -38,7 +38,9 @@ COPY deploy/docker/assets/gitolite-seed.conf /usr/local/share/gbrain/gitolite-se
 # 烤进镜像而非部署时手工拷贝——手工拷贝落在容器层,镜像升级即丢。
 COPY deploy/keeper-skills/ /usr/local/share/gbrain/keeper-skills/
 COPY deploy/docker/assets/pull-sync.sh /usr/local/bin/pull-sync.sh
-RUN chmod +x /entrypoint.sh /usr/local/bin/pull-sync.sh /usr/local/bin/gbrain
+COPY deploy/docker/assets/start-embedding-proxy.sh /usr/local/bin/start-embedding-proxy.sh
+COPY deploy/docker/assets/embedding-proxy.cfg /usr/local/share/gbrain/embedding-proxy.cfg
+RUN chmod +x /entrypoint.sh /usr/local/bin/pull-sync.sh /usr/local/bin/gbrain /usr/local/bin/start-embedding-proxy.sh
 
 # sshd 收紧:只收公钥、只放行 git 账号(回环拉取同样走 git 账号)
 RUN sed -i 's/^#\?PasswordAuthentication.*/PasswordAuthentication no/' /etc/ssh/sshd_config \

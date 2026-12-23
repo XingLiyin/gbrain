@@ -154,7 +154,9 @@ export async function planMigrationWorstCase(engine: BrainEngine, plan: Embeddin
   const envCap = Number.parseInt(process.env.GBRAIN_EMBED_MAX_BATCH_TOKENS ?? '', 10);
   const ceilings: number[] = [];
   const ceilingsOf = (texts: string[]) => texts.length
-    ? embedRequestCeilings(texts, plan.to_model, Number.isFinite(envCap) && envCap > 0 ? envCap : undefined) : [];
+    ? embedRequestCeilings(texts, plan.to_model, Number.isFinite(envCap) && envCap > 0 ? envCap : undefined, {
+      proxyDocumentBatchSize: process.env.EMBEDDING_PROXY_DOCUMENT_BATCH_SIZE,
+    }) : [];
   const add = (texts: string[]) => { ceilings.push(...ceilingsOf(texts)); };
   add([MIGRATION_PROBE_TEXT]);
   for (let i = 0; i < DRAIN_PROBES; i++) add([EMBED_PROBE_TEXT]);

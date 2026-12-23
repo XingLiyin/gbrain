@@ -5,6 +5,7 @@
  * cap, and the per-request input ceiling a guard reserves before dispatch.
  */
 import type { Recipe } from './types.ts';
+import { AIConfigError } from './errors.ts';
 import { resolveRecipe } from './model-resolver.ts';
 import { truncateUtf8 } from '../text-safe.ts';
 import { degenerateEmbeddingReason, EmbeddingZeroNormError, sendableEmbeddingInputs } from './embedding-guard.ts';
@@ -32,6 +33,21 @@ export const DEFAULT_SAFETY_FACTOR = 0.8;
  * @internal exported for tests; not part of the public gateway API.
  */
 export const NO_BATCH_CAP_SUB_BATCH_ITEMS = 16;
+export const DEFAULT_EMBEDDING_PROXY_DOCUMENT_BATCH_SIZE = 32;
+
+interface EmbedBatchOptions {
+  inputType?: 'query' | 'document';
+  proxyDocumentBatchSize?: string;
+}
+
+function proxyDocumentBatchSize(raw?: string): number {
+  if (raw === undefined || raw === '') return DEFAULT_EMBEDDING_PROXY_DOCUMENT_BATCH_SIZE;
+  const size = Number(raw);
+  if (!/^[1-9][0-9]*$/.test(raw) || !Number.isSafeInteger(size)) {
+    throw new AIConfigError('EMBEDDING_PROXY_DOCUMENT_BATCH_SIZE must be a positive safe integer');
+  }
+  return size;
+}
 
 export function truncateEmbedInputs(texts: ReadonlyArray<string | null | undefined>): string[] {
   return texts.map(t => truncateUtf8(t ?? '', EMBED_MAX_CHARS));
@@ -99,14 +115,17 @@ export function capBatchItems(texts: string[], maxItems: number): string[][] {
  * one); recipes without either ride one request. The hard COUNT cap
  * (e.g. llama-server's 32) then re-splits any oversized batch, and
  * `no_batch_cap` recipes default to NO_BATCH_CAP_SUB_BATCH_ITEMS (#3875).
+ * The embedding proxy has a separately configurable document item cap.
  */
-export function planEmbedRequests(texts: string[], recipe: Recipe, safetyFactor: number, envMaxBatchTokens?: number): string[][] {
+export function planEmbedRequests(texts: string[], recipe: Recipe, safetyFactor: number, envMaxBatchTokens?: number, options?: EmbedBatchOptions): string[][] {
   const embedding = recipe.touchpoints?.embedding;
   const maxBatchTokens = embedding?.max_batch_tokens ?? envMaxBatchTokens;
   const tokenBatches = maxBatchTokens
     ? splitByTokenBudget(texts, Math.floor(maxBatchTokens * safetyFactor), embedding?.chars_per_token ?? DEFAULT_CHARS_PER_TOKEN)
     : [texts];
-  const maxBatchItems = embedding?.max_batch_items ?? (embedding?.no_batch_cap === true ? NO_BATCH_CAP_SUB_BATCH_ITEMS : undefined);
+  const maxBatchItems = recipe.id === 'embedding-proxy' && options?.inputType !== 'query'
+    ? proxyDocumentBatchSize(options?.proxyDocumentBatchSize)
+    : embedding?.max_batch_items ?? (embedding?.no_batch_cap === true ? NO_BATCH_CAP_SUB_BATCH_ITEMS : undefined);
   return maxBatchItems ? tokenBatches.flatMap(b => capBatchItems(b, maxBatchItems)) : tokenBatches;
 }
 
@@ -123,13 +142,13 @@ export function embedRequestMaxInputTokens(texts: string[], recipe: Recipe, mode
 }
 
 /** Per-request input ceilings `embed()` would reserve for these texts on `modelStr`, at the declared safety factor (empty inputs are never sent, #4616). */
-export function embedRequestCeilings(texts: ReadonlyArray<string>, modelStr: string, envMaxBatchTokens?: number): number[] {
+export function embedRequestCeilings(texts: ReadonlyArray<string>, modelStr: string, envMaxBatchTokens?: number, options?: EmbedBatchOptions): number[] {
   const { parsed, recipe } = resolveRecipe(modelStr);
   const safety = recipe.touchpoints?.embedding?.safety_factor ?? DEFAULT_SAFETY_FACTOR;
   const truncated = truncateEmbedInputs(texts);
   const sent = sendableEmbeddingInputs(truncated);
   if (!sent.length) return [];
-  return planEmbedRequests(sent.map(i => truncated[i]!), recipe, safety, envMaxBatchTokens)
+  return planEmbedRequests(sent.map(i => truncated[i]!), recipe, safety, envMaxBatchTokens, options)
     .map(batch => embedRequestMaxInputTokens(batch, recipe, parsed.modelId));
 }
 

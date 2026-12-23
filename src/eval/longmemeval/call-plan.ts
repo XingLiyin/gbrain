@@ -202,7 +202,9 @@ function embedCost(texts: string[], model: string): { calls: number; tokens: num
   let tokens = 0;
   for (let i = 0; i < texts.length; i += 100) {
     const slice = texts.slice(i, i + 100).map(t => t.slice(0, EMBED_MAX_CHARS));
-    calls += embedRequestCeilings(slice, model, Number.isFinite(envCap) && envCap > 0 ? envCap : undefined).length;
+    calls += embedRequestCeilings(slice, model, Number.isFinite(envCap) && envCap > 0 ? envCap : undefined, {
+      proxyDocumentBatchSize: process.env.EMBEDDING_PROXY_DOCUMENT_BATCH_SIZE,
+    }).length;
     tokens += slice.reduce((s, t) => s + planTokens(t), 0);
   }
   return { calls, tokens };

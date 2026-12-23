@@ -26,6 +26,7 @@ import { withEnv } from '../helpers/with-env.ts';
 const PASSTHROUGHS: Array<{ envVar: string; recipeId: string }> = [
   { envVar: 'LLAMA_SERVER_BASE_URL', recipeId: 'llama-server' },
   { envVar: 'OLLAMA_BASE_URL', recipeId: 'ollama' },
+  { envVar: 'EMBEDDING_PROXY_BASE_URL', recipeId: 'embedding-proxy' },
   { envVar: 'LMSTUDIO_BASE_URL', recipeId: 'lmstudio' },
   { envVar: 'LITELLM_BASE_URL', recipeId: 'litellm' },
   { envVar: 'OPENROUTER_BASE_URL', recipeId: 'openrouter' },

@@ -40,5 +40,6 @@ export OLLAMA_BASE_URL=https://localhost:8443 GBRAIN_EMBEDDING_MODEL=ollama:fixt
 gbrain netlive-check | grep '"service":"ollama","ok":true'
 OLLAMA_TLS_VERIFY=true \
   expect_failure '"service":"ollama","ok":false,"reason":"tls"'
+GBRAIN_EMBEDDING_MODEL=embedding-proxy:fixture EMBEDDING_PROXY_BASE_URL= gbrain netlive-check | grep '"service":"ollama","ok":true'
 grep -q '"service":"substrate","ok":true' check.log
 echo 'Verified default Substrate and Ollama bypass and explicit strict TLS'

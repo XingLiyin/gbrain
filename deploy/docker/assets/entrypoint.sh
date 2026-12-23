@@ -101,6 +101,15 @@ fi
 # 缺省留空 = 走 gbrain 自身默认;ollama 形态示例:
 #   GBRAIN_EMBEDDING_MODEL=ollama:bge-m3 GBRAIN_EMBEDDING_DIMENSIONS=1024
 #   OLLAMA_BASE_URL=http://<ollama 地址>:11434/v1
+if [[ "${GBRAIN_EMBEDDING_MODEL:-}" == ollama:* && -z "${OLLAMA_BASE_URL:-}" ]]; then
+  die "ollama 需要配置 OLLAMA_BASE_URL（包含 /v1）"
+fi
+START_EMBEDDING_PROXY=0
+if [[ "${GBRAIN_EMBEDDING_MODEL:-}" == embedding-proxy:* && -z "${EMBEDDING_PROXY_BASE_URL:-}" ]]; then
+  [[ -n "${OLLAMA_BASE_URL:-}" ]] || die "内置 embedding-proxy 需要配置 OLLAMA_BASE_URL（包含 /v1）"
+  export EMBEDDING_PROXY_BASE_URL=http://127.0.0.1:3100/v1
+  START_EMBEDDING_PROXY=1
+fi
 EMB_JSON=""
 if [ -n "${GBRAIN_EMBEDDING_MODEL:-}" ]; then
   EMB_JSON="  \"embedding_model\": \"${GBRAIN_EMBEDDING_MODEL}\","
@@ -174,6 +183,28 @@ su - gbrain -c "
 rm -rf "$SEED_KEYS"
 su - gbrain -c "rm -rf /tmp/gl-seed" || true
 
+# Start one shared embedding proxy for both serve and pull-sync. When an
+# external URL is configured the proxy is owned by that deployment instead.
+if [[ "$START_EMBEDDING_PROXY" == 1 ]]; then
+  install -d -o gbrain -g gbrain -m 700 /run/embedding-proxy || die "无法初始化 embedding-proxy 目录"
+  export EMBEDDING_PROXY_BIND=127.0.0.1 EMBEDDING_PROXY_PORT=3100
+  su --whitelist-environment=OLLAMA_BASE_URL,OLLAMA_TLS_VERIFY,OLLAMA_API_KEY,EMBEDDING_PROXY_API_KEY,EMBEDDING_PROXY_BIND,EMBEDDING_PROXY_PORT,EMBEDDING_PROXY_MAX_CONCURRENCY,EMBEDDING_PROXY_MAX_CLIENTS,EMBEDDING_PROXY_QUEUE_TIMEOUT_MS - gbrain -c 'exec /usr/local/bin/start-embedding-proxy.sh' &
+  EMBEDDING_PROXY_PID=$!
+  proxy_ready=0
+  for ((i=0; i<30; i++)); do
+    kill -0 "$EMBEDDING_PROXY_PID" 2>/dev/null || die "embedding-proxy 启动失败"
+    if (exec 3<>/dev/tcp/127.0.0.1/3100 &&
+        printf 'GET /health HTTP/1.0\r\nHost: localhost\r\n\r\n' >&3 &&
+        read -rt 2 reply <&3 && [[ "$reply" == HTTP/*" 200 "* ]]) 2>/dev/null; then
+      proxy_ready=1
+      break
+    fi
+    sleep 1
+  done
+  [[ "$proxy_ready" == 1 ]] || die "embedding-proxy 启动超时"
+  log "embedding-proxy 就绪:3100"
+fi
+
 # migrations + serve(gbrain 用户)
 su - gbrain -c "gbrain apply-migrations --yes" || log "apply-migrations 非零退出(首启库可能尚未就绪,serve 侧会重试)"
 if [ "${NETLIVE_GBRAIN_RELATION_LINES:-0}" = 1 ]; then
@@ -186,7 +217,7 @@ case "${NETLIVE_RERANKER_ENABLED:-preserve}" in
   preserve) ;;
   *) die "NETLIVE_RERANKER_ENABLED 只接受 true、false 或 preserve" ;;
 esac
-su --whitelist-environment=GBRAIN_GITOLITE_PUBLIC_HOST,GBRAIN_GITOLITE_PUBLIC_PORT,GBRAIN_CATALOG_GENERAL_SOURCE,NLC_SUBSTRATE_BASE_URL,NLC_SUBSTRATE_TLS_VERIFY,NLC_SUBSTRATE_CA_FILE,NLC_SUBSTRATE_INTERNAL_URL,NLC_SUBSTRATE_CLIENT_ID,NLC_SUBSTRATE_CLIENT_SECRET_FILE - gbrain -c "\
+su --whitelist-environment=GBRAIN_GITOLITE_PUBLIC_HOST,GBRAIN_GITOLITE_PUBLIC_PORT,GBRAIN_CATALOG_GENERAL_SOURCE,NLC_SUBSTRATE_BASE_URL,NLC_SUBSTRATE_TLS_VERIFY,NLC_SUBSTRATE_CA_FILE,NLC_SUBSTRATE_INTERNAL_URL,NLC_SUBSTRATE_CLIENT_ID,NLC_SUBSTRATE_CLIENT_SECRET_FILE,EMBEDDING_PROXY_BASE_URL,EMBEDDING_PROXY_API_KEY,EMBEDDING_PROXY_DOCUMENT_BATCH_SIZE - gbrain -c "\
   GBRAIN_SERVE=1 \
   GBRAIN_GITOLITE_SSH_KEY='$GBRAIN_GITOLITE_SSH_KEY' \
   GBRAIN_GITOLITE_ADMIN_SSH_KEY='$GBRAIN_GITOLITE_ADMIN_SSH_KEY' \
@@ -202,7 +233,7 @@ su --whitelist-environment=GBRAIN_GITOLITE_PUBLIC_HOST,GBRAIN_GITOLITE_PUBLIC_PO
 SERVE_PID=$!
 
 # pull-sync 循环(gitolite-sync 的 while/sleep 外壳;轮尾含 device sweep)
-su --whitelist-environment=GBRAIN_CATALOG_GENERAL_SOURCE,NLC_SUBSTRATE_BASE_URL - gbrain -c "\
+su --whitelist-environment=GBRAIN_CATALOG_GENERAL_SOURCE,NLC_SUBSTRATE_BASE_URL,EMBEDDING_PROXY_BASE_URL,EMBEDDING_PROXY_API_KEY,EMBEDDING_PROXY_DOCUMENT_BATCH_SIZE - gbrain -c "\
   PULL_SYNC_INTERVAL=${PULL_SYNC_INTERVAL:-120} \
   GBRAIN_GITOLITE_SSH_KEY='$GBRAIN_GITOLITE_SSH_KEY' \
   GBRAIN_GITOLITE_ADMIN_SSH_KEY='$GBRAIN_GITOLITE_ADMIN_SSH_KEY' \
@@ -215,6 +246,8 @@ su --whitelist-environment=GBRAIN_CATALOG_GENERAL_SOURCE,NLC_SUBSTRATE_BASE_URL 
   /usr/local/bin/pull-sync.sh" &
 
 log "gbrain-server 就绪:sshd(22) + serve(3001) + pull-sync"
-wait -n $SSHD_PID $SERVE_PID
+critical_pids=("$SSHD_PID" "$SERVE_PID")
+if [[ "$START_EMBEDDING_PROXY" == 1 ]]; then critical_pids+=("$EMBEDDING_PROXY_PID"); fi
+wait -n "${critical_pids[@]}"
 log "关键进程退出,容器终止(交给 restart 策略)"
 exit 1

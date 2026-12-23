@@ -41,7 +41,9 @@ esac
 [[ -f .env ]] || die '请先按 README 配置 .env'
 unset GBRAIN_HTTP_BIND GBRAIN_HTTP_PORT GBRAIN_GITOLITE_PUBLIC_PORT GBRAIN_EMBEDDING_MODEL \
   GBRAIN_EMBEDDING_DIMENSIONS GBRAIN_CATALOG_GENERAL_SOURCE NETLIVE_RERANKER_ENABLED \
-  GBRAIN_DNS_1 GBRAIN_DNS_2 NLC_SUBSTRATE_TLS_VERIFY NLC_SUBSTRATE_CA_FILE OLLAMA_TLS_VERIFY
+  GBRAIN_DNS_1 GBRAIN_DNS_2 NLC_SUBSTRATE_TLS_VERIFY NLC_SUBSTRATE_CA_FILE OLLAMA_TLS_VERIFY \
+  OLLAMA_BASE_URL OLLAMA_API_KEY EMBEDDING_PROXY_BASE_URL EMBEDDING_PROXY_API_KEY \
+  EMBEDDING_PROXY_DOCUMENT_BATCH_SIZE EMBEDDING_PROXY_MAX_CONCURRENCY EMBEDDING_PROXY_MAX_CLIENTS EMBEDDING_PROXY_QUEUE_TIMEOUT_MS
 declare -A seen=()
 while IFS= read -r line || [[ -n "$line" ]]; do
   line=${line%$'\r'}
@@ -50,7 +52,7 @@ while IFS= read -r line || [[ -n "$line" ]]; do
   key=${BASH_REMATCH[1]}
   value=${BASH_REMATCH[2]}
   case "$key" in
-    NLC_SUBSTRATE_INTERNAL_URL|NLC_SUBSTRATE_CLIENT_ID|OLLAMA_TLS_VERIFY) ;;
+    NLC_SUBSTRATE_INTERNAL_URL|NLC_SUBSTRATE_CLIENT_ID|OLLAMA_TLS_VERIFY|OLLAMA_API_KEY|EMBEDDING_PROXY_BASE_URL|EMBEDDING_PROXY_API_KEY|EMBEDDING_PROXY_DOCUMENT_BATCH_SIZE|EMBEDDING_PROXY_MAX_CONCURRENCY|EMBEDDING_PROXY_MAX_CLIENTS|EMBEDDING_PROXY_QUEUE_TIMEOUT_MS) ;;
     GBRAIN_COWORK_AUTHORITY_URL) die '旧变量 GBRAIN_COWORK_AUTHORITY_URL 已停用，请配置 NLC_SUBSTRATE_BASE_URL' ;;
     POSTGRES_PASSWORD|GBRAIN_PUBLIC_URL|GBRAIN_HTTP_BIND|GBRAIN_HTTP_PORT|GBRAIN_GITOLITE_PUBLIC_HOST|GBRAIN_GITOLITE_PUBLIC_PORT|NLC_SUBSTRATE_BASE_URL|NLC_SUBSTRATE_TLS_VERIFY|NLC_SUBSTRATE_CA_FILE|OLLAMA_BASE_URL|GBRAIN_EMBEDDING_MODEL|GBRAIN_EMBEDDING_DIMENSIONS|GBRAIN_CATALOG_GENERAL_SOURCE|NETLIVE_RERANKER_ENABLED|GBRAIN_DNS_1|GBRAIN_DNS_2) ;;
     *) die "未支持的 .env 配置项 $key" ;;
@@ -60,13 +62,24 @@ while IFS= read -r line || [[ -n "$line" ]]; do
   seen[$key]=1
   export "$key=$value"
 done < .env
-for key in POSTGRES_PASSWORD GBRAIN_PUBLIC_URL GBRAIN_GITOLITE_PUBLIC_HOST NLC_SUBSTRATE_BASE_URL NLC_SUBSTRATE_INTERNAL_URL NLC_SUBSTRATE_CLIENT_ID OLLAMA_BASE_URL; do
+for key in POSTGRES_PASSWORD GBRAIN_PUBLIC_URL GBRAIN_GITOLITE_PUBLIC_HOST NLC_SUBSTRATE_BASE_URL NLC_SUBSTRATE_INTERNAL_URL NLC_SUBSTRATE_CLIENT_ID; do
   [[ -n "${seen[$key]:-}" && -n "${!key}" ]] || die "缺少 $key"
 done
 [[ "$POSTGRES_PASSWORD" =~ ^[a-zA-Z0-9._-]+$ ]] || die 'POSTGRES_PASSWORD 请使用 URL 安全字符'
 export GBRAIN_HTTP_BIND=${GBRAIN_HTTP_BIND:-127.0.0.1} GBRAIN_HTTP_PORT=${GBRAIN_HTTP_PORT:-3001}
 export GBRAIN_GITOLITE_PUBLIC_PORT=${GBRAIN_GITOLITE_PUBLIC_PORT:-2222}
 export GBRAIN_EMBEDDING_MODEL=${GBRAIN_EMBEDDING_MODEL:-ollama:bge-m3} GBRAIN_EMBEDDING_DIMENSIONS=${GBRAIN_EMBEDDING_DIMENSIONS:-1024}
+export EMBEDDING_PROXY_DOCUMENT_BATCH_SIZE=${EMBEDDING_PROXY_DOCUMENT_BATCH_SIZE:-32}
+[[ "$EMBEDDING_PROXY_DOCUMENT_BATCH_SIZE" =~ ^[1-9][0-9]{0,15}$ && "$EMBEDDING_PROXY_DOCUMENT_BATCH_SIZE" -le 9007199254740991 ]] || die 'EMBEDDING_PROXY_DOCUMENT_BATCH_SIZE 必须为正整数'
+export OLLAMA_BASE_URL=${OLLAMA_BASE_URL:-}
+if [[ "$GBRAIN_EMBEDDING_MODEL" == ollama:* ]]; then
+  [[ -n "$OLLAMA_BASE_URL" ]] || die '缺少 OLLAMA_BASE_URL'
+fi
+local_embedding_proxy=false
+if [[ "$GBRAIN_EMBEDDING_MODEL" == embedding-proxy:* && -z "${EMBEDDING_PROXY_BASE_URL:-}" ]]; then
+  [[ -n "$OLLAMA_BASE_URL" ]] || die '内置 embedding-proxy 需要配置 OLLAMA_BASE_URL（包含 /v1）'
+  local_embedding_proxy=true
+fi
 export NETLIVE_RERANKER_ENABLED=${NETLIVE_RERANKER_ENABLED:-preserve}
 [[ "$NETLIVE_RERANKER_ENABLED" =~ ^(true|false|preserve)$ ]] || die 'NETLIVE_RERANKER_ENABLED 无效'
 [[ "$GBRAIN_EMBEDDING_DIMENSIONS" =~ ^[1-9][0-9]*$ ]] || die '嵌入维度无效'
@@ -75,7 +88,8 @@ for port in "$GBRAIN_HTTP_PORT" "$GBRAIN_GITOLITE_PUBLIC_PORT"; do
 done
 [[ "$GBRAIN_HTTP_PORT" != "$GBRAIN_GITOLITE_PUBLIC_PORT" ]] || die 'HTTP 和 SSH 端口重复'
 [[ "$GBRAIN_HTTP_BIND" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || die 'GBRAIN_HTTP_BIND 必须为本机 IPv4 地址'
-for key in GBRAIN_PUBLIC_URL NLC_SUBSTRATE_BASE_URL NLC_SUBSTRATE_INTERNAL_URL OLLAMA_BASE_URL; do
+for key in GBRAIN_PUBLIC_URL NLC_SUBSTRATE_BASE_URL NLC_SUBSTRATE_INTERNAL_URL OLLAMA_BASE_URL EMBEDDING_PROXY_BASE_URL; do
+  case "$key" in OLLAMA_BASE_URL|EMBEDDING_PROXY_BASE_URL) [[ -n "${!key:-}" ]] || continue ;; esac
   [[ "${!key}" =~ ^https?://[A-Za-z0-9._-]+(:[0-9]+)?(/[^@]*)?$ ]] || die "$key 地址无效"
 done
 [[ "$GBRAIN_PUBLIC_URL" == https://* ]] || warn '公开 HTTP 地址将明文传输业务凭据，建议配置 HTTPS 反代'
@@ -168,10 +182,15 @@ else
   docker network create --label "$owner=$root" "$network"
 fi
 
-# Test DNS, TLS and Ollama on a user-defined network before stopping anything.
-probe_args=("${substrate_args[@]}" -e OLLAMA_BASE_URL -e OLLAMA_TLS_VERIFY -e GBRAIN_EMBEDDING_MODEL)
+# Test DNS, TLS, Ollama and the local HAProxy configuration before stopping anything.
+embedding_args=(-e OLLAMA_BASE_URL -e OLLAMA_TLS_VERIFY -e OLLAMA_API_KEY -e EMBEDDING_PROXY_BASE_URL -e EMBEDDING_PROXY_API_KEY -e EMBEDDING_PROXY_DOCUMENT_BATCH_SIZE -e EMBEDDING_PROXY_MAX_CONCURRENCY -e EMBEDDING_PROXY_MAX_CLIENTS -e EMBEDDING_PROXY_QUEUE_TIMEOUT_MS)
+probe_args=("${substrate_args[@]}" "${embedding_args[@]}" -e GBRAIN_EMBEDDING_MODEL)
 docker run --rm --pull=never --network "$network" "${dns[@]}" --user gbrain --entrypoint gbrain \
   "${probe_args[@]}" "$app_image" netlive-check
+if [[ "$local_embedding_proxy" == true ]]; then
+  docker run --rm --pull=never --network "$network" "${dns[@]}" --user gbrain --entrypoint /usr/local/bin/start-embedding-proxy.sh \
+    "${embedding_args[@]}" -e EMBEDDING_PROXY_CONFIG_PATH=/tmp/embedding-proxy.cfg "$app_image" --check
+fi
 
 # Query the image account rather than assuming 999. Only initialize an empty
 # mount root. Existing clusters are checked read-only, never recursively chowned.

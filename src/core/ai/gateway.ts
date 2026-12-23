@@ -1529,13 +1529,15 @@ function instantiateEmbedding(recipe: Recipe, modelId: string, cfg: AIGatewayCon
       // request/response shape) when the recipe doesn't ship its own fetch
       // wrapper via resolveOpenAICompatConfig. Azure recipes ship their own
       // fetch (api-version splice); voyage doesn't — use voyageCompatFetch.
-      // + response shape rewrite + OOM caps). Every other openai-compat
-      // recipe (llama-server, litellm, ollama, ...) falls through to
+      // + response shape rewrite + OOM caps). The embedding scheduler uses
+      // a per-request header for the role. Other openai-compat recipes
+      // (llama-server, litellm, ollama, ...) fall through to
       // openAICompatAsymmetricFetch so the threaded input_type reaches
       // asymmetric models there too (#1400) — a strict pass-through when no
       // input_type was threaded, so symmetric deployments see zero wire
       // change.
       const fetchWrapper =
+        recipe.id === 'embedding-proxy' ? compat.fetch :
         recipe.id === 'ollama' ? openAICompatAsymmetricFetch(compat.fetch) : compat.fetch ??
         (recipe.id === 'voyage'
           ? voyageCompatFetch
@@ -1671,7 +1673,10 @@ export async function embed(texts: string[], opts?: EmbedOpts): Promise<Float32A
   const envCap = Number.isFinite(envCapRaw) && envCapRaw > 0 ? envCapRaw : undefined;
   // #4616: empty inputs never reach the provider; screenEmbeddings refuses them per item.
   const sent = sendableEmbeddingInputs(truncated);
-  const planned = sent.length ? planEmbedRequests(sent.map(i => truncated[i]!), recipe, effectiveSafetyFactor(recipe), envCap) : [];
+  const planned = sent.length ? planEmbedRequests(sent.map(i => truncated[i]!), recipe, effectiveSafetyFactor(recipe), envCap, {
+    inputType: opts?.inputType,
+    proxyDocumentBatchSize: cfg.env?.EMBEDDING_PROXY_DOCUMENT_BATCH_SIZE,
+  }) : [];
   // Under a cap or a job's spend guard each provider request is admitted and
   // settled on its own, so split where the SDK would otherwise split one
   // invocation into several requests behind a single hold.
@@ -1795,6 +1800,8 @@ async function embedSubBatch(
       model,
       values: texts,
       providerOptions: providerOpts,
+      // The scheduler consumes the retrieval role as an HTTP header.
+      ...(recipe.id === 'embedding-proxy' ? { headers: { 'X-Embedding-Input-Type': opts?.inputType ?? 'document' } } : {}),
       // v0.42.20.0 — default a per-SUB-BATCH embed timeout (codex #3: bounding
       // once at embed() top would cap a whole multi-batch import; this is the
       // per-SDK-call scope). Composes with a caller signal (Fix 3's 6s query
@@ -1807,7 +1814,7 @@ async function embedSubBatch(
     // see the store's doc comment). Populated only when dimsProviderOptions
     // actually emitted one, so non-asymmetric paths run store-empty and the
     // fetch shims leave their wire bodies untouched.
-    const threadedInputType = providerOpts?.openaiCompatible?.input_type;
+    const threadedInputType = recipe.id === 'embedding-proxy' ? undefined : providerOpts?.openaiCompatible?.input_type;
     let result;
     try {
       result = await (threadedInputType === 'query' || threadedInputType === 'document'

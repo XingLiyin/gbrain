@@ -16,6 +16,10 @@ $help = docker run --rm --pull=never --network none --user gbrain --entrypoint g
 if ($LASTEXITCODE -ne 0 -or !($help -match 'Usage: gbrain netlive-check')) {
     throw 'Rebuild the Netlive application with netlive-check before export'
 }
+$proxyCheck = docker run --rm --pull=never --network none --user gbrain --entrypoint /bin/bash $AppImage -ec 'test -x /usr/local/bin/start-embedding-proxy.sh && test -r /usr/local/share/gbrain/embedding-proxy.cfg && /usr/sbin/haproxy -v'
+if ($LASTEXITCODE -ne 0 -or !($proxyCheck -match 'HAProxy version')) {
+    throw 'Rebuild the Netlive application with the HAProxy embedding scheduler before export'
+}
 $images = @($pg, $AppImage)
 foreach ($image in $images) {
     $platform = docker image inspect -f '{{.Os}}/{{.Architecture}}' $image

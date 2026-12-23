@@ -11,6 +11,7 @@ import { google } from './google.ts';
 import { anthropic } from './anthropic.ts';
 import { claudeCli } from './claude-cli.ts';
 import { ollama } from './ollama.ts';
+import { embeddingProxy } from './embedding-proxy.ts';
 import { openrouter } from './openrouter.ts';
 import { voyage } from './voyage.ts';
 import { litellmProxy } from './litellm-proxy.ts';
@@ -39,6 +40,7 @@ const ALL: Recipe[] = [
   anthropic,
   claudeCli,
   ollama,
+  embeddingProxy,
   openrouter,
   voyage,
   litellmProxy,
