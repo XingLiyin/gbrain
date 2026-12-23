@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import { configureGateway, embed, embedQuery, isAvailable, resetGateway } from '../../src/core/ai/gateway.ts';
 import { getRecipe } from '../../src/core/ai/recipes/index.ts';
 import { embedRequestCeilings } from '../../src/core/ai/embed-batch-plan.ts';
+import { withAIInvocationGuard } from '../../src/core/ai/invocation-guard.ts';
 
 afterEach(() => resetGateway());
 
@@ -22,6 +23,13 @@ describe('embedding-proxy provider', () => {
     globalThis.fetch = (async (url: RequestInfo | URL, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body));
       requests.push({ url: String(url), body, headers: new Headers(init?.headers) });
+      if (String(url).includes('embedding-proxy.example.test')) {
+        return Response.json({
+          data: body.input.map((_: string, index: number) => ({
+            embedding: new Array(1024).fill(0.01 * (index + 1)), index, tokens: 12 + index,
+          })).reverse(),
+        });
+      }
       return Response.json({
         object: 'list',
         data: body.input.map((_: string, index: number) => ({
@@ -40,22 +48,28 @@ describe('embedding-proxy provider', () => {
         env: { EMBEDDING_PROXY_API_KEY: 'test-token' },
       });
 
-      const [queryVector, documentVectors] = await Promise.all([
+      const tokenUsage: Array<number | undefined> = [];
+      const [queryVector, documentVectors] = await withAIInvocationGuard(async () => ({
+        settle: async usage => { tokenUsage.push(usage?.inputTokens); },
+      }), () => Promise.all([
         embedQuery('a query'),
         embed(['first document chunk', 'second document chunk']),
         embed(['a query']),
-      ]);
+      ]));
 
       expect(queryVector.length).toBe(1024);
       expect(documentVectors.map(v => v.length)).toEqual([1024, 1024]);
+      expect(documentVectors[0]?.[0]).toBeCloseTo(0.01);
+      expect(documentVectors[1]?.[0]).toBeCloseTo(0.02);
+      expect(tokenUsage.sort()).toEqual([12, 12, 25]);
       expect(requests).toHaveLength(3);
-      expect(requests.find(request => request.headers.get('X-Embedding-Input-Type') === 'query')?.body).toMatchObject({
-        model: 'bge-m3', input: ['a query'], encoding_format: 'float',
+      expect(requests.find(request => request.headers.get('X-Embedding-Input-Type') === 'query')?.body).toEqual({
+        model: 'bge-m3', input: ['a query'],
       });
-      expect(requests.find(request => request.headers.get('X-Embedding-Input-Type') === 'document' && (request.body.input as string[]).length === 2)?.body).toMatchObject({
-        model: 'bge-m3', input: ['first document chunk', 'second document chunk'], encoding_format: 'float',
+      expect(requests.find(request => request.headers.get('X-Embedding-Input-Type') === 'document' && (request.body.input as string[]).length === 2)?.body).toEqual({
+        model: 'bge-m3', input: ['first document chunk', 'second document chunk'],
       });
-      expect(requests.find(request => request.headers.get('X-Embedding-Input-Type') === 'document' && (request.body.input as string[]).length === 1)?.body).toMatchObject({
+      expect(requests.find(request => request.headers.get('X-Embedding-Input-Type') === 'document' && (request.body.input as string[]).length === 1)?.body).toEqual({
         model: 'bge-m3', input: ['a query'],
       });
       for (const request of requests) {
@@ -64,11 +78,10 @@ describe('embedding-proxy provider', () => {
         expect(request.body).not.toHaveProperty('input_type');
       }
 
-      // Even a model name with recognized asymmetric dimensions uses only
-      // the scheduler header for the retrieval role.
+      // Even a model supporting explicit dimensions uses the two-field body.
       await embedQuery('another query', { embeddingModel: 'embedding-proxy:voyage-4' });
       expect(requests[3]?.headers.get('X-Embedding-Input-Type')).toBe('query');
-      expect(requests[3]?.body).toMatchObject({ model: 'voyage-4', input: ['another query'], dimensions: 1024 });
+      expect(requests[3]?.body).toEqual({ model: 'voyage-4', input: ['another query'] });
       expect(requests[3]?.body).not.toHaveProperty('input_type');
 
       configureGateway({
@@ -81,7 +94,25 @@ describe('embedding-proxy provider', () => {
       expect(requests).toHaveLength(5);
       expect(requests[4]?.url).toBe('http://ollama.example.test/v1/embeddings');
       expect(requests[4]?.headers.has('X-Embedding-Input-Type')).toBe(false);
+      expect(requests[4]?.body).toHaveProperty('encoding_format', 'float');
       expect(requests[4]?.body).not.toHaveProperty('input_type');
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  test('rejects duplicate response indices to avoid embedding the wrong input', async () => {
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async () => Response.json({
+      data: [
+        { index: 0, embedding: new Array(8).fill(0.01), tokens: 1 },
+        { index: 0, embedding: new Array(8).fill(0.02), tokens: 1 },
+      ],
+    })) as unknown as typeof fetch;
+
+    try {
+      configureGateway({ embedding_model: 'embedding-proxy:bge-m3', embedding_dimensions: 8, env: {} });
+      await expect(embed(['first', 'second'], { maxRetries: 0 })).rejects.toThrow();
     } finally {
       globalThis.fetch = originalFetch;
     }

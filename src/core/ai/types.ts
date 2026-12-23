@@ -460,10 +460,10 @@ export interface Recipe {
     fetch?: typeof fetch;
   };
   /**
-   * Optional inbound-response rewriter for openai-compatible recipes whose wire
-   * shape needs normalizing before the AI SDK adapter parses it. `fetch` wraps
-   * the transport and MUST be fail-open (return the original response on any
-   * error). Used by DeepSeek to promote `reasoning_content` into `content` when
+   * Optional request/response adapter for openai-compatible recipes whose wire
+   * shape differs from the AI SDK. Response rewriters should preserve unrecognized
+   * responses for the SDK's own error handling. Used by DeepSeek to promote
+   * `reasoning_content` into `content` when
    * the reasoner returns an empty `content` (the adapter reads only `content`).
    * Applied by `applyOpenAICompatConfig`; a `resolveOpenAICompatConfig`-provided
    * fetch takes precedence when both are present.
