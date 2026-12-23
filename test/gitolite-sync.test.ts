@@ -7,12 +7,25 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { catalogRepoSource, configuredGeneralSource } from '../src/commands/catalog-sources.ts';
+import { sqlQueryForEngine } from '../src/core/sql-query.ts';
 import {
+  markVanishedCatalogsUnavailable,
   parseGitoliteInfo,
   repoToSourceId,
   runGitoliteSyncCore,
   type GitoliteSyncDeps,
 } from '../src/commands/gitolite-sync.ts';
+
+test('catalog availability binds discovered repositories as text before parsing JSONB', async () => {
+  const sql = sqlQueryForEngine({
+    executeRaw: async <T>(query: string, params?: unknown[]): Promise<T[]> => {
+      expect(query).toContain('jsonb_array_elements_text($1::text::jsonb)');
+      expect(params).toEqual(['["cowork/dev","general"]']);
+      return [];
+    },
+  } as Parameters<typeof sqlQueryForEngine>[0]);
+  await markVanishedCatalogsUnavailable(sql, ['cowork/dev', 'general']);
+});
 
 const tempDirs: string[] = [];
 function tempDir(prefix: string): string {

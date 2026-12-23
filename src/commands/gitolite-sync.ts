@@ -29,7 +29,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { ProvisionRegistry } from '../core/provision-registry.ts';
 import { catalogRepoSource, configuredGeneralSource, registerCatalogSource } from './catalog-sources.ts';
-import { sqlQueryForEngine } from '../core/sql-query.ts';
+import { sqlQueryForEngine, type SqlQuery } from '../core/sql-query.ts';
 import type { BrainEngine } from '../core/engine.ts';
 import { cliOptsToProgressOptions, getCliOptions } from '../core/cli-options.ts';
 import { createProgress } from '../core/progress.ts';
@@ -306,6 +306,14 @@ function acquireLock(checkoutsDir: string): string | null {
 
 // ── CLI 入口(真实 deps 接线)────────────────────────────────────────────
 
+export async function markVanishedCatalogsUnavailable(sql: SqlQuery, discovered: string[]): Promise<void> {
+  // Bind JSON text first so postgres.js does not encode it again as a JSONB string.
+  await sql`UPDATE sources SET config = config || jsonb_build_object('netlive_catalog_available', false)
+    WHERE config->>'netlive_catalog_repo' LIKE 'cowork/%' AND config->>'netlive_catalog_available' = 'true'
+      AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements_text(${JSON.stringify(discovered)}::text::jsonb) AS repo
+        WHERE repo = sources.config->>'netlive_catalog_repo')`;
+}
+
 export async function runGitoliteSync(engine: BrainEngine, args: string[]): Promise<void> {
   const json = args.includes('--json');
   const dryRun = args.includes('--dry-run');
@@ -419,10 +427,7 @@ export async function runGitoliteSync(engine: BrainEngine, args: string[]): Prom
     if (!dryRun && netliveCatalogs) {
       // Disappeared repositories retain their data, but are no longer candidates for new Netlive grants.
       const discovered = report.repos.filter(row => catalogRepoSource(row.repo, general)).map(row => row.repo);
-      await sql`UPDATE sources SET config = config || jsonb_build_object('netlive_catalog_available', false)
-        WHERE config->>'netlive_catalog_repo' LIKE 'cowork/%' AND config->>'netlive_catalog_available' = 'true'
-          AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements_text(${JSON.stringify(discovered)}::jsonb) AS repo
-            WHERE repo = sources.config->>'netlive_catalog_repo')`;
+      await markVanishedCatalogsUnavailable(sql, discovered);
     }
 
     if (json) {
